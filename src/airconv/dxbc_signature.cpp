@@ -17,7 +17,7 @@
  */
 
 #include "dxbc_converter.hpp"
-#include <format>
+#include <string>
 
 using namespace microsoft;
 using namespace dxmt::air;
@@ -182,7 +182,7 @@ void handle_signature_vs(
         }
       }
       uint32_t assigned_index = func_signature.DefineOutput(OutputVertex{
-        .user = std::format("SV_ClipDistance{}", sig.semanticIndex()),
+        .user = "SV_ClipDistance" + std::to_string(sig.semanticIndex()),
         .type = msl_float4,
       });
       signature_handlers.push_back([=](SignatureContext &ctx) {
@@ -204,7 +204,7 @@ void handle_signature_vs(
         }
       }
       uint32_t assigned_index = func_signature.DefineOutput(OutputVertex{
-        .user = std::format("SV_CullDistance{}", sig.semanticIndex()),
+        .user = "SV_CullDistance" + std::to_string(sig.semanticIndex()),
         .type = msl_float4,
       });
       signature_handlers.push_back([=](SignatureContext &ctx) {
@@ -396,7 +396,7 @@ void handle_signature_ps(
       break;
     case D3D10_SB_NAME_CLIP_DISTANCE:
       assigned_index = func_signature.DefineInput(InputFragmentStageIn{
-        .user = std::format("SV_ClipDistance{}", sig.semanticIndex()),
+        .user = "SV_ClipDistance" + std::to_string(sig.semanticIndex()),
         .type = msl_float4,
         .interpolation = interpolation,
         .pull_mode = false
@@ -404,7 +404,7 @@ void handle_signature_ps(
       break;
     case D3D10_SB_NAME_CULL_DISTANCE:
       assigned_index = func_signature.DefineInput(InputFragmentStageIn{
-        .user = std::format("SV_CullDistance{}", sig.semanticIndex()),
+        .user = "SV_CullDistance" + std::to_string(sig.semanticIndex()),
         .type = msl_float4,
         .interpolation = interpolation,
         .pull_mode = false
@@ -902,7 +902,7 @@ void handle_signature_ds(
       }
       auto const mesh_vertex_data_index = num_mesh_vertex_data++;
       func_signature.DefineMeshVertexOutput(OutputMeshData{
-        .user = std::format("SV_ClipDistance{}", sig.semanticIndex()),
+        .user = "SV_ClipDistance" + std::to_string(sig.semanticIndex()),
         .type = msl_float4,
         .index = mesh_vertex_data_index
       });
@@ -922,7 +922,7 @@ void handle_signature_ds(
       }
       auto const mesh_vertex_data_index = num_mesh_vertex_data++;
       func_signature.DefineMeshVertexOutput(OutputMeshData{
-        .user = std::format("SV_CullDistance{}", sig.semanticIndex()),
+        .user = "SV_CullDistance" + std::to_string(sig.semanticIndex()),
         .type = msl_float4,
         .index = mesh_vertex_data_index
       });
@@ -1163,7 +1163,7 @@ handle_signature_gs(
       }
       auto const mesh_vertex_data_index = num_mesh_vertex_data++;
       func_signature.DefineMeshVertexOutput(OutputMeshData{
-        .user = std::format("SV_ClipDistance{}", sig.semanticIndex()),
+        .user = "SV_ClipDistance" + std::to_string(sig.semanticIndex()),
         .type = msl_float4,
         .index = mesh_vertex_data_index
       });
@@ -1181,7 +1181,7 @@ handle_signature_gs(
       }
       auto const mesh_vertex_data_index = num_mesh_vertex_data++;
       func_signature.DefineMeshVertexOutput(OutputMeshData{
-        .user = std::format("SV_CullDistance{}", sig.semanticIndex()),
+        .user = "SV_CullDistance" + std::to_string(sig.semanticIndex()),
         .type = msl_float4,
         .index = mesh_vertex_data_index
       });
