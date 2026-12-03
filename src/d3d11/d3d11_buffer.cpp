@@ -386,6 +386,17 @@ public:
              ") stride=", format.BytesPerTexel, " out of bounds for ByteWidth=", desc.ByteWidth);
         return E_INVALIDARG;
       }
+      /* A typed buffer UAV is a texture buffer the shader writes, and Metal
+       * cannot write some formats it writes as a texture that way
+       * (BGRA8Unorm): FORMAT_SUPPORT2_UAV_TYPED_STORE has one bit for both. */
+      if (!any_bit_set(
+              m_parent->GetMTLPixelFormatCapability(format.PixelFormat) &
+              (FormatCapability::TextureBufferWrite | FormatCapability::TextureBufferReadWrite)
+          )) {
+        ERR("D3D11Buffer::CreateUnorderedAccessView: Metal cannot write format ", finalDesc.Format,
+            " as a texture buffer");
+        return E_INVALIDARG;
+      }
 
       view_format = format.PixelFormat;
       viewElementOffset = first_element;
