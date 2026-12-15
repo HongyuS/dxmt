@@ -92,6 +92,13 @@ struct MTL_GEOMETRY_SHADER_REFLECTION {
   uint8_t MeshThreadsStrip;
   uint8_t MeshThreadsNoRastList;
   uint8_t MeshThreadsNoRastStrip;
+  uint16_t MaxVertexOutput;
+  uint16_t MaxPrimitiveOutput;
+  uint16_t VertexOutputBytes;
+  uint16_t PrimitiveOutputBytes;
+  uint8_t InstanceCount;
+  uint8_t OutputTopology;
+  uint16_t Reserved;
 };
 
 struct MTL_POST_TESSELLATOR_REFLECTION {
@@ -318,6 +325,7 @@ struct SM50_SHADER_PSO_GEOMETRY_SHADER_DATA {
   bool strip_topology;
   bool rasterization_disabled;
   uint32_t mesh_tg_size;
+  uint32_t max_object_threads;
 };
 
 struct SM50_SHADER_PSO_TESSELLATOR_DATA {
@@ -379,6 +387,179 @@ AIRCONV_API void SM50GetArgumentsInfo(
 
 #ifdef __cplusplus
 };
+
+struct SM50_GS_WARP_CONFIG {
+  uint32_t vertex_per_warp;
+  uint32_t vertex_increment;
+  uint32_t warp_primitive_count;
+  uint32_t vertex_per_primitive;
+  uint32_t num_mask_words;
+  uint32_t header_bytes;
+  uint32_t payload_bytes;
+  uint32_t mesh_tg_size;
+};
+
+inline SM50_GS_WARP_CONFIG
+SM50ComputeGSWarpConfig(
+    uint32_t primitive, bool is_strip, uint32_t vs_num_output_elements,
+    uint32_t gs_max_vertex_output, uint32_t gs_max_primitive_output,
+    uint32_t gs_vertex_output_bytes, uint32_t gs_primitive_output_bytes,
+    uint32_t gs_instance_count, bool rasterization_disabled,
+    uint32_t max_object_threads
+) {
+  SM50_GS_WARP_CONFIG cfg{};
+  constexpr uint32_t kMaxPayloadBytes = 16256u;
+  constexpr uint32_t kMaxMeshGridGroups = 1024u;
+  constexpr uint32_t kMeshOutputBudgetBytes = 12288u;
+  constexpr uint32_t kMaxMeshTGSize = 64u;
+
+  uint32_t vpp = 0;
+  bool eff_strip = false;
+  bool is_triadj_strip = false;
+  if (primitive == 1u) {
+    vpp = 1u;
+  } else if (primitive == 2u) {
+    vpp = 2u;
+    eff_strip = is_strip;
+  } else if (primitive == 3u) {
+    vpp = 3u;
+    eff_strip = is_strip;
+  } else if (primitive == 6u) {
+    vpp = 4u;
+    eff_strip = is_strip;
+  } else if (primitive == 7u) {
+    vpp = 6u;
+    is_triadj_strip = is_strip;
+  } else if (primitive >= 8u && primitive <= 39u) {
+    vpp = primitive - 7u;
+  } else {
+    return cfg;
+  }
+
+  uint32_t vs_regs = vs_num_output_elements > 0u ? vs_num_output_elements : 1u;
+  uint32_t vs_stride = vs_regs * 16u;
+  uint32_t inst_count = gs_instance_count > 0u ? gs_instance_count : 1u;
+  uint32_t max_mesh_prims = max_object_threads >= 512u ? 512u : 256u;
+
+  auto compute_k_upper = [&](bool no_rast) -> uint32_t {
+    if (no_rast)
+      return 32u;
+    if (gs_max_vertex_output == 0u || gs_max_primitive_output == 0u)
+      return 1u;
+    uint32_t v_bytes = gs_vertex_output_bytes >= 16u ? gs_vertex_output_bytes : 16u;
+    uint32_t p_bytes = gs_primitive_output_bytes;
+    uint32_t bytes_per_invoc = gs_max_vertex_output * v_bytes + gs_max_primitive_output * p_bytes;
+    uint32_t k = kMaxMeshTGSize;
+    uint32_t k_v = 256u / gs_max_vertex_output;
+    uint32_t k_p = max_mesh_prims / gs_max_primitive_output;
+    if (k_v < k) k = k_v;
+    if (k_p < k) k = k_p;
+    if (bytes_per_invoc > 0u) {
+      uint32_t k_b = kMeshOutputBudgetBytes / bytes_per_invoc;
+      if (k_b < k) k = k_b;
+    }
+    return k < 1u ? 1u : k;
+  };
+
+  cfg.vertex_per_primitive = vpp;
+
+  if (max_object_threads == 0u) {
+    // Legacy 32-thread mode (used by callers like D3D12 that dispatch fixed 32-thread warps).
+    if (is_triadj_strip) {
+      cfg.vertex_per_warp = 32u;
+      cfg.vertex_increment = 28u;
+      cfg.warp_primitive_count = 14u;
+    } else if (eff_strip) {
+      cfg.vertex_per_warp = 32u;
+      uint32_t overlap = vpp - 1u;
+      cfg.vertex_increment = 32u - overlap;
+      cfg.warp_primitive_count = 32u - overlap;
+    } else if (vpp > 16u) {
+      cfg.vertex_per_warp = vpp;
+      cfg.vertex_increment = vpp;
+      cfg.warp_primitive_count = 1u;
+    } else {
+      cfg.warp_primitive_count = 32u / vpp;
+      cfg.vertex_per_warp = cfg.warp_primitive_count * vpp;
+      cfg.vertex_increment = cfg.vertex_per_warp;
+    }
+    cfg.num_mask_words = 1u;
+    cfg.header_bytes = 16u;
+  } else if (is_triadj_strip) {
+    // Triangle-adjacency strip uses 32-thread wrap-around modular indexing.
+    cfg.vertex_per_warp = 32u;
+    cfg.vertex_increment = 28u;
+    cfg.warp_primitive_count = 14u;
+    cfg.num_mask_words = 1u;
+    cfg.header_bytes = 16u;
+  } else {
+    uint32_t obj_cap = max_object_threads > 512u ? 512u : max_object_threads;
+    if (obj_cap < 32u)
+      obj_cap = 32u;
+    uint32_t k_rast_upper = compute_k_upper(false);
+    uint32_t k_for_grid = (k_rast_upper > 32u) ? (k_rast_upper & ~31u) : k_rast_upper;
+    uint32_t max_prims_grid = (kMaxMeshGridGroups * k_for_grid) / inst_count;
+    if (max_prims_grid < 1u)
+      max_prims_grid = 1u;
+
+    auto fit_for_header = [&](uint32_t hdr_bytes) {
+      uint32_t max_v_payload = (hdr_bytes < kMaxPayloadBytes) ? ((kMaxPayloadBytes - hdr_bytes) / vs_stride) : 0u;
+      uint32_t max_v = obj_cap < max_v_payload ? obj_cap : max_v_payload;
+      if (!eff_strip) {
+        uint32_t p = max_v / vpp;
+        if (p > max_prims_grid) p = max_prims_grid;
+        if (p < 1u) p = 1u;
+        cfg.warp_primitive_count = p;
+        cfg.vertex_per_warp = p * vpp;
+        cfg.vertex_increment = cfg.vertex_per_warp;
+      } else if (primitive == 2u) {
+        uint32_t v = max_v < (max_prims_grid + 1u) ? max_v : (max_prims_grid + 1u);
+        if (v < 2u) v = 2u;
+        cfg.vertex_per_warp = v;
+        cfg.vertex_increment = v - 1u;
+        cfg.warp_primitive_count = v - 1u;
+      } else if (primitive == 3u) {
+        // Keep vertex_per_warp even so vertex_increment = V - 2 is even (preserves strip winding parity).
+        uint32_t v = max_v < (max_prims_grid + 2u) ? max_v : (max_prims_grid + 2u);
+        v &= ~1u;
+        if (v < 4u) v = 4u;
+        cfg.vertex_per_warp = v;
+        cfg.vertex_increment = v - 2u;
+        cfg.warp_primitive_count = v - 2u;
+      } else {
+        uint32_t v = max_v < (max_prims_grid + 3u) ? max_v : (max_prims_grid + 3u);
+        if (v < 4u) v = 4u;
+        cfg.vertex_per_warp = v;
+        cfg.vertex_increment = v - 3u;
+        cfg.warp_primitive_count = v - 3u;
+      }
+      cfg.num_mask_words = (cfg.warp_primitive_count + 31u) / 32u;
+      cfg.header_bytes = ((2u + cfg.num_mask_words) * 4u + 15u) & ~15u;
+    };
+
+    fit_for_header(16u);
+    if (cfg.header_bytes + cfg.vertex_per_warp * vs_stride > kMaxPayloadBytes) {
+      fit_for_header(cfg.header_bytes);
+    }
+  }
+
+  uint32_t payload_bytes = (cfg.header_bytes + cfg.vertex_per_warp * vs_stride + 15u) & ~15u;
+  if (payload_bytes > kMaxPayloadBytes)
+    payload_bytes = kMaxPayloadBytes;
+  if (payload_bytes < 16u)
+    payload_bytes = 16u;
+  cfg.payload_bytes = payload_bytes;
+
+  uint32_t total_invocations = cfg.warp_primitive_count * inst_count;
+  uint32_t k_upper = compute_k_upper(rasterization_disabled);
+  uint32_t k = k_upper < total_invocations ? k_upper : total_invocations;
+  if (k > 32u && k < total_invocations) {
+    k &= ~31u;
+  }
+  cfg.mesh_tg_size = k < 1u ? 1u : k;
+
+  return cfg;
+}
 
 inline std::string SM50GetErrorMessageString(sm50_error_t pError) {
   std::string str;

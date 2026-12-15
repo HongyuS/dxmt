@@ -1234,15 +1234,7 @@ initialize(
       break;
     case microsoft::D3D10_SB_GEOMETRY_SHADER:
       pRefl->GeometryShader.GSPassThrough = ~0u;
-      pRefl->GeometryShader.Primitive = shader->gs_input_primitive;
-      pRefl->GeometryShader.MeshThreadsList =
-          (uint8_t)dxmt::dxbc::compute_gs_mesh_tg_size(shader.get(), false, false);
-      pRefl->GeometryShader.MeshThreadsStrip =
-          (uint8_t)dxmt::dxbc::compute_gs_mesh_tg_size(shader.get(), true, false);
-      pRefl->GeometryShader.MeshThreadsNoRastList =
-          (uint8_t)dxmt::dxbc::compute_gs_mesh_tg_size(shader.get(), false, true);
-      pRefl->GeometryShader.MeshThreadsNoRastStrip =
-          (uint8_t)dxmt::dxbc::compute_gs_mesh_tg_size(shader.get(), true, true);
+      dxmt::dxbc::fill_gs_reflection(shader.get(), pRefl->GeometryShader);
       break;
     case microsoft::D3D11_SB_HULL_SHADER: {
       auto threads_per_patch = next_pow2(shader->hull_maximum_threads_per_patch);

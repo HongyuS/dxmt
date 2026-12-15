@@ -490,6 +490,8 @@ void setup_immediate_constant_buffer(
 
 uint32_t compute_gs_mesh_tg_size(const SM50ShaderInternal *pGeometryStage, bool is_strip, bool rasterization_disabled);
 
+void fill_gs_reflection(const SM50ShaderInternal *pGeometryStage, MTL_GEOMETRY_SHADER_REFLECTION &refl);
+
 llvm::Error convert_dxbc_geometry_shader(
   SM50ShaderInternal *pShaderInternal, const char *name,
   SM50ShaderInternal *pVertexStage, llvm::LLVMContext &context,

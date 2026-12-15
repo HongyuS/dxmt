@@ -16,134 +16,79 @@ namespace dxmt::dxbc {
 
 using namespace microsoft;
 
-std::tuple<uint32_t, uint32_t, uint32_t>
-get_vertex_primitive_count_in_warp(D3D10_SB_PRIMITIVE primitive, bool strip) {
-  switch (primitive) {
-  case D3D10_SB_PRIMITIVE_POINT:
-    return {32, 32, 1};
-  case D3D10_SB_PRIMITIVE_LINE:
-    if (strip)
-      return {31, 31, 2};
-    return {32, 16, 2};
-  case D3D10_SB_PRIMITIVE_TRIANGLE:
-    if (strip)
-      return {30, 30, 3};
-    return {30, 10, 3};
-  case D3D10_SB_PRIMITIVE_LINE_ADJ:
-    if (strip)
-      return {29, 29, 4};
-    return {32, 8, 4};
-  case D3D10_SB_PRIMITIVE_TRIANGLE_ADJ:
-    if (strip)
-      return {28, 14, 6};
-    return {30, 5, 6};
-  case D3D11_SB_PRIMITIVE_1_CONTROL_POINT_PATCH:
-    return {32, 32, 1};
-  case D3D11_SB_PRIMITIVE_2_CONTROL_POINT_PATCH:
-    return {32, 16, 2};
-  case D3D11_SB_PRIMITIVE_3_CONTROL_POINT_PATCH:
-    return {30, 10, 3};
-  case D3D11_SB_PRIMITIVE_4_CONTROL_POINT_PATCH:
-    return {32, 8, 4};
-  case D3D11_SB_PRIMITIVE_5_CONTROL_POINT_PATCH:
-    return {30, 6, 5};
-  case D3D11_SB_PRIMITIVE_6_CONTROL_POINT_PATCH:
-    return {30, 5, 6};
-  case D3D11_SB_PRIMITIVE_7_CONTROL_POINT_PATCH:
-    return {28, 4, 7};
-  case D3D11_SB_PRIMITIVE_8_CONTROL_POINT_PATCH:
-    return {32, 4, 8};
-  case D3D11_SB_PRIMITIVE_9_CONTROL_POINT_PATCH:
-    return {27, 3, 9};
-  case D3D11_SB_PRIMITIVE_10_CONTROL_POINT_PATCH:
-    return {30, 3, 10};
-  case D3D11_SB_PRIMITIVE_11_CONTROL_POINT_PATCH:
-    return {22, 2, 11};
-  case D3D11_SB_PRIMITIVE_12_CONTROL_POINT_PATCH:
-    return {24, 2, 12};
-  case D3D11_SB_PRIMITIVE_13_CONTROL_POINT_PATCH:
-    return {26, 2, 13};
-  case D3D11_SB_PRIMITIVE_14_CONTROL_POINT_PATCH:
-    return {28, 2, 14};
-  case D3D11_SB_PRIMITIVE_15_CONTROL_POINT_PATCH:
-    return {30, 2, 15};
-  case D3D11_SB_PRIMITIVE_16_CONTROL_POINT_PATCH:
-    return {32, 2, 16};
-  case D3D11_SB_PRIMITIVE_17_CONTROL_POINT_PATCH:
-  case D3D11_SB_PRIMITIVE_18_CONTROL_POINT_PATCH:
-  case D3D11_SB_PRIMITIVE_19_CONTROL_POINT_PATCH:
-  case D3D11_SB_PRIMITIVE_20_CONTROL_POINT_PATCH:
-  case D3D11_SB_PRIMITIVE_21_CONTROL_POINT_PATCH:
-  case D3D11_SB_PRIMITIVE_22_CONTROL_POINT_PATCH:
-  case D3D11_SB_PRIMITIVE_23_CONTROL_POINT_PATCH:
-  case D3D11_SB_PRIMITIVE_24_CONTROL_POINT_PATCH:
-  case D3D11_SB_PRIMITIVE_25_CONTROL_POINT_PATCH:
-  case D3D11_SB_PRIMITIVE_26_CONTROL_POINT_PATCH:
-  case D3D11_SB_PRIMITIVE_27_CONTROL_POINT_PATCH:
-  case D3D11_SB_PRIMITIVE_28_CONTROL_POINT_PATCH:
-  case D3D11_SB_PRIMITIVE_29_CONTROL_POINT_PATCH:
-  case D3D11_SB_PRIMITIVE_30_CONTROL_POINT_PATCH:
-  case D3D11_SB_PRIMITIVE_31_CONTROL_POINT_PATCH:
-  case D3D11_SB_PRIMITIVE_32_CONTROL_POINT_PATCH:
-    return {
-        uint32_t(primitive) - uint32_t(D3D11_SB_PRIMITIVE_1_CONTROL_POINT_PATCH) + 1, 1,
-        uint32_t(primitive) - uint32_t(D3D11_SB_PRIMITIVE_1_CONTROL_POINT_PATCH) + 1
-    };
+static void
+compute_gs_output_metrics(
+    const SM50ShaderInternal *pGeometryStage, uint32_t &max_v, uint32_t &max_p, uint32_t &v_bytes, uint32_t &p_bytes,
+    uint8_t &out_topo
+) {
+  max_v = pGeometryStage->gs_max_vertex_output;
+  max_p = 0;
+  out_topo = 0;
+  switch (pGeometryStage->gs_output_topology) {
+  case microsoft::D3D10_SB_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP:
+    max_p = max_v >= 3 ? (max_v - 2) : 0;
+    out_topo = 3;
+    break;
+  case microsoft::D3D10_SB_PRIMITIVE_TOPOLOGY_LINESTRIP:
+    max_p = max_v >= 2 ? (max_v - 1) : 0;
+    out_topo = 2;
+    break;
+  case microsoft::D3D10_SB_PRIMITIVE_TOPOLOGY_POINTLIST:
+    max_p = max_v;
+    out_topo = 1;
+    break;
   default:
     break;
   }
+  v_bytes = (pGeometryStage->num_mesh_vertex_data + 1u) * 16u +
+            (uint32_t)pGeometryStage->clip_distance_scalars.size() * 4u + (out_topo == 1 ? 4u : 0u);
+  v_bytes = (v_bytes + 15u) & ~15u;
+  if (v_bytes < 16u)
+    v_bytes = 16u;
+  // Exact per-primitive output cost: 4B index/header + 4B per primitive output attribute
+  // (RenderTargetArrayIndex / ViewportArrayIndex / PrimitiveID).
+  p_bytes = 4u + (uint32_t)pGeometryStage->mesh_primitive_outputs.size() * 4u;
+}
 
-  return {0, 0, 0};
+static SM50_GS_WARP_CONFIG
+compute_gs_warp_config_from_shaders(
+    const SM50ShaderInternal *pVertexStage, const SM50ShaderInternal *pGeometryStage, bool is_strip,
+    bool rasterization_disabled, uint32_t max_object_threads
+) {
+  uint32_t max_v = 0, max_p = 0, v_bytes = 16, p_bytes = 4;
+  uint8_t out_topo = 0;
+  compute_gs_output_metrics(pGeometryStage, max_v, max_p, v_bytes, p_bytes, out_topo);
+  uint32_t vs_regs = pVertexStage ? pVertexStage->max_output_register : 1u;
+  uint32_t inst_count = std::max(1u, pGeometryStage->gs_instance_count);
+  return SM50ComputeGSWarpConfig(
+      (uint32_t)pGeometryStage->gs_input_primitive, is_strip, vs_regs, max_v, max_p, v_bytes, p_bytes, inst_count,
+      rasterization_disabled, max_object_threads
+  );
 }
 
 uint32_t
 compute_gs_mesh_tg_size(const SM50ShaderInternal *pGeometryStage, bool is_strip, bool rasterization_disabled) {
-  auto [warp_vertex_count, warp_primitive_count, vertex_per_primitive] =
-      get_vertex_primitive_count_in_warp(pGeometryStage->gs_input_primitive, is_strip);
-  if (warp_primitive_count == 0)
-    return 1;
-  uint32_t inst_count = std::max(1u, pGeometryStage->gs_instance_count);
-  uint32_t total_invocations = warp_primitive_count * inst_count;
-  if (rasterization_disabled)
-    return std::min(32u, total_invocations);
+  auto cfg = compute_gs_warp_config_from_shaders(nullptr, pGeometryStage, is_strip, rasterization_disabled, 0u);
+  return cfg.mesh_tg_size ? cfg.mesh_tg_size : 1u;
+}
 
-  uint32_t max_v = pGeometryStage->gs_max_vertex_output;
-  if (max_v == 0)
-    return 1;
-  uint32_t max_p = 0;
-  switch (pGeometryStage->gs_output_topology) {
-  case microsoft::D3D10_SB_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP:
-    max_p = max_v >= 3 ? (max_v - 2) : 0;
-    break;
-  case microsoft::D3D10_SB_PRIMITIVE_TOPOLOGY_LINESTRIP:
-    max_p = max_v >= 2 ? (max_v - 1) : 0;
-    break;
-  case microsoft::D3D10_SB_PRIMITIVE_TOPOLOGY_POINTLIST:
-    max_p = max_v;
-    break;
-  default:
-    return 1;
-  }
-  if (max_p == 0 || max_p > 64u)
-    return 1;
-
-  // Metal meshlet hard limits: <= 256 vertices, <= 256 primitives,
-  // and <= 16384B mesh output payload (keep 2KB headroom for headers/alignment).
-  uint32_t v_bytes = (pGeometryStage->num_mesh_vertex_data + 1u) * 16u +
-                     (uint32_t)pGeometryStage->clip_distance_scalars.size() * 4u +
-                     (pGeometryStage->gs_output_topology == microsoft::D3D10_SB_PRIMITIVE_TOPOLOGY_POINTLIST ? 4u : 0u);
-  v_bytes = (v_bytes + 15u) & ~15u;
-  if (v_bytes < 16u)
-    v_bytes = 16u;
-  uint32_t p_bytes = 16u;
-  uint32_t bytes_per_invoc = max_v * v_bytes + max_p * p_bytes;
-
-  uint32_t k = std::min(32u, total_invocations);
-  k = std::min(k, 256u / max_v);
-  k = std::min(k, 256u / max_p);
-  if (bytes_per_invoc > 0)
-    k = std::min(k, 14336u / bytes_per_invoc);
-  return std::max(1u, k);
+void
+fill_gs_reflection(const SM50ShaderInternal *pGeometryStage, MTL_GEOMETRY_SHADER_REFLECTION &refl) {
+  uint32_t max_v = 0, max_p = 0, v_bytes = 16, p_bytes = 4;
+  uint8_t out_topo = 0;
+  compute_gs_output_metrics(pGeometryStage, max_v, max_p, v_bytes, p_bytes, out_topo);
+  refl.Primitive = pGeometryStage->gs_input_primitive;
+  refl.MaxVertexOutput = (uint16_t)std::min(max_v, 65535u);
+  refl.MaxPrimitiveOutput = (uint16_t)std::min(max_p, 65535u);
+  refl.VertexOutputBytes = (uint16_t)std::min(v_bytes, 65535u);
+  refl.PrimitiveOutputBytes = (uint16_t)std::min(p_bytes, 65535u);
+  refl.InstanceCount = (uint8_t)std::min(std::max(1u, pGeometryStage->gs_instance_count), 255u);
+  refl.OutputTopology = out_topo;
+  refl.Reserved = 0;
+  refl.MeshThreadsList = (uint8_t)compute_gs_mesh_tg_size(pGeometryStage, false, false);
+  refl.MeshThreadsStrip = (uint8_t)compute_gs_mesh_tg_size(pGeometryStage, true, false);
+  refl.MeshThreadsNoRastList = (uint8_t)compute_gs_mesh_tg_size(pGeometryStage, false, true);
+  refl.MeshThreadsNoRastStrip = (uint8_t)compute_gs_mesh_tg_size(pGeometryStage, true, true);
 }
 
 llvm::Error
@@ -157,6 +102,7 @@ convert_dxbc_geometry_shader(
   bool is_strip = false;
   bool rasterization_disabled = false;
   uint32_t mesh_tg_size = 1;
+  uint32_t max_object_threads = 0;
 
   uint32_t max_output_register = pShaderInternal->max_output_register;
   SM50_SHADER_PSO_GEOMETRY_SHADER_DATA *pso_data = nullptr;
@@ -165,8 +111,12 @@ convert_dxbc_geometry_shader(
     rasterization_disabled = pso_data->rasterization_disabled;
     if (pso_data->mesh_tg_size > 1)
       mesh_tg_size = pso_data->mesh_tg_size;
+    max_object_threads = pso_data->max_object_threads;
   }
   const bool multi_thread = (mesh_tg_size > 1);
+  const auto warp_cfg = compute_gs_warp_config_from_shaders(
+      pVertexStage, pShaderInternal, is_strip, rasterization_disabled, max_object_threads
+  );
   SM50_SHADER_EMULATE_VERTEX_STREAM_OUTPUT_DATA *gs_so = nullptr;
   args_get_data<SM50_SHADER_EMULATE_VERTEX_STREAM_OUTPUT, SM50_SHADER_EMULATE_VERTEX_STREAM_OUTPUT_DATA>(
       pArgs, &gs_so
@@ -224,7 +174,7 @@ convert_dxbc_geometry_shader(
   else if (topology == air::MeshOutputTopology::Line)
     max_p_per_invoc = max_vertex_out >= 2 ? (uint32_t)(max_vertex_out - 1) : 0u;
 
-  uint32_t payload_idx = func_signature.DefineInput(air::InputPayload{.size = 16256});
+  uint32_t payload_idx = func_signature.DefineInput(air::InputPayload{.size = warp_cfg.payload_bytes});
   uint32_t mesh_idx = ~0u;
   if (multi_thread) {
     if (gs_so && rasterization_disabled) {
@@ -238,6 +188,7 @@ convert_dxbc_geometry_shader(
     // it's intended to declare a bit more max primitive count
     mesh_idx = func_signature.DefineInput(air::InputMesh{(uint32_t)max_vertex_out, (uint32_t)max_vertex_out, topology});
   }
+  func_signature.UseMaxWorkgroupSize(mesh_tg_size);
   uint32_t tg_in_grid_idx = func_signature.DefineInput(air::InputThreadgroupPositionInGrid{});
   uint32_t tid_in_tg_idx = ~0u;
   if (multi_thread) {
@@ -279,8 +230,8 @@ convert_dxbc_geometry_shader(
   );
   setup_metal_version(module, metal_version);
 
-  auto [warp_vertex_count, warp_primitive_count, vertex_per_primitive] =
-      get_vertex_primitive_count_in_warp(pShaderInternal->gs_input_primitive, is_strip);
+  const uint32_t warp_primitive_count = warp_cfg.warp_primitive_count;
+  const uint32_t vertex_per_primitive = warp_cfg.vertex_per_primitive;
   auto tg_position_in_grid = function->getArg(tg_in_grid_idx);
   auto const zero_const = builder.getInt32(0);
   auto const one_const = builder.getInt32(1);
@@ -315,10 +266,14 @@ convert_dxbc_geometry_shader(
   builder.CreateStore(zero_const, primitive_count);
 
   llvm::Value *mt_vertex_base = nullptr;
-  llvm::ArrayType *mt_prim_arr_ty = nullptr;
+  const bool mt_desc_use_u8 = (max_vertex_out <= 128);
+  llvm::Type *mt_desc_elem_ty = mt_desc_use_u8 ? (llvm::Type *)builder.getInt8Ty() : (llvm::Type *)builder.getInt16Ty();
+  llvm::ArrayType *mt_prim_desc_arr_ty = nullptr;
   llvm::AllocaInst *mt_prim_desc_arr = nullptr;
   struct MTPrimOutputState {
     SM50ShaderInternal::MeshPrimitiveOutput info;
+    llvm::Type *elem_ty = nullptr;
+    llvm::ArrayType *arr_ty = nullptr;
     llvm::AllocaInst *prev0 = nullptr;
     llvm::AllocaInst *prev1 = nullptr;
     llvm::AllocaInst *arr = nullptr;
@@ -326,13 +281,18 @@ convert_dxbc_geometry_shader(
   std::vector<MTPrimOutputState> mt_prim_outputs;
   if (multi_thread && !(gs_so && rasterization_disabled)) {
     mt_vertex_base = builder.CreateMul(tid_in_tg, builder.getInt32((uint32_t)max_vertex_out));
-    mt_prim_arr_ty = llvm::ArrayType::get(types._int, std::max(1u, max_p_per_invoc));
+    mt_prim_desc_arr_ty = llvm::ArrayType::get(mt_desc_elem_ty, std::max(1u, max_p_per_invoc));
     if (topology != air::MeshOutputTopology::Point) {
-      mt_prim_desc_arr = builder.CreateAlloca(mt_prim_arr_ty, nullptr, "gs_mt_prim_desc");
+      mt_prim_desc_arr = builder.CreateAlloca(mt_prim_desc_arr_ty, nullptr, "gs_mt_prim_desc");
     }
     for (const auto &po : pShaderInternal->mesh_primitive_outputs) {
       MTPrimOutputState st;
       st.info = po;
+      // RenderTargetArrayIndex / ViewportArrayIndex fit in u16 (D3D11 max 2048 / 16); keep PrimitiveID u32.
+      st.elem_ty = (po.kind == SM50ShaderInternal::MeshPrimitiveOutput::PrimitiveID)
+                       ? (llvm::Type *)types._int
+                       : (llvm::Type *)builder.getInt16Ty();
+      st.arr_ty = llvm::ArrayType::get(st.elem_ty, std::max(1u, max_p_per_invoc));
       if (topology == air::MeshOutputTopology::Triangle || topology == air::MeshOutputTopology::Line) {
         st.prev0 = builder.CreateAlloca(types._int, nullptr, "gs_mt_po_prev0");
         builder.CreateStore(zero_const, st.prev0);
@@ -341,7 +301,7 @@ convert_dxbc_geometry_shader(
         st.prev1 = builder.CreateAlloca(types._int, nullptr, "gs_mt_po_prev1");
         builder.CreateStore(zero_const, st.prev1);
       }
-      st.arr = builder.CreateAlloca(mt_prim_arr_ty, nullptr, "gs_mt_po_arr");
+      st.arr = builder.CreateAlloca(st.arr_ty, nullptr, "gs_mt_po_arr");
       mt_prim_outputs.push_back(st);
     }
   }
@@ -498,21 +458,28 @@ convert_dxbc_geometry_shader(
           auto *prim_done_bb = llvm::BasicBlock::Create(context, "gs_mt_tri_prim_done", function);
           auto *cur_prim_cnt = builder.CreateLoad(types._int, primitive_count);
           auto *emit_prim = builder.CreateAnd(
-              builder.CreateICmpUGE(current_write_vertex, two_const),
+              builder.CreateAnd(
+                  builder.CreateICmpUGE(current_write_vertex, two_const),
+                  builder.CreateICmpULT(current_vertex_with_offset, builder.getInt32((uint32_t)max_vertex_out))
+              ),
               builder.CreateICmpULT(cur_prim_cnt, builder.getInt32(max_p_per_invoc))
           );
           builder.CreateCondBr(emit_prim, prim_bb, prim_done_bb);
           builder.SetInsertPoint(prim_bb);
           auto *v_start = builder.CreateSub(current_vertex_with_offset, two_const);
-          auto *odd_flag = builder.CreateShl(builder.CreateAnd(current_write_vertex, one_const), builder.getInt32(16));
-          auto *desc_val = builder.CreateOr(v_start, odd_flag);
+          auto *odd_flag = builder.CreateShl(
+              builder.CreateAnd(current_write_vertex, one_const), builder.getInt32(mt_desc_use_u8 ? 7 : 8)
+          );
+          auto *desc_val = builder.CreateTrunc(builder.CreateOr(v_start, odd_flag), mt_desc_elem_ty);
           builder.CreateStore(
-              desc_val, builder.CreateGEP(mt_prim_arr_ty, mt_prim_desc_arr, {zero_const, cur_prim_cnt})
+              desc_val, builder.CreateGEP(mt_prim_desc_arr_ty, mt_prim_desc_arr, {zero_const, cur_prim_cnt})
           );
           for (auto &st : mt_prim_outputs) {
+            llvm::Value *po_val = builder.CreateLoad(types._int, st.prev0);
+            if (st.elem_ty != types._int)
+              po_val = builder.CreateTrunc(po_val, st.elem_ty);
             builder.CreateStore(
-                builder.CreateLoad(types._int, st.prev0),
-                builder.CreateGEP(mt_prim_arr_ty, st.arr, {zero_const, cur_prim_cnt})
+                po_val, builder.CreateGEP(st.arr_ty, st.arr, {zero_const, cur_prim_cnt})
             );
           }
           builder.CreateStore(builder.CreateAdd(cur_prim_cnt, one_const), primitive_count);
@@ -620,19 +587,25 @@ convert_dxbc_geometry_shader(
           auto *prim_done_bb = llvm::BasicBlock::Create(context, "gs_mt_line_prim_done", function);
           auto *cur_prim_cnt = builder.CreateLoad(types._int, primitive_count);
           auto *emit_prim = builder.CreateAnd(
-              builder.CreateICmpUGE(current_write_vertex, one_const),
+              builder.CreateAnd(
+                  builder.CreateICmpUGE(current_write_vertex, one_const),
+                  builder.CreateICmpULT(current_vertex_with_offset, builder.getInt32((uint32_t)max_vertex_out))
+              ),
               builder.CreateICmpULT(cur_prim_cnt, builder.getInt32(max_p_per_invoc))
           );
           builder.CreateCondBr(emit_prim, prim_bb, prim_done_bb);
           builder.SetInsertPoint(prim_bb);
           auto *v_start = builder.CreateSub(current_vertex_with_offset, one_const);
           builder.CreateStore(
-              v_start, builder.CreateGEP(mt_prim_arr_ty, mt_prim_desc_arr, {zero_const, cur_prim_cnt})
+              builder.CreateTrunc(v_start, mt_desc_elem_ty),
+              builder.CreateGEP(mt_prim_desc_arr_ty, mt_prim_desc_arr, {zero_const, cur_prim_cnt})
           );
           for (auto &st : mt_prim_outputs) {
+            llvm::Value *po_val = builder.CreateLoad(types._int, st.prev0);
+            if (st.elem_ty != types._int)
+              po_val = builder.CreateTrunc(po_val, st.elem_ty);
             builder.CreateStore(
-                builder.CreateLoad(types._int, st.prev0),
-                builder.CreateGEP(mt_prim_arr_ty, st.arr, {zero_const, cur_prim_cnt})
+                po_val, builder.CreateGEP(st.arr_ty, st.arr, {zero_const, cur_prim_cnt})
             );
           }
           builder.CreateStore(builder.CreateAdd(cur_prim_cnt, one_const), primitive_count);
@@ -711,9 +684,11 @@ convert_dxbc_geometry_shader(
           emit_clip_distances(mesh_vtx);
           air.CreateSetMeshPointSize(mesh_vtx, air.getFloat(1.0));
           for (auto &st : mt_prim_outputs) {
+            llvm::Value *po_val = io.LoadMeshPrimitiveOutputValue(st.info.reg, st.info.mask);
+            if (st.elem_ty != types._int)
+              po_val = builder.CreateTrunc(po_val, st.elem_ty);
             builder.CreateStore(
-                io.LoadMeshPrimitiveOutputValue(st.info.reg, st.info.mask),
-                builder.CreateGEP(mt_prim_arr_ty, st.arr, {zero_const, current_write_vertex})
+                po_val, builder.CreateGEP(st.arr_ty, st.arr, {zero_const, current_write_vertex})
             );
           }
           builder.CreateStore(builder.CreateAdd(current_write_vertex, one_const), primitive_count);
@@ -736,10 +711,8 @@ convert_dxbc_geometry_shader(
   }
 
   auto payload = function->getArg(payload_idx);
-  auto valid_primitive_mask =
-      builder.CreateLoad(types._int, builder.CreateConstInBoundsGEP1_32(types._int, payload, 1));
   auto warp_id =
-      builder.CreateLoad(types._int, builder.CreateConstInBoundsGEP1_32(types._int, payload, 2));
+      builder.CreateLoad(types._int, builder.CreateConstInBoundsGEP1_32(types._int, payload, 1));
 
   resource_map.patch_id = builder.CreateAdd(builder.CreateMul(warp_id, builder.getInt32(warp_primitive_count)), primitive_id_in_warp);
   invocation_id = resource_map.patch_id;
@@ -750,15 +723,23 @@ convert_dxbc_geometry_shader(
     );
   }
 
-  auto input_per_vertex_type = llvm::ArrayType::get(types._int4, pVertexStage->max_output_register);
-  auto input_per_vertex_type_float = llvm::ArrayType::get(types._float4, pVertexStage->max_output_register);
+  const uint32_t vs_regs = std::max(1u, pVertexStage->max_output_register);
+  auto input_per_vertex_type = llvm::ArrayType::get(types._int4, vs_regs);
+  auto input_per_vertex_type_float = llvm::ArrayType::get(types._float4, vs_regs);
+  auto input_ptr_int4_type = llvm::ArrayType::get(input_per_vertex_type, vertex_per_primitive);
+  auto input_ptr_float4_type = llvm::ArrayType::get(input_per_vertex_type_float, vertex_per_primitive);
 
-  auto input_ptr_int4_type = llvm::ArrayType::get(input_per_vertex_type,  vertex_per_primitive);
-  resource_map.input.ptr_int4 = builder.CreateAlloca(input_ptr_int4_type);
-  resource_map.input.ptr_float4 = builder.CreateBitCast(
-      resource_map.input.ptr_int4,
-      llvm::ArrayType::get(input_per_vertex_type_float, vertex_per_primitive)->getPointerTo()
-  );
+  const bool direct_object_data_input =
+      !is_strip || pShaderInternal->gs_input_primitive == D3D10_SB_PRIMITIVE_POINT ||
+      pShaderInternal->gs_input_primitive == D3D10_SB_PRIMITIVE_LINE ||
+      pShaderInternal->gs_input_primitive == D3D10_SB_PRIMITIVE_LINE_ADJ;
+
+  if (!direct_object_data_input) {
+    resource_map.input.ptr_int4 = builder.CreateAlloca(input_ptr_int4_type);
+    resource_map.input.ptr_float4 = builder.CreateBitCast(
+        resource_map.input.ptr_int4, input_ptr_float4_type->getPointerTo()
+    );
+  }
   resource_map.input_element_count = pVertexStage->max_output_register;
 
   resource_map.output.ptr_int4 = builder.CreateAlloca(llvm::ArrayType::get(types._int4, max_output_register));
@@ -770,49 +751,72 @@ convert_dxbc_geometry_shader(
   setup_temp_register(shader_info, resource_map, types, module, builder);
   setup_immediate_constant_buffer(shader_info, resource_map, types, module, builder);
 
+  auto load_prim_mask_valid = [&](llvm::Value *prim_idx) -> llvm::Value * {
+    if (warp_cfg.num_mask_words <= 1u) {
+      auto *mask_word = builder.CreateLoad(types._int, builder.CreateConstInBoundsGEP1_32(types._int, payload, 2));
+      return builder.CreateICmpNE(builder.CreateAnd(mask_word, builder.CreateShl(one_const, prim_idx)), zero_const);
+    }
+    auto *word_idx = builder.CreateLShr(prim_idx, builder.getInt32(5));
+    auto *bit_idx = builder.CreateAnd(prim_idx, builder.getInt32(31));
+    auto *mask_ptr = builder.CreateGEP(types._int, payload, {builder.CreateAdd(word_idx, two_const)});
+    auto *mask_word = builder.CreateLoad(types._int, mask_ptr);
+    return builder.CreateICmpNE(builder.CreateAnd(mask_word, builder.CreateShl(one_const, bit_idx)), zero_const);
+  };
+
   if (multi_thread) {
     auto *in_bounds = builder.CreateICmpULT(linear_invoc_id, builder.getInt32(total_invocations));
     auto *safe_prim_id = builder.CreateSelect(in_bounds, primitive_id_in_warp, zero_const);
-    auto *mask_valid = builder.CreateICmpNE(
-        builder.CreateAnd(valid_primitive_mask, builder.CreateShl(one_const, safe_prim_id)), zero_const
-    );
+    auto *mask_valid = load_prim_mask_valid(safe_prim_id);
     builder.CreateCondBr(builder.CreateAnd(in_bounds, mask_valid), active_, epilogue_bb);
   } else {
-    builder.CreateCondBr(
-        builder.CreateICmpNE(
-            builder.CreateAnd(valid_primitive_mask, builder.CreateShl(one_const, primitive_id_in_warp)), zero_const
-        ),
-        active_, epilogue_bb
-    );
+    builder.CreateCondBr(load_prim_mask_valid(primitive_id_in_warp), active_, epilogue_bb);
   }
   builder.SetInsertPoint(active_);
 
-  auto vertices_ptr = builder.CreateBitCast(
-      builder.CreateConstInBoundsGEP1_32(types._int, function->getArg(payload_idx), 4),
-      types._int4->getPointerTo((uint32_t)air::AddressSpace::object_data)
-  );
+  const uint32_t header_int_offset = warp_cfg.header_bytes / 4u;
+  auto payload_vertices_i32 = builder.CreateConstInBoundsGEP1_32(types._int, payload, header_int_offset);
 
-  auto load_vertex = [&](pvalue vertex_index, uint32_t vid) {
-    for (unsigned reg = 0; reg < pVertexStage->max_output_register; reg++) {
-      builder.CreateStore(
-          builder.CreateLoad(
-              types._int4, builder.CreateGEP(
-                               types._int4, vertices_ptr,
-                               {builder.CreateAdd(
-                                   builder.CreateMul(vertex_index, builder.getInt32(pVertexStage->max_output_register)),
-                                   builder.getInt32(reg)
-                               )}
-                           )
-          ),
-          builder.CreateGEP(
-              input_ptr_int4_type, resource_map.input.ptr_int4,
-              {zero_const, builder.getInt32(vid), builder.getInt32(reg)}
-          )
-      );
-    }
-  };
+  if (direct_object_data_input) {
+    // Lazy object_data loads: point GS input directly into addrspace(6) payload so unused
+    // vertex attributes or early-culled primitives incur zero register/memory copies.
+    pvalue leading_vertex_index = (is_strip && pShaderInternal->gs_input_primitive != D3D10_SB_PRIMITIVE_POINT)
+                                      ? primitive_id_in_warp
+                                      : builder.CreateMul(builder.getInt32(vertex_per_primitive), primitive_id_in_warp);
+    auto *vertices_per_vtx_ptr = builder.CreateBitCast(
+        payload_vertices_i32, input_per_vertex_type->getPointerTo((uint32_t)air::AddressSpace::object_data)
+    );
+    auto *base_vtx_ptr = builder.CreateGEP(input_per_vertex_type, vertices_per_vtx_ptr, {leading_vertex_index});
+    resource_map.input.ptr_int4 = builder.CreateBitCast(
+        base_vtx_ptr, input_ptr_int4_type->getPointerTo((uint32_t)air::AddressSpace::object_data)
+    );
+    resource_map.input.ptr_float4 = builder.CreateBitCast(
+        base_vtx_ptr, input_ptr_float4_type->getPointerTo((uint32_t)air::AddressSpace::object_data)
+    );
+  } else {
+    auto vertices_ptr = builder.CreateBitCast(
+        payload_vertices_i32, types._int4->getPointerTo((uint32_t)air::AddressSpace::object_data)
+    );
 
-  if (is_strip && pShaderInternal->gs_input_primitive != D3D10_SB_PRIMITIVE_POINT) {
+    auto load_vertex = [&](pvalue vertex_index, uint32_t vid) {
+      for (unsigned reg = 0; reg < pVertexStage->max_output_register; reg++) {
+        builder.CreateStore(
+            builder.CreateLoad(
+                types._int4, builder.CreateGEP(
+                                 types._int4, vertices_ptr,
+                                 {builder.CreateAdd(
+                                     builder.CreateMul(vertex_index, builder.getInt32(vs_regs)),
+                                     builder.getInt32(reg)
+                                 )}
+                             )
+            ),
+            builder.CreateGEP(
+                input_ptr_int4_type, resource_map.input.ptr_int4,
+                {zero_const, builder.getInt32(vid), builder.getInt32(reg)}
+            )
+        );
+      }
+    };
+
     auto leading_vertex_index = primitive_id_in_warp;
     switch (pShaderInternal->gs_input_primitive) {
     case microsoft::D3D10_SB_PRIMITIVE_TRIANGLE: {
@@ -828,30 +832,6 @@ convert_dxbc_geometry_shader(
       load_vertex(leading_vertex_index, 0);
       load_vertex(builder.CreateAdd(builder.CreateAdd(leading_vertex_index, builder.getInt32(1)), odd_bit), 1);
       load_vertex(builder.CreateSub(builder.CreateAdd(leading_vertex_index, builder.getInt32(2)), odd_bit), 2);
-      break;
-    }
-    case microsoft::D3D10_SB_PRIMITIVE_LINE: {
-      /*
-      primitive 0: {0, 1}
-      primitive 1: {1, 2}
-      ...
-      primitive n: {n, n+1}
-      */
-      load_vertex(leading_vertex_index, 0);
-      load_vertex(builder.CreateAdd(leading_vertex_index, builder.getInt32(1)), 1);
-      break;
-    }
-    case microsoft::D3D10_SB_PRIMITIVE_LINE_ADJ: {
-      /*
-      primitive 0: {0, 1, 2, 3}
-      primitive 1: {1, 2, 3, 4}
-      ...
-      primitive n: {n, n+1, n+2, n+3}
-      */
-      load_vertex(leading_vertex_index, 0);
-      load_vertex(builder.CreateAdd(leading_vertex_index, builder.getInt32(1)), 1);
-      load_vertex(builder.CreateAdd(leading_vertex_index, builder.getInt32(2)), 2);
-      load_vertex(builder.CreateAdd(leading_vertex_index, builder.getInt32(3)), 3);
       break;
     }
     case microsoft::D3D10_SB_PRIMITIVE_TRIANGLE_ADJ: {
@@ -888,11 +868,6 @@ convert_dxbc_geometry_shader(
           "unhandled geometry shader input primitive strip: " +
           std::to_string((uint32_t)pShaderInternal->gs_input_primitive)
       );
-    }
-  } else {
-    auto leading_vertex_index = builder.CreateMul(builder.getInt32(vertex_per_primitive), primitive_id_in_warp);
-    for (uint32_t vid = 0; vid < vertex_per_primitive; vid++) {
-      load_vertex(builder.CreateAdd(leading_vertex_index, builder.getInt32(vid)), vid);
     }
   }
 
@@ -939,68 +914,132 @@ convert_dxbc_geometry_shader(
       builder.SetInsertPoint(ret_bb);
     } else {
       auto *my_prims = builder.CreateLoad(types._int, primitive_count);
-      // All K <= 32 threads reside in a single SIMD-group, so simd_prefix_exclusive_sum
-      // preserves exact D3D11 primitive ordering in O(1) without threadgroup memory.
-      auto *prim_base = air.CreateSIMDOp(llvm::air::AIRBuilder::simd_sum, my_prims, false, true, false);
-      auto *total_prims = air.CreateSIMDOp(llvm::air::AIRBuilder::simd_sum, my_prims, false, false, false);
-
-      auto *loop_hdr = llvm::BasicBlock::Create(context, "gs_mt_emit_hdr", function);
-      auto *loop_body = llvm::BasicBlock::Create(context, "gs_mt_emit_body", function);
-      auto *loop_exit = llvm::BasicBlock::Create(context, "gs_mt_emit_exit", function);
-      auto *pre_bb = builder.GetInsertBlock();
-      builder.CreateBr(loop_hdr);
-
-      builder.SetInsertPoint(loop_hdr);
-      auto *phi_i = builder.CreatePHI(types._int, 2, "mt_p_idx");
-      phi_i->addIncoming(zero_const, pre_bb);
-      builder.CreateCondBr(builder.CreateICmpULT(phi_i, my_prims), loop_body, loop_exit);
-
-      builder.SetInsertPoint(loop_body);
-      auto *global_p = builder.CreateAdd(prim_base, phi_i);
-      if (topology == air::MeshOutputTopology::Triangle) {
-        auto *desc_val = builder.CreateLoad(
-            types._int, builder.CreateGEP(mt_prim_arr_ty, mt_prim_desc_arr, {zero_const, phi_i})
-        );
-        auto *v_local = builder.CreateAnd(desc_val, builder.getInt32(0xffff));
-        auto *odd_bit = builder.CreateAnd(builder.CreateLShr(desc_val, builder.getInt32(16)), one_const);
-        auto *v0 = builder.CreateAdd(mt_vertex_base, v_local);
-        auto *v1 = builder.CreateAdd(builder.CreateAdd(v0, one_const), odd_bit);
-        auto *v2 = builder.CreateSub(builder.CreateAdd(v0, two_const), odd_bit);
-        auto *triple_p = builder.CreateMul(global_p, builder.getInt32(3));
-        air.CreateSetMeshIndex(triple_p, v0);
-        air.CreateSetMeshIndex(builder.CreateAdd(triple_p, one_const), v1);
-        air.CreateSetMeshIndex(builder.CreateAdd(triple_p, two_const), v2);
-      } else if (topology == air::MeshOutputTopology::Line) {
-        auto *v_local = builder.CreateLoad(
-            types._int, builder.CreateGEP(mt_prim_arr_ty, mt_prim_desc_arr, {zero_const, phi_i})
-        );
-        auto *v0 = builder.CreateAdd(mt_vertex_base, v_local);
-        auto *double_p = builder.CreateMul(global_p, two_const);
-        air.CreateSetMeshIndex(double_p, v0);
-        air.CreateSetMeshIndex(builder.CreateAdd(double_p, one_const), builder.CreateAdd(v0, one_const));
+      const uint32_t num_sg = (mesh_tg_size + 31u) / 32u;
+      llvm::Value *prim_base = nullptr;
+      llvm::Value *total_prims = nullptr;
+      if (num_sg == 1u) {
+        // Single SIMD-group: O(1) prefix sum with zero threadgroup memory.
+        prim_base = air.CreateSIMDOp(llvm::air::AIRBuilder::simd_sum, my_prims, false, true, false);
+        total_prims = air.CreateSIMDOp(llvm::air::AIRBuilder::simd_sum, my_prims, false, false, false);
       } else {
-        air.CreateSetMeshIndex(global_p, builder.CreateAdd(mt_vertex_base, phi_i));
-      }
-      for (auto &st : mt_prim_outputs) {
-        auto *po_val = builder.CreateLoad(types._int, builder.CreateGEP(mt_prim_arr_ty, st.arr, {zero_const, phi_i}));
-        switch (st.info.kind) {
-        case SM50ShaderInternal::MeshPrimitiveOutput::RenderTargetArrayIndex:
-          air.CreateSetMeshRenderTargetArrayIndex(global_p, po_val);
-          break;
-        case SM50ShaderInternal::MeshPrimitiveOutput::ViewportArrayIndex:
-          air.CreateSetMeshViewportArrayIndex(global_p, po_val);
-          break;
-        case SM50ShaderInternal::MeshPrimitiveOutput::PrimitiveID:
-          air.CreateSetMeshPrimitiveID(global_p, po_val);
-          break;
+        // Multi-SIMD-group (e.g. K = 64 -> 2 SIMD groups): per-SG sum in tiny TG array
+        // preserves exact D3D11 primitive ordering across all lanes.
+        auto *sg_totals_ty = llvm::ArrayType::get(types._int, num_sg);
+        auto *sg_totals = new llvm::GlobalVariable(
+            module, sg_totals_ty, false, llvm::GlobalValue::InternalLinkage,
+            llvm::Constant::getNullValue(sg_totals_ty), "gs_mt_sg_totals", nullptr,
+            llvm::GlobalValue::NotThreadLocal, (uint32_t)air::AddressSpace::threadgroup
+        );
+        auto *local_prefix = air.CreateSIMDOp(llvm::air::AIRBuilder::simd_sum, my_prims, false, true, false);
+        auto *sg_sum = air.CreateSIMDOp(llvm::air::AIRBuilder::simd_sum, my_prims, false, false, false);
+        auto *sg_id = builder.CreateLShr(tid_in_tg, builder.getInt32(5));
+        auto *lane_id = builder.CreateAnd(tid_in_tg, builder.getInt32(31));
+        auto *store_sg_bb = llvm::BasicBlock::Create(context, "gs_mt_sg_store", function);
+        auto *after_sg_bb = llvm::BasicBlock::Create(context, "gs_mt_sg_after", function);
+        builder.CreateCondBr(builder.CreateICmpEQ(lane_id, zero_const), store_sg_bb, after_sg_bb);
+        builder.SetInsertPoint(store_sg_bb);
+        builder.CreateStore(sg_sum, builder.CreateGEP(sg_totals_ty, sg_totals, {zero_const, sg_id}));
+        builder.CreateBr(after_sg_bb);
+        builder.SetInsertPoint(after_sg_bb);
+        air.CreateBarrier(llvm::air::MemFlags::Threadgroup);
+        pvalue sg_base = zero_const;
+        pvalue all_sum = zero_const;
+        for (uint32_t s = 0; s < num_sg; s++) {
+          auto *val_s = builder.CreateLoad(
+              types._int, builder.CreateConstInBoundsGEP2_32(sg_totals_ty, sg_totals, 0, s)
+          );
+          if (s + 1u < num_sg) {
+            auto *before_me = builder.CreateICmpULT(builder.getInt32(s), sg_id);
+            sg_base = builder.CreateAdd(sg_base, builder.CreateSelect(before_me, val_s, zero_const));
+          }
+          all_sum = builder.CreateAdd(all_sum, val_s);
         }
+        prim_base = builder.CreateAdd(sg_base, local_prefix);
+        total_prims = all_sum;
       }
-      auto *next_i = builder.CreateAdd(phi_i, one_const);
-      phi_i->addIncoming(next_i, loop_body);
-      builder.CreateBr(loop_hdr);
+
+      auto emit_one_primitive = [&](llvm::Value *local_p_idx, llvm::Value *global_p) {
+        if (topology == air::MeshOutputTopology::Triangle) {
+          auto *raw_desc = builder.CreateLoad(
+              mt_desc_elem_ty, builder.CreateGEP(mt_prim_desc_arr_ty, mt_prim_desc_arr, {zero_const, local_p_idx})
+          );
+          auto *desc_val = builder.CreateZExt(raw_desc, types._int);
+          auto *v_local = builder.CreateAnd(desc_val, builder.getInt32(mt_desc_use_u8 ? 0x7f : 0xff));
+          auto *odd_bit = builder.CreateAnd(
+              builder.CreateLShr(desc_val, builder.getInt32(mt_desc_use_u8 ? 7 : 8)), one_const
+          );
+          auto *v0 = builder.CreateAdd(mt_vertex_base, v_local);
+          auto *v1 = builder.CreateAdd(builder.CreateAdd(v0, one_const), odd_bit);
+          auto *v2 = builder.CreateSub(builder.CreateAdd(v0, two_const), odd_bit);
+          auto *triple_p = builder.CreateMul(global_p, builder.getInt32(3));
+          air.CreateSetMeshIndex(triple_p, v0);
+          air.CreateSetMeshIndex(builder.CreateAdd(triple_p, one_const), v1);
+          air.CreateSetMeshIndex(builder.CreateAdd(triple_p, two_const), v2);
+        } else if (topology == air::MeshOutputTopology::Line) {
+          auto *raw_desc = builder.CreateLoad(
+              mt_desc_elem_ty, builder.CreateGEP(mt_prim_desc_arr_ty, mt_prim_desc_arr, {zero_const, local_p_idx})
+          );
+          auto *v_local = builder.CreateZExt(raw_desc, types._int);
+          auto *v0 = builder.CreateAdd(mt_vertex_base, v_local);
+          auto *double_p = builder.CreateMul(global_p, two_const);
+          air.CreateSetMeshIndex(double_p, v0);
+          air.CreateSetMeshIndex(builder.CreateAdd(double_p, one_const), builder.CreateAdd(v0, one_const));
+        } else {
+          air.CreateSetMeshIndex(global_p, builder.CreateAdd(mt_vertex_base, local_p_idx));
+        }
+        for (auto &st : mt_prim_outputs) {
+          auto *raw_po = builder.CreateLoad(
+              st.elem_ty, builder.CreateGEP(st.arr_ty, st.arr, {zero_const, local_p_idx})
+          );
+          llvm::Value *po_val = (st.elem_ty != types._int) ? builder.CreateZExt(raw_po, types._int) : (llvm::Value *)raw_po;
+          switch (st.info.kind) {
+          case SM50ShaderInternal::MeshPrimitiveOutput::RenderTargetArrayIndex:
+            air.CreateSetMeshRenderTargetArrayIndex(global_p, po_val);
+            break;
+          case SM50ShaderInternal::MeshPrimitiveOutput::ViewportArrayIndex:
+            air.CreateSetMeshViewportArrayIndex(global_p, po_val);
+            break;
+          case SM50ShaderInternal::MeshPrimitiveOutput::PrimitiveID:
+            air.CreateSetMeshPrimitiveID(global_p, po_val);
+            break;
+          }
+        }
+      };
+
+      auto *loop_exit = llvm::BasicBlock::Create(context, "gs_mt_emit_exit", function);
+      if (max_p_per_invoc == 1u) {
+        // Fast path for 1-primitive GS (e.g. instanced CSM / 1-tri expansion): constant index 0
+        // lets SROA completely eliminate private alloca arrays and loop overhead.
+        auto *emit_single_bb = llvm::BasicBlock::Create(context, "gs_mt_emit_one", function);
+        builder.CreateCondBr(builder.CreateICmpNE(my_prims, zero_const), emit_single_bb, loop_exit);
+        builder.SetInsertPoint(emit_single_bb);
+        emit_one_primitive(zero_const, prim_base);
+        builder.CreateBr(loop_exit);
+      } else {
+        auto *loop_hdr = llvm::BasicBlock::Create(context, "gs_mt_emit_hdr", function);
+        auto *loop_body = llvm::BasicBlock::Create(context, "gs_mt_emit_body", function);
+        auto *pre_bb = builder.GetInsertBlock();
+        builder.CreateBr(loop_hdr);
+
+        builder.SetInsertPoint(loop_hdr);
+        auto *phi_i = builder.CreatePHI(types._int, 2, "mt_p_idx");
+        phi_i->addIncoming(zero_const, pre_bb);
+        builder.CreateCondBr(builder.CreateICmpULT(phi_i, my_prims), loop_body, loop_exit);
+
+        builder.SetInsertPoint(loop_body);
+        auto *global_p = builder.CreateAdd(prim_base, phi_i);
+        emit_one_primitive(phi_i, global_p);
+        auto *next_i = builder.CreateAdd(phi_i, one_const);
+        phi_i->addIncoming(next_i, loop_body);
+        builder.CreateBr(loop_hdr);
+      }
 
       builder.SetInsertPoint(loop_exit);
-      air.CreateBarrier(llvm::air::MemFlags::Threadgroup);
+      if (num_sg == 1u) {
+        air.CreateBarrier(llvm::air::MemFlags::None, true);
+      } else {
+        air.CreateBarrier(llvm::air::MemFlags::Threadgroup);
+      }
       auto *set_cnt_bb = llvm::BasicBlock::Create(context, "gs_mt_set_cnt", function);
       auto *ret_bb = llvm::BasicBlock::Create(context, "gs_mt_ret", function);
       builder.CreateCondBr(builder.CreateICmpEQ(tid_in_tg, zero_const), set_cnt_bb, ret_bb);
@@ -1034,7 +1073,9 @@ convert_dxbc_vertex_for_geometry_shader(
   auto shader_info = &(pShaderInternal->shader_info);
 
   bool is_strip = false;
+  bool rasterization_disabled = false;
   uint32_t mesh_tg_size = 1;
+  uint32_t max_object_threads = 0;
 
   uint32_t max_input_register = pShaderInternal->max_input_register;
   uint32_t max_output_register = pShaderInternal->max_output_register;
@@ -1043,9 +1084,20 @@ convert_dxbc_vertex_for_geometry_shader(
   args_get_data<SM50_SHADER_IA_INPUT_LAYOUT, SM50_SHADER_IA_INPUT_LAYOUT_DATA>(pArgs, &ia_layout);
   if (args_get_data<SM50_SHADER_PSO_GEOMETRY_SHADER, SM50_SHADER_PSO_GEOMETRY_SHADER_DATA>(pArgs, &pso_data)) {
     is_strip = pso_data->strip_topology;
+    rasterization_disabled = pso_data->rasterization_disabled;
     if (pso_data->mesh_tg_size > 1)
       mesh_tg_size = pso_data->mesh_tg_size;
+    max_object_threads = pso_data->max_object_threads;
   }
+  const auto warp_cfg = compute_gs_warp_config_from_shaders(
+      pShaderInternal, pGeometryStage, is_strip, rasterization_disabled, max_object_threads
+  );
+  const uint32_t inst_count = std::max(1u, pGeometryStage->gs_instance_count);
+  const uint32_t max_mesh_tg_count = std::max(
+      1u, (mesh_tg_size > 1u)
+              ? ((warp_cfg.warp_primitive_count * inst_count + mesh_tg_size - 1u) / mesh_tg_size)
+              : (warp_cfg.warp_primitive_count * inst_count)
+  );
   SM50_SHADER_METAL_VERSION metal_version = SM50_SHADER_METAL_310;
   SM50_SHADER_FLAG shader_flags = {};
   SM50_SHADER_COMMON_DATA *sm50_common = nullptr;
@@ -1081,13 +1133,15 @@ convert_dxbc_vertex_for_geometry_shader(
                                )
                              : setup_binding_table2(shader_info, func_signature, module);
 
-  uint32_t payload_idx = func_signature.DefineInput(air::InputPayload{.size = 16256});
-  // (warp_size, 1, 1)
+  uint32_t payload_idx = func_signature.DefineInput(air::InputPayload{.size = warp_cfg.payload_bytes});
+  // (vertex_per_warp, 1, 1)
   uint32_t thread_id_idx = func_signature.DefineInput(air::InputThreadPositionInThreadgroup{});
   // (warp_count, instance_count, 1)
-  // warp_count = ceil(index_count / warp_size)
+  // warp_count = ceil(index_count / vertex_increment)
   uint32_t tg_id_idx = func_signature.DefineInput(air::InputThreadgroupPositionInGrid{});
   func_signature.DefineInput(air::InputMeshGridProperties{});
+  func_signature.UseMaxWorkgroupSize(warp_cfg.vertex_per_warp);
+  func_signature.UseMaxMeshWorkgroupSize(max_mesh_tg_count);
   uint32_t draw_argument_idx = func_signature.DefineInput(air::ArgumentBindingBuffer{
       .buffer_size = {},
       .location_index = SM50_BINDING_INDEX_DRAW_ARGUMENTS,
@@ -1161,16 +1215,20 @@ convert_dxbc_vertex_for_geometry_shader(
   );
   resource_map.input_element_count = max_input_register;
 
-  auto [warp_vertex_count, warp_primitive_count, vertex_per_primitive] =
-      get_vertex_primitive_count_in_warp(pGeometryStage->gs_input_primitive, is_strip);
+  const uint32_t vertex_per_warp = warp_cfg.vertex_per_warp;
+  const uint32_t vertex_increment = warp_cfg.vertex_increment;
+  const uint32_t warp_primitive_count = warp_cfg.warp_primitive_count;
+  const uint32_t vertex_per_primitive = warp_cfg.vertex_per_primitive;
+  const uint32_t header_int_offset = warp_cfg.header_bytes / 4u;
+  const uint32_t vs_regs = std::max(1u, max_output_register);
 
   auto payload_output_ptr = builder.CreateConstInBoundsGEP1_32(
-      types._int, payload, 4
+      types._int, payload, header_int_offset
   );
 
   resource_map.output.ptr_int4 = builder.CreateBitCast(
       payload_output_ptr,
-      llvm::ArrayType::get(types._int4, max_output_register)->getPointerTo((uint32_t)air::AddressSpace::object_data)
+      llvm::ArrayType::get(types._int4, vs_regs)->getPointerTo((uint32_t)air::AddressSpace::object_data)
   );
   resource_map.output.ptr_int4 = builder.CreateGEP(
       resource_map.output.ptr_int4->getType()->getNonOpaquePointerElementType(), resource_map.output.ptr_int4,
@@ -1178,7 +1236,7 @@ convert_dxbc_vertex_for_geometry_shader(
   );
   resource_map.output.ptr_float4 = builder.CreateBitCast(
       payload_output_ptr,
-      llvm::ArrayType::get(types._float4, max_output_register)->getPointerTo((uint32_t)air::AddressSpace::object_data)
+      llvm::ArrayType::get(types._float4, vs_regs)->getPointerTo((uint32_t)air::AddressSpace::object_data)
   );
   resource_map.output.ptr_float4 = builder.CreateGEP(
       resource_map.output.ptr_float4->getType()->getNonOpaquePointerElementType(), resource_map.output.ptr_float4,
@@ -1186,11 +1244,6 @@ convert_dxbc_vertex_for_geometry_shader(
   );
 
   resource_map.output_element_count = max_output_register;
-
-  llvm::GlobalVariable *valid_vertex_mask = new llvm::GlobalVariable(
-      module, types._int, false, llvm::GlobalValue::InternalLinkage, llvm::Constant::getNullValue(types._int),
-      "valid_vertex_mask", nullptr, llvm::GlobalValue::NotThreadLocal, (uint32_t)air::AddressSpace::threadgroup
-  );
 
   setup_temp_register(shader_info, resource_map, types, module, builder);
   setup_immediate_constant_buffer(shader_info, resource_map, types, module, builder);
@@ -1210,7 +1263,7 @@ convert_dxbc_vertex_for_geometry_shader(
   };
 
   auto global_index_id =
-      builder.CreateAdd(builder.CreateMul(warp_id, builder.getInt32(warp_vertex_count)), warp_vertex_id);
+      builder.CreateAdd(builder.CreateMul(warp_id, builder.getInt32(vertex_increment)), warp_vertex_id);
 
   if (is_triadj_strip) {
     // 2nd and 32th vertex are not read but 33th and -2th (or 1st) are.
@@ -1235,14 +1288,13 @@ convert_dxbc_vertex_for_geometry_shader(
     );
   }
 
-  // explicit initialization
-  air.CreateAtomicRMW(llvm::AtomicRMWInst::BinOp::And, valid_vertex_mask, builder.getInt32(0));
-
+  auto *entry_exit_bb = builder.GetInsertBlock();
   builder.CreateCondBr(
       builder.CreateICmp(llvm::CmpInst::ICMP_ULT, global_index_id, vertex_count), index_check, will_dispatch
   );
   builder.SetInsertPoint(index_check);
 
+  llvm::BasicBlock *index_reject_bb = nullptr;
   if (is_dyanmic_ib) {
     auto start_index = builder.CreateExtractValue(draw_arguments, 2);
     auto index_format = builder.CreateExtractValue(draw_arguments, 5);
@@ -1260,6 +1312,7 @@ convert_dxbc_vertex_for_geometry_shader(
     builder.SetInsertPoint(finalize_index);
     auto vertex_id = builder.CreatePHI(air.getIntTy(), 3);
     resource_map.vertex_id = vertex_id;
+    index_reject_bb = finalize_index;
     builder.CreateCondBr(
         builder.CreateICmp(llvm::CmpInst::ICMP_NE, builder.getInt32(-1), vertex_id), active, will_dispatch
     );
@@ -1323,6 +1376,7 @@ convert_dxbc_vertex_for_geometry_shader(
       llvm::ConstantInt::get(types._int, 1)
     );
 
+    index_reject_bb = builder.GetInsertBlock();
     builder.CreateCondBr(
         builder.CreateICmp(llvm::CmpInst::ICMP_NE, builder.getInt32(-1), resource_map.vertex_id), active, will_dispatch
     );
@@ -1332,10 +1386,6 @@ convert_dxbc_vertex_for_geometry_shader(
   }
 
   builder.SetInsertPoint(active);
-
-  air.CreateAtomicRMW(
-      llvm::AtomicRMWInst::BinOp::Or, valid_vertex_mask, builder.CreateShl(builder.getInt32(1), warp_vertex_id)
-  );
 
   resource_map.base_vertex_id = builder.CreateExtractValue(draw_arguments, is_indexed_draw ? 3 : 2);
   resource_map.instance_id = instance_id;
@@ -1363,100 +1413,230 @@ convert_dxbc_vertex_for_geometry_shader(
     return err;
   }
 
+  auto *epilogue_exit_bb = builder.GetInsertBlock();
   builder.CreateBr(will_dispatch);
 
   builder.SetInsertPoint(will_dispatch);
 
-  air.CreateBarrier(llvm::air::MemFlags::Threadgroup);
+  auto const zero_const = builder.getInt32(0);
+  auto const one_const = builder.getInt32(1);
+  auto const two_const = builder.getInt32(2);
 
-  builder.CreateCondBr(
-      builder.CreateICmp(llvm::CmpInst::ICMP_EQ, warp_vertex_id, builder.getInt32(0)), dispatch, return_
-  );
-  builder.SetInsertPoint(dispatch);
+  auto emit_mesh_grid_dispatch = [&](llvm::Value *highest_prim_p1) {
+    if (mesh_tg_size > 1u) {
+      auto *active_invoc = (inst_count > 1u)
+                               ? builder.CreateMul(highest_prim_p1, builder.getInt32(inst_count))
+                               : highest_prim_p1;
+      auto *dispatch_x = builder.CreateUDiv(
+          builder.CreateAdd(active_invoc, builder.getInt32(mesh_tg_size - 1u)), builder.getInt32(mesh_tg_size)
+      );
+      auto *grid = builder.CreateInsertElement(air.getInt3(0, 1, 1), dispatch_x, (uint64_t)0);
+      air.CreateSetMeshProperties(grid);
+    } else {
+      auto *grid = builder.CreateInsertElement(air.getInt3(0, inst_count, 1), highest_prim_p1, (uint64_t)0);
+      air.CreateSetMeshProperties(grid);
+    }
+  };
 
-  // TODO: dispatch phase
+  if (!is_indexed_draw && !is_triadj_strip) {
+    // Non-indexed draws have no primitive restart, so primitive validity is closed-form:
+    // zero atomics, zero threadgroup memory, and zero barriers.
+    builder.CreateCondBr(builder.CreateICmpEQ(warp_vertex_id, zero_const), dispatch, return_);
+    builder.SetInsertPoint(dispatch);
 
-  /*
-   * calculate valid primitive mask
-   * calculate primitive indices
-   * pass instance id
-   * pass primitive_id_base
-   */
-
-  pvalue valid_primitive_mask = builder.getInt32(0);
-  auto valid_vertex_result = builder.CreateLoad(types._int, valid_vertex_mask);
-
-  for (unsigned primitive_id = 0; primitive_id < warp_primitive_count; primitive_id++) {
-    pvalue primitive_valid_result = builder.getInt1(1);
-    uint32_t primitive_vertices_mask = 0;
-    // TODO: check primitive is valid
+    auto *base_idx = builder.CreateMul(warp_id, builder.getInt32(vertex_increment));
+    auto *has_rem = builder.CreateICmpUGT(vertex_count, base_idx);
+    auto *diff = builder.CreateSelect(has_rem, builder.CreateSub(vertex_count, base_idx), zero_const);
+    auto *rem_verts = builder.CreateSelect(
+        builder.CreateICmpULT(diff, builder.getInt32(vertex_per_warp)), diff, builder.getInt32(vertex_per_warp)
+    );
+    pvalue raw_p = nullptr;
     if (is_strip && pGeometryStage->gs_input_primitive != D3D10_SB_PRIMITIVE_POINT) {
-      switch (pGeometryStage->gs_input_primitive) {
-      case microsoft::D3D10_SB_PRIMITIVE_TRIANGLE: {
-        primitive_vertices_mask = 0b111 << primitive_id;
-        break;
-      }
-      case microsoft::D3D10_SB_PRIMITIVE_LINE: {
-        primitive_vertices_mask = 0b11 << primitive_id;
-        break;
-      }
-      case microsoft::D3D10_SB_PRIMITIVE_LINE_ADJ: {
-        primitive_vertices_mask = 0b1111 << primitive_id;
-        break;
-      }
-      case microsoft::D3D10_SB_PRIMITIVE_TRIANGLE_ADJ: {
-        auto odd_primitive = primitive_id & 1;
-        auto _2n = primitive_id << 1;
-        primitive_vertices_mask |= 1 << 2 * primitive_id;
-        primitive_vertices_mask |= 1 << 2 * (primitive_id + 1 + odd_primitive);
-        primitive_vertices_mask |= 1 << 2 * (primitive_id + 2 - odd_primitive);
-        primitive_vertices_mask |= 1 << ((odd_primitive ? _2n + 3 : _2n - 2) % 33);
-        primitive_vertices_mask |= 1 << ((6 + 2 * primitive_id) % 31);
-        primitive_vertices_mask |= 1 << (odd_primitive ? _2n - 2 : _2n + 3);
-        break;
-      }
-      default:
-        return llvm::make_error<UnsupportedFeature>(
-            "unhandled geometry shader input primitive strip: " +
-            std::to_string((uint32_t)pGeometryStage->gs_input_primitive)
+      auto *overlap = builder.getInt32(vertex_per_primitive - 1u);
+      auto *enough = builder.CreateICmpUGE(rem_verts, builder.getInt32(vertex_per_primitive));
+      raw_p = builder.CreateSelect(enough, builder.CreateSub(rem_verts, overlap), zero_const);
+    } else if (vertex_per_primitive == 1u) {
+      raw_p = rem_verts;
+    } else {
+      raw_p = builder.CreateUDiv(rem_verts, builder.getInt32(vertex_per_primitive));
+    }
+    auto *valid_prim_count = builder.CreateSelect(
+        builder.CreateICmpULT(raw_p, builder.getInt32(warp_primitive_count)), raw_p,
+        builder.getInt32(warp_primitive_count)
+    );
+
+    builder.CreateStore(instance_id, builder.CreateConstInBoundsGEP1_32(types._int, payload, 0));
+    builder.CreateStore(warp_id, builder.CreateConstInBoundsGEP1_32(types._int, payload, 1));
+    for (uint32_t w = 0; w < warp_cfg.num_mask_words; w++) {
+      auto *base_w = builder.getInt32(w * 32u);
+      auto *has_w = builder.CreateICmpUGT(valid_prim_count, base_w);
+      auto *rem_w = builder.CreateSelect(has_w, builder.CreateSub(valid_prim_count, base_w), zero_const);
+      auto *full_w = builder.CreateICmpUGE(rem_w, builder.getInt32(32));
+      auto *shift_amt = builder.CreateSelect(full_w, zero_const, rem_w);
+      auto *part_mask = builder.CreateSub(builder.CreateShl(one_const, shift_amt), one_const);
+      auto *mask_w = builder.CreateSelect(full_w, builder.getInt32(0xffffffffu), part_mask);
+      builder.CreateStore(mask_w, builder.CreateConstInBoundsGEP1_32(types._int, payload, 2u + w));
+    }
+    emit_mesh_grid_dispatch(valid_prim_count);
+    builder.CreateBr(return_);
+  } else {
+    // Indexed draws (or triadj_strip): zero-atomic simd_ballot per SIMD group + parallel
+    // per-thread primitive validity check + simd_ballot into payload valid_primitive_mask[].
+    auto *is_valid_phi = builder.CreatePHI(builder.getInt1Ty(), index_reject_bb ? 3 : 2, "vtx_valid");
+    is_valid_phi->addIncoming(builder.getInt1(false), entry_exit_bb);
+    if (index_reject_bb)
+      is_valid_phi->addIncoming(builder.getInt1(false), index_reject_bb);
+    is_valid_phi->addIncoming(builder.getInt1(true), epilogue_exit_bb);
+
+    auto *vtx_ballot32 = builder.CreateTrunc(air.CreateSIMDBallot(is_valid_phi), types._int);
+    const uint32_t num_sg = (vertex_per_warp + 31u) / 32u;
+    auto *sg_id = builder.CreateLShr(warp_vertex_id, builder.getInt32(5));
+    auto *lane_id = builder.CreateAnd(warp_vertex_id, builder.getInt32(31));
+
+    pvalue prim_ballot32 = nullptr;
+    if (pGeometryStage->gs_input_primitive == D3D10_SB_PRIMITIVE_POINT) {
+      prim_ballot32 = vtx_ballot32;
+    } else if (num_sg == 1u) {
+      auto *in_prim_range = builder.CreateICmpULT(warp_vertex_id, builder.getInt32(warp_primitive_count));
+      auto *safe_p = builder.CreateSelect(in_prim_range, warp_vertex_id, zero_const);
+      pvalue prim_valid = nullptr;
+      if (is_triadj_strip) {
+        auto *odd_p = builder.CreateAnd(safe_p, one_const);
+        auto *_2n = builder.CreateShl(safe_p, one_const);
+        auto *is_odd_p = builder.CreateICmpNE(odd_p, zero_const);
+        auto *_2np3 = builder.CreateAdd(_2n, builder.getInt32(3));
+        auto *_2nm2 = builder.CreateSub(_2n, two_const);
+        auto *b0 = _2n;
+        auto *b1 = builder.CreateShl(builder.CreateAdd(builder.CreateAdd(safe_p, one_const), odd_p), one_const);
+        auto *b2 = builder.CreateShl(builder.CreateSub(builder.CreateAdd(safe_p, two_const), odd_p), one_const);
+        auto *b3 = builder.CreateURem(builder.CreateSelect(is_odd_p, _2np3, _2nm2), builder.getInt32(33));
+        auto *b4 = builder.CreateURem(builder.CreateAdd(_2n, builder.getInt32(6)), builder.getInt32(31));
+        auto *b5 = builder.CreateSelect(is_odd_p, _2nm2, _2np3);
+        pvalue req_mask = builder.CreateShl(one_const, b0);
+        req_mask = builder.CreateOr(req_mask, builder.CreateShl(one_const, b1));
+        req_mask = builder.CreateOr(req_mask, builder.CreateShl(one_const, b2));
+        req_mask = builder.CreateOr(req_mask, builder.CreateShl(one_const, b3));
+        req_mask = builder.CreateOr(req_mask, builder.CreateShl(one_const, b4));
+        req_mask = builder.CreateOr(req_mask, builder.CreateShl(one_const, b5));
+        prim_valid = builder.CreateAnd(
+            in_prim_range, builder.CreateICmpEQ(builder.CreateAnd(vtx_ballot32, req_mask), req_mask)
+        );
+      } else {
+        pvalue v0 = (is_strip && pGeometryStage->gs_input_primitive != D3D10_SB_PRIMITIVE_POINT)
+                        ? safe_p
+                        : builder.CreateMul(safe_p, builder.getInt32(vertex_per_primitive));
+        uint32_t need_mask_u32 =
+            (vertex_per_primitive >= 32u) ? 0xffffffffu : ((1u << vertex_per_primitive) - 1u);
+        auto *need_mask = builder.getInt32(need_mask_u32);
+        auto *shifted = builder.CreateLShr(vtx_ballot32, v0);
+        prim_valid = builder.CreateAnd(
+            in_prim_range, builder.CreateICmpEQ(builder.CreateAnd(shifted, need_mask), need_mask)
         );
       }
+      prim_ballot32 = builder.CreateTrunc(air.CreateSIMDBallot(prim_valid), types._int);
     } else {
-      // primitive is valid if all vertex is valid
-      for (unsigned vid_in_prim = 0; vid_in_prim < vertex_per_primitive; vid_in_prim++) {
-        primitive_vertices_mask |= (1 << (vid_in_prim + vertex_per_primitive * primitive_id));
-      }
+      // Multi-SIMD Object TG (up to 512 vertices / 16 SIMD groups):
+      // Each SIMD group stores its 32-bit vertex ballot once (zero atomics), then threads
+      // check primitive validity in parallel and ballot into per-word primitive masks.
+      auto *vtx_words_ty = llvm::ArrayType::get(types._int, num_sg + 1u);
+      auto *vtx_words = new llvm::GlobalVariable(
+          module, vtx_words_ty, false, llvm::GlobalValue::InternalLinkage,
+          llvm::Constant::getNullValue(vtx_words_ty), "gs_obj_vtx_words", nullptr,
+          llvm::GlobalValue::NotThreadLocal, (uint32_t)air::AddressSpace::threadgroup
+      );
+      auto *store_vtx_bb = llvm::BasicBlock::Create(context, "gs_obj_vtx_store", function);
+      auto *after_vtx_bb = llvm::BasicBlock::Create(context, "gs_obj_vtx_after", function);
+      builder.CreateCondBr(builder.CreateICmpEQ(lane_id, zero_const), store_vtx_bb, after_vtx_bb);
+      builder.SetInsertPoint(store_vtx_bb);
+      builder.CreateStore(vtx_ballot32, builder.CreateGEP(vtx_words_ty, vtx_words, {zero_const, sg_id}));
+      auto *zero_sent_bb = llvm::BasicBlock::Create(context, "gs_obj_sent_zero", function);
+      builder.CreateCondBr(builder.CreateICmpEQ(warp_vertex_id, zero_const), zero_sent_bb, after_vtx_bb);
+      builder.SetInsertPoint(zero_sent_bb);
+      builder.CreateStore(zero_const, builder.CreateConstInBoundsGEP2_32(vtx_words_ty, vtx_words, 0, num_sg));
+      builder.CreateBr(after_vtx_bb);
+
+      builder.SetInsertPoint(after_vtx_bb);
+      air.CreateBarrier(llvm::air::MemFlags::Threadgroup);
+
+      auto *in_prim_range = builder.CreateICmpULT(warp_vertex_id, builder.getInt32(warp_primitive_count));
+      auto *safe_p = builder.CreateSelect(in_prim_range, warp_vertex_id, zero_const);
+      pvalue v0 = (is_strip && pGeometryStage->gs_input_primitive != D3D10_SB_PRIMITIVE_POINT)
+                      ? safe_p
+                      : builder.CreateMul(safe_p, builder.getInt32(vertex_per_primitive));
+      auto *w_idx = builder.CreateLShr(v0, builder.getInt32(5));
+      auto *bit_off = builder.CreateAnd(v0, builder.getInt32(31));
+      auto *lo32 = builder.CreateLoad(types._int, builder.CreateGEP(vtx_words_ty, vtx_words, {zero_const, w_idx}));
+      auto *hi32 = builder.CreateLoad(
+          types._int, builder.CreateGEP(vtx_words_ty, vtx_words, {zero_const, builder.CreateAdd(w_idx, one_const)})
+      );
+      auto *lo64 = builder.CreateZExt(lo32, builder.getInt64Ty());
+      auto *hi64 = builder.CreateShl(builder.CreateZExt(hi32, builder.getInt64Ty()), builder.getInt64(32));
+      auto *bits64 = builder.CreateOr(lo64, hi64);
+      auto *shifted64 = builder.CreateLShr(bits64, builder.CreateZExt(bit_off, builder.getInt64Ty()));
+      uint64_t need_mask_u64 =
+          (vertex_per_primitive >= 32u) ? 0xffffffffULL : ((1ULL << vertex_per_primitive) - 1ULL);
+      auto *need_mask64 = builder.getInt64(need_mask_u64);
+      auto *prim_valid = builder.CreateAnd(
+          in_prim_range, builder.CreateICmpEQ(builder.CreateAnd(shifted64, need_mask64), need_mask64)
+      );
+      prim_ballot32 = builder.CreateTrunc(air.CreateSIMDBallot(prim_valid), types._int);
     }
-    primitive_valid_result = builder.CreateICmpEQ(
-        builder.CreateAnd(builder.getInt32(primitive_vertices_mask), valid_vertex_result),
-        builder.getInt32(primitive_vertices_mask)
-    );
 
-    valid_primitive_mask = builder.CreateOr(
-        valid_primitive_mask,
-        builder.CreateShl(builder.CreateZExt(primitive_valid_result, ctx.types._int), builder.getInt32(primitive_id))
-    );
+    if (warp_cfg.num_mask_words <= 1u) {
+      builder.CreateCondBr(builder.CreateICmpEQ(warp_vertex_id, zero_const), dispatch, return_);
+      builder.SetInsertPoint(dispatch);
+      builder.CreateStore(instance_id, builder.CreateConstInBoundsGEP1_32(types._int, payload, 0));
+      builder.CreateStore(warp_id, builder.CreateConstInBoundsGEP1_32(types._int, payload, 1));
+      builder.CreateStore(prim_ballot32, builder.CreateConstInBoundsGEP1_32(types._int, payload, 2));
+      auto *word_hi = builder.CreateSub(builder.getInt32(32), air.CreateCountZero(prim_ballot32, false));
+      auto *highest_prim_p1 = builder.CreateSelect(
+          builder.CreateICmpNE(prim_ballot32, zero_const), word_hi, zero_const
+      );
+      emit_mesh_grid_dispatch(highest_prim_p1);
+      builder.CreateBr(return_);
+    } else {
+      auto *prim_words_ty = llvm::ArrayType::get(types._int, warp_cfg.num_mask_words);
+      auto *prim_words = new llvm::GlobalVariable(
+          module, prim_words_ty, false, llvm::GlobalValue::InternalLinkage,
+          llvm::Constant::getNullValue(prim_words_ty), "gs_obj_prim_words", nullptr,
+          llvm::GlobalValue::NotThreadLocal, (uint32_t)air::AddressSpace::threadgroup
+      );
+      auto *should_store = builder.CreateAnd(
+          builder.CreateICmpEQ(lane_id, zero_const),
+          builder.CreateICmpULT(sg_id, builder.getInt32(warp_cfg.num_mask_words))
+      );
+      auto *store_prim_bb = llvm::BasicBlock::Create(context, "gs_obj_prim_store", function);
+      auto *after_prim_bb = llvm::BasicBlock::Create(context, "gs_obj_prim_after", function);
+      builder.CreateCondBr(should_store, store_prim_bb, after_prim_bb);
+      builder.SetInsertPoint(store_prim_bb);
+      builder.CreateStore(prim_ballot32, builder.CreateGEP(prim_words_ty, prim_words, {zero_const, sg_id}));
+      builder.CreateStore(
+          prim_ballot32, builder.CreateGEP(types._int, payload, {builder.CreateAdd(sg_id, two_const)})
+      );
+      builder.CreateBr(after_prim_bb);
+
+      builder.SetInsertPoint(after_prim_bb);
+      air.CreateBarrier(llvm::air::MemFlags::Threadgroup);
+      builder.CreateCondBr(builder.CreateICmpEQ(warp_vertex_id, zero_const), dispatch, return_);
+      builder.SetInsertPoint(dispatch);
+
+      builder.CreateStore(instance_id, builder.CreateConstInBoundsGEP1_32(types._int, payload, 0));
+      builder.CreateStore(warp_id, builder.CreateConstInBoundsGEP1_32(types._int, payload, 1));
+      pvalue highest_prim_p1 = zero_const;
+      for (uint32_t w = 0; w < warp_cfg.num_mask_words; w++) {
+        auto *mask_w = builder.CreateLoad(
+            types._int, builder.CreateConstInBoundsGEP2_32(prim_words_ty, prim_words, 0, w)
+        );
+        auto *word_hi = builder.CreateSub(builder.getInt32(32), air.CreateCountZero(mask_w, false));
+        auto *cand = builder.CreateAdd(builder.getInt32(w * 32u), word_hi);
+        highest_prim_p1 = builder.CreateSelect(
+            builder.CreateICmpNE(mask_w, zero_const), cand, highest_prim_p1
+        );
+      }
+      emit_mesh_grid_dispatch(highest_prim_p1);
+      builder.CreateBr(return_);
+    }
   }
-
-  builder.CreateStore(instance_id, builder.CreateConstInBoundsGEP1_32(types._int, payload, 0));
-
-  builder.CreateStore(valid_primitive_mask, builder.CreateConstInBoundsGEP1_32(types._int, payload, 1));
-
-  builder.CreateStore(warp_id, builder.CreateConstInBoundsGEP1_32(types._int, payload, 2));
-
-  if (mesh_tg_size > 1) {
-    uint32_t inst_count = std::max(1u, pGeometryStage->gs_instance_count);
-    uint32_t total_invocations = warp_primitive_count * inst_count;
-    uint32_t mesh_tg_count = (total_invocations + mesh_tg_size - 1u) / mesh_tg_size;
-    auto has_any_prim = builder.CreateICmpNE(valid_primitive_mask, builder.getInt32(0));
-    auto dispatch_x = builder.CreateSelect(has_any_prim, builder.getInt32(mesh_tg_count), builder.getInt32(0));
-    auto grid = builder.CreateInsertElement(air.getInt3(0, 1, 1), dispatch_x, (uint64_t)0);
-    air.CreateSetMeshProperties(grid);
-  } else {
-    air.CreateSetMeshProperties(air.getInt3(warp_primitive_count, pGeometryStage->gs_instance_count, 1));
-  }
-
-  builder.CreateBr(return_);
 
   builder.SetInsertPoint(return_);
 
