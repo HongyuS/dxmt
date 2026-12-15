@@ -723,6 +723,12 @@ _MTLDevice_newMeshRenderPipelineState(void *obj) {
 
   descriptor.meshThreadgroupSizeIsMultipleOfThreadExecutionWidth = info->mesh_tgsize_is_multiple_of_sgwidth;
   descriptor.objectThreadgroupSizeIsMultipleOfThreadExecutionWidth = info->object_tgsize_is_multiple_of_sgwidth;
+  if (info->max_total_threads_per_object_threadgroup)
+    descriptor.maxTotalThreadsPerObjectThreadgroup = info->max_total_threads_per_object_threadgroup;
+  if (info->max_total_threads_per_mesh_threadgroup)
+    descriptor.maxTotalThreadsPerMeshThreadgroup = info->max_total_threads_per_mesh_threadgroup;
+  if (info->max_total_threadgroups_per_mesh_grid)
+    descriptor.maxTotalThreadgroupsPerMeshGrid = info->max_total_threadgroups_per_mesh_grid;
   descriptor.supportIndirectCommandBuffers = info->support_indirect_command_buffers;
 
   MTLPipelineOption options = MTLPipelineOptionNone;

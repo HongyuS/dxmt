@@ -855,6 +855,10 @@ struct WMTMeshRenderPipelineInfo {
   bool fail_on_binary_archive_miss;
   bool support_indirect_command_buffers;
   uint8_t padding[5];
+  uint32_t max_total_threads_per_object_threadgroup;
+  uint32_t max_total_threads_per_mesh_threadgroup;
+  uint32_t max_total_threadgroups_per_mesh_grid;
+  uint32_t padding2;
 };
 
 WINEMETAL_API obj_handle_t

@@ -1227,6 +1227,10 @@ InitializeMeshRenderPipelineInfo(WMTMeshRenderPipelineInfo &info) {
   info.num_binary_archives_for_lookup = 0;
   info.fail_on_binary_archive_miss = false;
   info.support_indirect_command_buffers = false;
+  info.max_total_threads_per_object_threadgroup = 0;
+  info.max_total_threads_per_mesh_threadgroup = 0;
+  info.max_total_threadgroups_per_mesh_grid = 0;
+  info.padding2 = 0;
 }
 
 inline void
