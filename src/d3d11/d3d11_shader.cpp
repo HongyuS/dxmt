@@ -22,6 +22,16 @@ getGlobalShaderFlag() {
   return shader_flag;
 };
 
+SM50_SHADER_FLAG
+getDeviceShaderFlag(MTLD3D11Device *pDevice) {
+  SM50_SHADER_FLAG flags = getGlobalShaderFlag();
+  if (pDevice->GetMTLDevice().supportsFamily(WMTGPUFamilyApple7) &&
+      (SM50_SHADER_METAL_VERSION)pDevice->GetDXMTDevice().metalVersion() >= SM50_SHADER_METAL_310) {
+    flags = (SM50_SHADER_FLAG)(flags | SM50_SHADER_FLAG_NARROW_VARYINGS);
+  }
+  return flags;
+}
+
 template <typename Proc>
 class GeneralShaderCompileTask : public CompiledShader {
 public:
@@ -31,7 +41,7 @@ public:
         shader_(shader), variant_digest_(variant_digest) {
     sm50_common.type = SM50_SHADER_COMMON;
     sm50_common.metal_version = (SM50_SHADER_METAL_VERSION)pDevice->GetDXMTDevice().metalVersion();
-    sm50_common.flags = getGlobalShaderFlag();
+    sm50_common.flags = getDeviceShaderFlag(pDevice);
     sm50_common.next = nullptr;
   }
 
@@ -121,7 +131,7 @@ std::unique_ptr<CompiledShader>
 CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
                     ShaderVariantVertex variant) {
   Sha1HashState h;
-  h.update(getGlobalShaderFlag());
+  h.update(getDeviceShaderFlag(pDevice));
   h.update(variant.gs_passthrough);
   h.update(variant.rasterization_disabled);
   if (variant.input_layout_handle)
@@ -167,7 +177,7 @@ std::unique_ptr<CompiledShader>
 CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
                     ShaderVariantPixel variant) {
   Sha1HashState h;
-  h.update(getGlobalShaderFlag());
+  h.update(getDeviceShaderFlag(pDevice));
   h.update(variant.sample_mask);
   h.update(variant.unorm_output_reg_mask);
   h.update(variant.uint_output_reg_mask);
@@ -209,7 +219,7 @@ std::unique_ptr<CompiledShader>
 CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
                     ShaderVariantDefault) {
   Sha1HashState h;
-  h.update(getGlobalShaderFlag());
+  h.update(getDeviceShaderFlag(pDevice));
   auto variant_digest = h.final();
   std::string func_name = "cs_" + shader->sha1().string().substr(0, 8) + "_" + variant_digest.string() + "_a" + std::to_string(AIRCONV_VERSION);
   auto proc = [=](const char *func_name, SM50_SHADER_COMMON_DATA *common) -> sm50_bitcode_t  {
@@ -232,7 +242,7 @@ std::unique_ptr<CompiledShader>
 CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
                     ShaderVariantTessellationVertexHull variant) {
   Sha1HashState h;
-  h.update(getGlobalShaderFlag());
+  h.update(getDeviceShaderFlag(pDevice));
   h.update(variant.vertex_shader_handle->sha1());
   h.update(variant.index_buffer_format);
   h.update(variant.max_potential_tess_factor);
@@ -281,7 +291,7 @@ std::unique_ptr<CompiledShader>
 CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
                     ShaderVariantTessellationDomain variant) {
   Sha1HashState h;
-  h.update(getGlobalShaderFlag());
+  h.update(getDeviceShaderFlag(pDevice));
   h.update(variant.hull_shader_handle->sha1());
   h.update(variant.gs_passthrough);
   h.update(variant.rasterization_disabled);
@@ -322,7 +332,7 @@ std::unique_ptr<CompiledShader>
 CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
                     ShaderVariantVertexStreamOutput variant) {
   Sha1HashState h;
-  h.update(getGlobalShaderFlag());
+  h.update(getDeviceShaderFlag(pDevice));
   h.update(((IMTLD3D11StreamOutputLayout *)variant.stream_output_layout_handle)->Digest());
   h.update(variant.index_buffer_format);
   if (variant.input_layout_handle)
@@ -380,7 +390,7 @@ std::unique_ptr<CompiledShader>
 CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
                     ShaderVariantGeometryVertex variant) {
   Sha1HashState h;
-  h.update(getGlobalShaderFlag());
+  h.update(getDeviceShaderFlag(pDevice));
   h.update(variant.geometry_shader_handle->sha1());
   h.update(variant.index_buffer_format);
   h.update(variant.strip_topology);
@@ -433,7 +443,7 @@ std::unique_ptr<CompiledShader>
 CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
                     ShaderVariantGeometry variant) {
   Sha1HashState h;
-  h.update(getGlobalShaderFlag());
+  h.update(getDeviceShaderFlag(pDevice));
   h.update(variant.vertex_shader_handle->sha1());
   h.update(variant.strip_topology);
   h.update(variant.rasterization_disabled);

@@ -530,17 +530,23 @@ auto FunctionSignatureBuilder::CreateFunction(
   std::vector<Metadata *> metadata_mesh_vertex_output;
   std::vector<Metadata *> metadata_mesh_primitive_output;
 
+  const bool allow_narrow_varyings =
+      module.getModuleFlag("agx.allow_mismatched_component_counts") != nullptr;
+
   for (auto &item : enumerate(mesh_vertex_outputs)) {
     auto output = item.value();
     StreamMDHelper md;
     std::visit(
         patterns{
             [&](const OutputMeshData &vertex_out) {
+              auto out_type = (allow_narrow_varyings && vertex_out.narrow_type.has_value())
+                                  ? vertex_out.narrow_type.value()
+                                  : vertex_out.type;
               md.string("air.mesh_vertex_data")
                   ->integer(vertex_out.index)
                   ->string("user(" + vertex_out.user + ")")
                   ->string("air.arg_type_name")
-                  ->string(get_name(vertex_out.type))
+                  ->string(get_name(out_type))
                   ->string("air.arg_name")
                   ->string(vertex_out.user);
             },

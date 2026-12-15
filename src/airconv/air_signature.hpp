@@ -500,6 +500,7 @@ struct OutputMeshData {
   std::string user;
   MSLScalerOrVectorType type;
   uint32_t index;
+  std::optional<MSLScalerOrVectorType> narrow_type = std::nullopt;
 
   bool operator==(OutputMeshData const& rhs) const { return user == rhs.user && index == rhs.index; }
 };

@@ -20,12 +20,13 @@ public:
   IOHelper(llvm::air::AIRBuilder &air, llvm::Function *function, air::AirType &types, io_binding_map &io_legacy);
 
   llvm::Error InitializeInput(
-      uint32_t FromFunctionArgumentIndex, uint32_t ToRegister, uint32_t Mask, bool InvertWComponent = false
+      uint32_t FromFunctionArgumentIndex, uint32_t ToRegister, uint32_t Mask, bool InvertWComponent = false,
+      uint32_t StartComponent = 0
   );
 
   llvm::Error InitializeInterpolatedInput(
       uint32_t FromFunctionArgumentIndex, uint32_t ToRegister, uint32_t Mask,
-      air::Interpolation Interpolation, uint32_t AtSampleIndex
+      air::Interpolation Interpolation, uint32_t AtSampleIndex, uint32_t StartComponent = 0
   );
 
   llvm::Error PullVertexInput(
@@ -48,7 +49,9 @@ public:
   llvm::Error CreateCoverageMaskOutputRegister();
 
   llvm::Value *
-  PopulateOutput(uint32_t FromRegister, uint32_t Mask, llvm::Value *StructRet, uint32_t AtElement);
+  PopulateOutput(
+      uint32_t FromRegister, uint32_t Mask, llvm::Value *StructRet, uint32_t AtElement, uint32_t StartComponent = 0
+  );
 
   llvm::Value *
   PopulateOutputFixUnorm(uint32_t FromRegister, uint32_t Mask, llvm::Value *StructRet, uint32_t AtElement);
@@ -86,15 +89,20 @@ public:
 
   void PopulateMeshOutputVertexData(
       uint32_t FromRegister, uint32_t Mask, uint32_t Index, llvm::Value *VertexId,
-      air::MSLScalerOrVectorType DesiredType
+      air::MSLScalerOrVectorType DesiredType,
+      std::optional<air::MSLScalerOrVectorType> NarrowType = std::nullopt, uint32_t NarrowStartComponent = 0
   );
 
 private:
   llvm::Value *LoadFromArrayAt(llvm::Value *Array, llvm::Value *Index);
   llvm::Value *LoadFromVec4ArrayMasked(llvm::Value *Array, llvm::Value *Index, uint32_t Mask);
-  llvm::Error StoreAtVec4ArrayMasked(llvm::Value *Array, llvm::Value *Index, llvm::Value *MaybeVec4, uint32_t Mask);
+  llvm::Error StoreAtVec4ArrayMasked(
+      llvm::Value *Array, llvm::Value *Index, llvm::Value *MaybeVec4, uint32_t Mask, uint32_t StartComponent = 0
+  );
   llvm::Value *ExtendToVec4(llvm::Value *Value);
-  llvm::Value *ToDesiredTypeFromIntVec4(llvm::Value *Vec4, llvm::Type *Desired, uint32_t Mask);
+  llvm::Value *ToDesiredTypeFromIntVec4(
+      llvm::Value *Vec4, llvm::Type *Desired, uint32_t Mask, uint32_t StartComponent = 0
+  );
   llvm::Value *GetFloat4Splat(float Value);
 
   llvm::air::AIRBuilder &air;

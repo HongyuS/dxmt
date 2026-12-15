@@ -382,6 +382,8 @@ void MetallibWriter::Write(llvm::Module &module, raw_ostream &OS) {
    * pre-compat behavior of this writer.  See needsLegacyAIRCompat. */
   const bool legacy_air = needsLegacyAIRCompat(module);
   if (legacy_air) {
+    assert(module.getModuleFlag("agx.allow_mismatched_component_counts") == nullptr &&
+           "agx.allow_mismatched_component_counts must not be emitted on legacy AIR (< 2.6)");
     lowerModernIntrinsics(module);
   }
   pruneUnusedFragmentInputs(module);

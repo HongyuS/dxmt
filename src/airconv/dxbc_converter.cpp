@@ -358,6 +358,7 @@ llvm::Error convert_dxbc_pixel_shader(
     SignatureContext sig_ctx(prologue, epilogue, func_signature, resource_map);
     sig_ctx.dual_source_blending = pso_dual_source_blending;
     sig_ctx.disable_depth_output = pso_disable_depth_output;
+    sig_ctx.narrow_varyings = module.getModuleFlag("agx.allow_mismatched_component_counts") != nullptr;
     sig_ctx.pull_mode_reg_mask = shader_info->pull_mode_reg_mask;
     sig_ctx.unorm_output_reg_mask = pso_unorm_output_reg_mask;
     sig_ctx.pso_sample_mask = pso_sample_mask;
@@ -610,6 +611,7 @@ llvm::Error convert_dxbc_vertex_shader(
     SignatureContext sig_ctx(prologue, epilogue, func_signature, resource_map);
     sig_ctx.ia_layout = ia_layout;
     sig_ctx.skip_vertex_output = rasterization_disabled;
+    sig_ctx.narrow_varyings = module.getModuleFlag("agx.allow_mismatched_component_counts") != nullptr;
     for (auto &p : pShaderInternal->signature_handlers) {
       p(sig_ctx);
     }
@@ -618,7 +620,9 @@ llvm::Error convert_dxbc_vertex_shader(
       if(out.isSystemValue()) continue;
       func_signature.DefineOutput(air::OutputVertex{
         .user = out.consistentAttributeName(),
-        .type = to_msl_type(out.componentType()),
+        .type = sig_ctx.narrow_varyings
+            ? to_msl_type(out.componentType(), varying_component_count(out.mask()))
+            : to_msl_type(out.componentType()),
       });
     }
   }
@@ -1346,6 +1350,20 @@ AIRCONV_API void SM50Destroy(sm50_shader_t pShader) {
   delete (dxmt::dxbc::SM50ShaderInternal *)pShader;
 }
 
+static void
+maybe_enable_narrow_varyings(llvm::Module &module, const SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs) {
+  SM50_SHADER_METAL_VERSION metal_version = SM50_SHADER_METAL_310;
+  SM50_SHADER_FLAG shader_flags = {};
+  SM50_SHADER_COMMON_DATA *sm50_common = nullptr;
+  if (dxmt::dxbc::args_get_data<SM50_SHADER_COMMON, SM50_SHADER_COMMON_DATA>(pArgs, &sm50_common)) {
+    metal_version = sm50_common->metal_version;
+    shader_flags = sm50_common->flags;
+  }
+  if ((shader_flags & SM50_SHADER_FLAG_NARROW_VARYINGS) && metal_version >= SM50_SHADER_METAL_310) {
+    module.addModuleFlag(llvm::Module::ModFlagBehavior::Max, "agx.allow_mismatched_component_counts", 1);
+  }
+}
+
 AIRCONV_API int SM50Compile(
   sm50_shader_t pShader, SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs,
   const char *FunctionName, sm50_bitcode_t *ppBitcode, sm50_error_t *ppError
@@ -1372,6 +1390,7 @@ AIRCONV_API int SM50Compile(
 
   auto pModule = std::make_unique<Module>("shader.air", context);
   initializeModule(*pModule);
+  maybe_enable_narrow_varyings(*pModule, pArgs);
 
   if (auto err = dxmt::dxbc::convertDXBC(
         pShader, FunctionName, context, *pModule, pArgs
@@ -1490,6 +1509,7 @@ AIRCONV_API int SM50CompileTessellationPipelineDomain(
 
   auto pModule = std::make_unique<Module>("shader.air", context);
   initializeModule(*pModule);
+  maybe_enable_narrow_varyings(*pModule, pDomainShaderArgs);
 
   if (auto err = dxmt::dxbc::convert_dxbc_tesselator_domain_shader(
         (dxbc::SM50ShaderInternal *)pDomainShader, FunctionName,
@@ -1610,6 +1630,7 @@ AIRCONV_API int SM50CompileGeometryPipelineGeometry(
 
   auto pModule = std::make_unique<Module>("shader.air", context);
   initializeModule(*pModule);
+  maybe_enable_narrow_varyings(*pModule, pGeometryShaderArgs);
 
   if (auto err = dxmt::dxbc::convert_dxbc_geometry_shader(
         (dxbc::SM50ShaderInternal *)pGeometryShader, FunctionName,

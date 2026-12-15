@@ -2926,14 +2926,15 @@ Converter::EmitEval(const CallInst &Call, uint32_t OpId) {
     return unsupported("dxil: no eval interpolant");
 
   if (Type->isFloatTy() || Type->isHalfTy()) {
-    auto &[ArgIndex, Perspective] = iter->second;
+    auto &[ArgIndex, Perspective, StartComponent] = iter->second;
+    uint32_t EvalLane = Lane - StartComponent;
 
     if (OpId == kOpEvalSampleIndex) {
       auto SampleIndex = Get(Call.getArgOperand(4));
       if (!SampleIndex)
         return SampleIndex.takeError();
       return ir.CreateExtractElement(
-          air.CreateInterpolateAtSample(ctx.function->getArg(ArgIndex), *SampleIndex, Perspective), Lane
+          air.CreateInterpolateAtSample(ctx.function->getArg(ArgIndex), *SampleIndex, Perspective), EvalLane
       );
     } else if (OpId == kOpEvalSnapped) {
       auto X = Get(Call.getArgOperand(4));
@@ -2951,11 +2952,11 @@ Converter::EmitEval(const CallInst &Call, uint32_t OpId) {
       );
       auto OffsetFloat = ir.CreateFMul(air.CreateConvertToFloat(Truncated), air.getFloat2(1.0f / 16.0f, 1.0f / 16.0f));
       return ir.CreateExtractElement(
-          air.CreateInterpolateAtOffset(ctx.function->getArg(ArgIndex), OffsetFloat, Perspective), Lane
+          air.CreateInterpolateAtOffset(ctx.function->getArg(ArgIndex), OffsetFloat, Perspective), EvalLane
       );
     } else {
       return ir.CreateExtractElement(
-          air.CreateInterpolateAtCentroid(ctx.function->getArg(ArgIndex), Perspective), Lane
+          air.CreateInterpolateAtCentroid(ctx.function->getArg(ArgIndex), Perspective), EvalLane
       );
     }
   }

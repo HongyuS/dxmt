@@ -139,6 +139,7 @@ struct phase_temp {
 struct interpolant_descriptor {
   uint32_t arg_index;
   bool perspective;
+  uint8_t start_component = 0;
 };
 
 struct io_binding_map {
@@ -218,20 +219,51 @@ llvm::Expected<llvm::BasicBlock *> convert_basicblocks(
   BasicBlock *entry, context &ctx, llvm::BasicBlock *return_bb
 );
 
-constexpr air::MSLScalerOrVectorType to_msl_type(RegisterComponentType type) {
+constexpr uint32_t varying_start_component(uint32_t sig_mask, uint32_t inst_mask = 0) {
+  uint32_t m = sig_mask & 0xFu;
+  uint32_t start = m ? (uint32_t)std::countr_zero(m) : 0u;
+  uint32_t combined = (sig_mask | inst_mask) & 0xFu;
+  if (combined & ((1u << start) - 1u))
+    return 0u;
+  return start;
+}
+
+constexpr uint32_t varying_component_count(uint32_t sig_mask, uint32_t inst_mask = 0) {
+  uint32_t start = varying_start_component(sig_mask, inst_mask);
+  uint32_t combined = (sig_mask | inst_mask) & 0xFu;
+  uint32_t end = combined ? (uint32_t)std::bit_width(combined) : (start + 1u);
+  uint32_t width = end > start ? (end - start) : 1u;
+  return width > 4u ? 4u : width;
+}
+
+constexpr air::MSLScalerOrVectorType to_msl_type(RegisterComponentType type, uint32_t width = 4) {
   switch (type) {
   default:
   case RegisterComponentType::Unknown: {
     assert(0 && "unknown component type");
-    break;
+    return air::msl_float4;
   }
   case RegisterComponentType::Uint:
-    return air::msl_uint4;
+    switch (width) {
+    case 1: return air::msl_uint;
+    case 2: return air::msl_uint2;
+    case 3: return air::msl_uint3;
+    default: return air::msl_uint4;
+    }
   case RegisterComponentType::Int:
-    return air::msl_int4;
+    switch (width) {
+    case 1: return air::msl_int;
+    case 2: return air::msl_int2;
+    case 3: return air::msl_int3;
+    default: return air::msl_int4;
+    }
   case RegisterComponentType::Float:
-    return air::msl_float4;
-    break;
+    switch (width) {
+    case 1: return air::msl_float;
+    case 2: return air::msl_float2;
+    case 3: return air::msl_float3;
+    default: return air::msl_float4;
+    }
   }
 }
 
@@ -255,6 +287,7 @@ struct SignatureContext {
   bool dual_source_blending;
   bool disable_depth_output;
   bool skip_vertex_output;
+  bool narrow_varyings;
   uint32_t pull_mode_reg_mask;
   uint32_t unorm_output_reg_mask;
   uint32_t pso_sample_mask;
@@ -274,6 +307,7 @@ struct SignatureContext {
       dual_source_blending(false),
       disable_depth_output(false),
       skip_vertex_output(false),
+      narrow_varyings(false),
       pull_mode_reg_mask(0),
       unorm_output_reg_mask(0),
       pso_sample_mask(0xffffffff),

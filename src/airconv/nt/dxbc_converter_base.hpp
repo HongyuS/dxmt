@@ -82,6 +82,7 @@ struct SamplerHandle {
 struct InterpolantHandle {
   llvm::Value *Handle;
   bool Perspective;
+  uint8_t StartComponent = 0;
 };
 
 enum class TessellatorPartitioning {

@@ -272,15 +272,19 @@ void handle_signature_vs(
       });
       max_output_register = std::max(reg + 1, max_output_register);
       if (sig.mask() == 0) break;
-      uint32_t assigned_index = func_signature.DefineOutput(OutputVertex{
-        .user = sig.consistentAttributeName(),
-        .type = to_msl_type(sig.componentType()),
-      });
-      signature_handlers.push_back([=](SignatureContext &ctx) {
+      signature_handlers.push_back([=, type = sig.componentType(), sig_mask = sig.mask(), name = sig.consistentAttributeName()](SignatureContext &ctx) {
         if (ctx.skip_vertex_output)
           return;
+        uint32_t start_comp = ctx.narrow_varyings ? varying_start_component(sig_mask, mask) : 0u;
+        auto msl_type = ctx.narrow_varyings
+            ? to_msl_type(type, varying_component_count(sig_mask, mask))
+            : to_msl_type(type);
+        uint32_t assigned_index = ctx.func_signature.DefineOutput(OutputVertex{
+          .user = name,
+          .type = msl_type,
+        });
         ctx.epilogue.Add([=](llvm::Value *ret, IOHelper &io) -> llvm::Expected<llvm::Value *> {
-          return io.PopulateOutput(reg, mask, ret, assigned_index);
+          return io.PopulateOutput(reg, mask, ret, assigned_index, start_comp);
         });
       });
       break;
@@ -463,11 +467,15 @@ void handle_signature_ps(
     });
     max_input_register = std::max(reg + 1, max_input_register);
     if (sig.mask() == 0) break;
-    signature_handlers.push_back([=, type = sig.componentType(), name = sig.consistentAttributeName()]
+    signature_handlers.push_back([=, type = sig.componentType(), sig_mask = sig.mask(), name = sig.consistentAttributeName()]
     (SignatureContext &ctx) {
       bool pull_mode = bool(ctx.pull_mode_reg_mask & (1 << reg)) && interpolation != air::Interpolation::flat;
+      uint32_t start_comp = ctx.narrow_varyings ? varying_start_component(sig_mask, mask) : 0u;
+      auto msl_type = (ctx.narrow_varyings && !pull_mode)
+          ? to_msl_type(type, varying_component_count(sig_mask, mask))
+          : to_msl_type(type);
       auto assigned_index = ctx.func_signature.DefineInput(InputFragmentStageIn{
-        .user = name, .type = to_msl_type(type), .interpolation = interpolation, .pull_mode = pull_mode
+        .user = name, .type = msl_type, .interpolation = interpolation, .pull_mode = pull_mode
       });
       if (pull_mode) {
         assert(type == RegisterComponentType::Float && "otherwise the input register contains mixed data type");
@@ -475,7 +483,8 @@ void handle_signature_ps(
           assigned_index,
           (interpolation == air::Interpolation::sample_perspective ||
            interpolation == air::Interpolation::center_perspective ||
-           interpolation == air::Interpolation::centroid_perspective)
+           interpolation == air::Interpolation::centroid_perspective),
+          (uint8_t)start_comp
         };
         uint32_t sampleidx_at = ~0u;
         switch (interpolation) {
@@ -487,11 +496,11 @@ void handle_signature_ps(
           break;
         }
         ctx.prologue.Add([=](IOHelper &io) -> llvm::Error {
-          return io.InitializeInterpolatedInput(assigned_index, reg, mask, interpolation, sampleidx_at);
+          return io.InitializeInterpolatedInput(assigned_index, reg, mask, interpolation, sampleidx_at, start_comp);
         });
       } else {
         ctx.prologue.Add([=](IOHelper &io) -> llvm::Error {
-          return io.InitializeInput(assigned_index, reg, mask);
+          return io.InitializeInput(assigned_index, reg, mask, false, start_comp);
         });
       }
     });
@@ -976,13 +985,16 @@ void handle_signature_ds(
       if (sig.mask() == 0) break;
       auto const mesh_vertex_data_index = num_mesh_vertex_data++;
       auto const type = to_msl_type(sig.componentType());
+      auto const narrow_start = varying_start_component(sig.mask(), mask);
+      auto const narrow_type = to_msl_type(sig.componentType(), varying_component_count(sig.mask(), mask));
       func_signature.DefineMeshVertexOutput(OutputMeshData{
         .user = sig.consistentAttributeName(),
         .type = type,
-        .index = mesh_vertex_data_index
+        .index = mesh_vertex_data_index,
+        .narrow_type = narrow_type
       });
       mesh_output_handlers.push_back([=](MeshOutputContext &output, IOHelper &io) {
-        io.PopulateMeshOutputVertexData(reg, mask, mesh_vertex_data_index, output.vertex_id, type);
+        io.PopulateMeshOutputVertexData(reg, mask, mesh_vertex_data_index, output.vertex_id, type, narrow_type, narrow_start);
       });
       break;
     }
@@ -1249,16 +1261,19 @@ handle_signature_gs(
       if (sig.mask() == 0) break;
       auto const mesh_vertex_data_index = num_mesh_vertex_data++;
       auto const type = to_msl_type(sig.componentType());
+      auto const narrow_start = varying_start_component(sig.mask(), mask);
+      auto const narrow_type = to_msl_type(sig.componentType(), varying_component_count(sig.mask(), mask));
       func_signature.DefineMeshVertexOutput(OutputMeshData{
         .user = sig.consistentAttributeName(),
         .type = type,
-        .index = mesh_vertex_data_index
+        .index = mesh_vertex_data_index,
+        .narrow_type = narrow_type
       });
       mesh_output_handlers.push_back([=](MeshOutputContext &output, IOHelper &io) {
-        io.PopulateMeshOutputVertexData(reg, mask, mesh_vertex_data_index, output.vertex_id, type);
+        io.PopulateMeshOutputVertexData(reg, mask, mesh_vertex_data_index, output.vertex_id, type, narrow_type, narrow_start);
       });
       mesh_vertex_output_handlers.push_back([=](MeshOutputContext &output, IOHelper &io) {
-        io.PopulateMeshOutputVertexData(reg, mask, mesh_vertex_data_index, output.vertex_id, type);
+        io.PopulateMeshOutputVertexData(reg, mask, mesh_vertex_data_index, output.vertex_id, type, narrow_type, narrow_start);
       });
       break;
     }

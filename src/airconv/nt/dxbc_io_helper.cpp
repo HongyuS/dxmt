@@ -47,7 +47,7 @@ IOHelper::ExtendToVec4(llvm::Value *value) {
 }
 
 llvm::Value *
-IOHelper::ToDesiredTypeFromIntVec4(llvm::Value *vec4, llvm::Type *desired, uint32_t mask) {
+IOHelper::ToDesiredTypeFromIntVec4(llvm::Value *vec4, llvm::Type *desired, uint32_t mask, uint32_t start_component) {
   llvm::Type *scalar = desired->getScalarType();
   llvm::Value *value = vec4;
   if (scalar->isFloatTy()) {
@@ -63,13 +63,18 @@ IOHelper::ToDesiredTypeFromIntVec4(llvm::Value *vec4, llvm::Type *desired, uint3
   if (auto *vector = llvm::dyn_cast<llvm::FixedVectorType>(desired)) {
     unsigned num_elements = vector->getNumElements();
     llvm::SmallVector<int, 4> indices;
-    for (unsigned i = 0; i < num_elements; i++)
-      indices.push_back(mask & (1 << i) ? (int)i : llvm::UndefMaskElem);
+    for (unsigned i = 0; i < num_elements; i++) {
+      unsigned comp = start_component + i;
+      indices.push_back((comp < 4 && (mask & (1u << comp))) ? (int)comp : llvm::UndefMaskElem);
+    }
     return ir.CreateShuffleVector(value, indices);
   }
 
   assert(mask);
-  return ir.CreateExtractElement(value, mask ? (uint64_t)__builtin_ctz(mask) : 0);
+  uint64_t comp = (start_component < 4 && (mask & (1u << start_component)))
+                      ? (uint64_t)start_component
+                      : (mask ? (uint64_t)__builtin_ctz(mask) : 0);
+  return ir.CreateExtractElement(value, comp);
 };
 
 llvm::Value *
@@ -100,29 +105,43 @@ IOHelper::LoadFromVec4ArrayMasked(llvm::Value *array, llvm::Value *index, uint32
 };
 
 llvm::Error
-IOHelper::StoreAtVec4ArrayMasked(llvm::Value *array, llvm::Value *index, llvm::Value *maybe_vec4, uint32_t mask) {
-  auto vec4 = ExtendToVec4(maybe_vec4);
-  if (mask == 0b1111) {
+IOHelper::StoreAtVec4ArrayMasked(
+    llvm::Value *array, llvm::Value *index, llvm::Value *maybe_vec4, uint32_t mask, uint32_t start_component
+) {
+  if (mask == 0b1111 && start_component == 0) {
+    auto vec4 = ExtendToVec4(maybe_vec4);
     auto ptr = ir.CreateInBoundsGEP(
         llvm::cast<llvm::PointerType>(array->getType())->getNonOpaquePointerElementType(), array, {air.getInt(0), index}
     );
     ir.CreateStore(vec4, ptr);
     return llvm::Error::success();
   }
-  for (unsigned i = 0; i < 4; i++) {
-    if ((mask & (1 << i)) == 0)
-      continue;
-    auto component_ptr = ir.CreateGEP(
-        llvm::cast<llvm::PointerType>(array->getType())->getNonOpaquePointerElementType(), array,
-        {air.getInt(0), index, air.getInt(i)}
-    );
-    ir.CreateStore(ir.CreateExtractElement(vec4, i), component_ptr);
+  auto *array_elem_ty = llvm::cast<llvm::PointerType>(array->getType())->getNonOpaquePointerElementType();
+  if (auto *vec_ty = llvm::dyn_cast<llvm::FixedVectorType>(maybe_vec4->getType())) {
+    unsigned vec_len = vec_ty->getNumElements();
+    for (unsigned i = 0; i < 4; i++) {
+      if ((mask & (1u << i)) == 0)
+        continue;
+      if (i < start_component || (i - start_component) >= vec_len)
+        continue;
+      auto component_ptr = ir.CreateGEP(array_elem_ty, array, {air.getInt(0), index, air.getInt(i)});
+      ir.CreateStore(ir.CreateExtractElement(maybe_vec4, i - start_component), component_ptr);
+    }
+  } else {
+    for (unsigned i = 0; i < 4; i++) {
+      if ((mask & (1u << i)) == 0)
+        continue;
+      auto component_ptr = ir.CreateGEP(array_elem_ty, array, {air.getInt(0), index, air.getInt(i)});
+      ir.CreateStore(maybe_vec4, component_ptr);
+    }
   }
   return llvm::Error::success();
 };
 
 llvm::Error
-IOHelper::InitializeInput(uint32_t with_fnarg_at, uint32_t to_reg, uint32_t mask, bool fix_w_component) {
+IOHelper::InitializeInput(
+    uint32_t with_fnarg_at, uint32_t to_reg, uint32_t mask, bool fix_w_component, uint32_t start_component
+) {
   llvm::Value *arg = function->getArg(with_fnarg_at);
 
   auto ToInt32 = [this](llvm::Value *Value) -> llvm::Expected<llvm::Value *> {
@@ -150,12 +169,14 @@ IOHelper::InitializeInput(uint32_t with_fnarg_at, uint32_t to_reg, uint32_t mask
   if (arg->getType()->getScalarType()->isIntegerTy()) {
     if (arg->getType()->getScalarType() == types._bool) {
       // front_facing
-      return StoreAtVec4ArrayMasked(io.input.ptr_int4, air.getInt(to_reg), ir.CreateSExt(arg, types._int), mask);
+      return StoreAtVec4ArrayMasked(
+          io.input.ptr_int4, air.getInt(to_reg), ir.CreateSExt(arg, types._int), mask, start_component
+      );
     } else {
       auto Int32Value = ToInt32(arg);
       if (auto err = Int32Value.takeError())
         return err;
-      return StoreAtVec4ArrayMasked(io.input.ptr_int4, air.getInt(to_reg), *Int32Value, mask);
+      return StoreAtVec4ArrayMasked(io.input.ptr_int4, air.getInt(to_reg), *Int32Value, mask, start_component);
     }
   } else if (arg->getType()->getScalarType()->isFloatTy()) {
     if (fix_w_component && isa<llvm::FixedVectorType>(arg->getType()) &&
@@ -171,12 +192,12 @@ IOHelper::InitializeInput(uint32_t with_fnarg_at, uint32_t to_reg, uint32_t mask
       }
       arg = ir.CreateInsertElement(arg, rcp_w, 3);
     }
-    return StoreAtVec4ArrayMasked(io.input.ptr_float4, air.getInt(to_reg), arg, mask);
+    return StoreAtVec4ArrayMasked(io.input.ptr_float4, air.getInt(to_reg), arg, mask, start_component);
   } else if (arg->getType()->getScalarType()->isHalfTy()) {
       auto Int32Value = ToInt32(arg);
       if (auto err = Int32Value.takeError())
         return err;
-    return StoreAtVec4ArrayMasked(io.input.ptr_int4, air.getInt(to_reg), *Int32Value, mask);
+    return StoreAtVec4ArrayMasked(io.input.ptr_int4, air.getInt(to_reg), *Int32Value, mask, start_component);
   } else {
     return llvm::make_error<UnsupportedFeature>("TODO: unhandled input type? might be interpolant...");
   }
@@ -186,7 +207,8 @@ IOHelper::InitializeInput(uint32_t with_fnarg_at, uint32_t to_reg, uint32_t mask
 
 llvm::Error
 IOHelper::InitializeInterpolatedInput(
-    uint32_t with_fnarg_at, uint32_t to_reg, uint32_t mask, air::Interpolation interpolation, uint32_t sampleidx_at
+    uint32_t with_fnarg_at, uint32_t to_reg, uint32_t mask, air::Interpolation interpolation, uint32_t sampleidx_at,
+    uint32_t start_component
 ) {
   llvm::Value *interpolant = function->getArg(with_fnarg_at);
   llvm::Value *interpolated_val = nullptr;
@@ -214,7 +236,7 @@ IOHelper::InitializeInterpolatedInput(
   case air::Interpolation::flat:
     return llvm::make_error<UnsupportedFeature>("unexpected interpolant mode: flat");
   }
-  return StoreAtVec4ArrayMasked(io.input.ptr_float4, air.getInt(to_reg), interpolated_val, mask);
+  return StoreAtVec4ArrayMasked(io.input.ptr_float4, air.getInt(to_reg), interpolated_val, mask, start_component);
 }
 
 llvm::Error
@@ -431,9 +453,13 @@ IOHelper::CreateCoverageMaskOutputRegister() {
 }
 
 llvm::Value *
-IOHelper::PopulateOutput(uint32_t from_reg, uint32_t mask, llvm::Value *StructRet, uint32_t to_element) {
+IOHelper::PopulateOutput(
+    uint32_t from_reg, uint32_t mask, llvm::Value *StructRet, uint32_t to_element, uint32_t start_component
+) {
   auto desired_type = function->getReturnType()->getStructElementType(to_element);
-  auto value = ToDesiredTypeFromIntVec4(LoadFromArrayAt(io.output.ptr_int4, air.getInt(from_reg)), desired_type, mask);
+  auto value = ToDesiredTypeFromIntVec4(
+      LoadFromArrayAt(io.output.ptr_int4, air.getInt(from_reg)), desired_type, mask, start_component
+  );
   return ir.CreateInsertValue(StructRet, value, {to_element});
 }
 
@@ -574,11 +600,16 @@ IOHelper::PopulateMeshOutputPosition(uint32_t from_reg, uint32_t mask, llvm::Val
 
 void
 IOHelper::PopulateMeshOutputVertexData(
-    uint32_t from_reg, uint32_t mask, uint32_t idx, llvm::Value *vertex_id, air::MSLScalerOrVectorType desired_type
+    uint32_t from_reg, uint32_t mask, uint32_t idx, llvm::Value *vertex_id, air::MSLScalerOrVectorType desired_type,
+    std::optional<air::MSLScalerOrVectorType> narrow_type, uint32_t narrow_start_component
 ) {
+  const bool allow_narrow =
+      function->getParent()->getModuleFlag("agx.allow_mismatched_component_counts") != nullptr;
+  auto out_type = (allow_narrow && narrow_type.has_value()) ? narrow_type.value() : desired_type;
+  uint32_t start_comp = (allow_narrow && narrow_type.has_value()) ? narrow_start_component : 0u;
   auto result = ToDesiredTypeFromIntVec4(
       LoadFromVec4ArrayMasked(io.output.ptr_int4, air.getInt(from_reg), mask),
-      air::get_llvm_type(desired_type, air.getContext()), mask
+      air::get_llvm_type(out_type, air.getContext()), mask, start_comp
   );
   air.CreateSetMeshVertexData(vertex_id, idx, result);
 }

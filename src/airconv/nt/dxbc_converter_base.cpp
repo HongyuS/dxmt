@@ -2580,7 +2580,7 @@ Converter::LoadInterpolant(uint32_t Index) {
   auto interpolant = res.interpolant_map[Index];
   auto h = ctx.function->getArg(interpolant.arg_index);
 
-  return llvm::Optional<InterpolantHandle>({h, interpolant.perspective});
+  return llvm::Optional<InterpolantHandle>({h, interpolant.perspective, interpolant.start_component});
 }
 
 void
@@ -2590,6 +2590,10 @@ Converter::operator()(const InstInterpolateCentroid &eval) {
     return;
 
   auto Value = air.CreateInterpolateAtCentroid(Itp->Handle, Itp->Perspective);
+  if (Itp->StartComponent > 0) {
+    int s = Itp->StartComponent;
+    Value = ir.CreateShuffleVector(Value, {0 >= s ? 0 - s : -1, 1 >= s ? 1 - s : -1, 2 >= s ? 2 - s : -1, 3 >= s ? 3 - s : -1});
+  }
   StoreOperand(eval.dst, MaskSwizzle(Value, GetMask(eval.dst), eval.read_swizzle));
 }
 
@@ -2601,6 +2605,10 @@ Converter::operator()(const InstInterpolateSample &eval) {
 
   auto Value =
       air.CreateInterpolateAtSample(Itp->Handle, LoadOperand(eval.sample_index, kMaskComponentX), Itp->Perspective);
+  if (Itp->StartComponent > 0) {
+    int s = Itp->StartComponent;
+    Value = ir.CreateShuffleVector(Value, {0 >= s ? 0 - s : -1, 1 >= s ? 1 - s : -1, 2 >= s ? 2 - s : -1, 3 >= s ? 3 - s : -1});
+  }
   StoreOperand(eval.dst, MaskSwizzle(Value, GetMask(eval.dst), eval.read_swizzle));
 }
 
@@ -2615,6 +2623,10 @@ Converter::operator()(const InstInterpolateOffset &eval) {
   auto Truncated = ir.CreateAnd(ir.CreateAdd(Offset, air.getInt2(8, 8)), air.getInt2(0b1111, 0b1111));
   auto OffsetFloat = ir.CreateFMul(air.CreateConvertToFloat(Truncated), air.getFloat2(1.0f / 16.0f, 1.0f / 16.0f));
   auto Value = air.CreateInterpolateAtOffset(Itp->Handle, OffsetFloat, Itp->Perspective);
+  if (Itp->StartComponent > 0) {
+    int s = Itp->StartComponent;
+    Value = ir.CreateShuffleVector(Value, {0 >= s ? 0 - s : -1, 1 >= s ? 1 - s : -1, 2 >= s ? 2 - s : -1, 3 >= s ? 3 - s : -1});
+  }
   StoreOperand(eval.dst, MaskSwizzle(Value, GetMask(eval.dst), eval.read_swizzle));
 }
 
