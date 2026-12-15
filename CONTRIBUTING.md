@@ -1,29 +1,29 @@
+# Contributing to `HongyuS/dxmt` (`neptune` fork)
 
-# Contributing to DXMT
+This fork (`HongyuS/dxmt`, branch `neptune`) is an independent native-macOS /
+Apple Silicon derivative of [3Shain/dxmt](https://github.com/3Shain/dxmt) and
+[utmapp/dxmt](https://github.com/utmapp/dxmt), licensed under **LGPL-2.1-or-later**.
 
 ## Commit Messages
 
-We use semantic commit messages.
+We follow semantic commit messages:
 
 Format: `<type>(<scope>): <subject>`
 
-Valid types:
-- feat: A newly added feature
-- fix: Just a fix
-- refactor: Any changes to the implementation that do not introduce new functionality
-- chore: Any changes to the code that do not change the implementation (e.g. formatting, adding comments)
-- docs: For documentation only (typically .md files)
-- build: For build script only
-- ci: For CI script only
+Valid types: `feat`, `fix`, `perf`, `refactor`, `chore`, `docs`, `build`, `ci`.
 
-The scope can be any sub-directory in `src/`. If a patch involves multiple scopes, separate them by comma `, `. Scopes can be omitted if there are more than 4, but please try your best to constrain your changes into one single scope. For docs/build/ci, no need to add scope.
+Please sign off commits (`git commit -s`) and preserve upstream / UTM authorship
+when cherry-picking (`git cherry-pick -x`).
 
-The subject is a setence describing the change. Do not capitalize the first letter.
+## AI Policy (Fork Governance)
 
-And most importantly, please **sign off** your commit with your legal name.
+Unlike upstream `3Shain/dxmt` (which prohibits AI-generated contributions),
+**AI-led and AI-assisted contributions are accepted on the `neptune` branch of
+this fork**, provided that:
 
-## AI Policy
-
-We cannot accept contributions made or co-authored by AI/LLM (Large Language Model).
-
-You are still free to use AI to do your own research and share your findings with others (including the developers, but please don't create a PR).
+1. All changes are verified against `MTL_DEBUG_LAYER=1` and our D3D10/D3D11
+   conformance gates without regressions.
+2. Changes comply with **LGPL-2.1-or-later** and preserve all upstream and
+   `utmapp/dxmt` copyright and attribution notices.
+3. **Do NOT submit code from this fork back to upstream `3Shain/dxmt`**, in
+   strict respect of upstream's no-AI policy.
