@@ -153,12 +153,14 @@ struct ShaderVariantGeometryVertex {
   SM50_INDEX_BUFFER_FORMAT index_buffer_format;
   bool strip_topology;
   uint32_t mesh_tg_size = 1;
+  uint32_t max_object_threads = 0;
   bool operator==(const this_type &rhs) const {
     return input_layout_handle == rhs.input_layout_handle &&
            geometry_shader_handle == rhs.geometry_shader_handle &&
            index_buffer_format == rhs.index_buffer_format &&
            strip_topology == rhs.strip_topology &&
-           mesh_tg_size == rhs.mesh_tg_size;
+           mesh_tg_size == rhs.mesh_tg_size &&
+           max_object_threads == rhs.max_object_threads;
   }
 };
 
@@ -169,12 +171,14 @@ struct ShaderVariantGeometry {
   uint64_t stream_output_layout_handle = 0;
   bool rasterization_disabled = false;
   uint32_t mesh_tg_size = 1;
+  uint32_t max_object_threads = 0;
   bool operator==(const this_type &rhs) const {
     return vertex_shader_handle == rhs.vertex_shader_handle &&
            strip_topology == rhs.strip_topology &&
            stream_output_layout_handle == rhs.stream_output_layout_handle &&
            rasterization_disabled == rhs.rasterization_disabled &&
-           mesh_tg_size == rhs.mesh_tg_size;
+           mesh_tg_size == rhs.mesh_tg_size &&
+           max_object_threads == rhs.max_object_threads;
   }
 };
 

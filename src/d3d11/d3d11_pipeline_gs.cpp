@@ -49,21 +49,28 @@ public:
       sint_output_reg_mask |=
           (uint32_t(IsSintColorFormat(pDesc->ColorAttachmentFormats[i])) << i);
     }
+    const auto &vs_refl = pDesc->VertexShader->reflection();
     const auto &gs_refl = pDesc->GeometryShader->reflection().GeometryShader;
     const bool no_rast_so = (pDesc->SOLayout != nullptr && !pDesc->RasterizationEnabled);
-    mesh_tg_size_ = no_rast_so
-        ? (pDesc->GSStripTopology ? gs_refl.MeshThreadsNoRastStrip : gs_refl.MeshThreadsNoRastList)
-        : (pDesc->GSStripTopology ? gs_refl.MeshThreadsStrip : gs_refl.MeshThreadsList);
-    if (mesh_tg_size_ == 0)
-      mesh_tg_size_ = 1;
+    const uint32_t max_object_threads =
+        device_->GetMTLDevice().supportsFamily(WMTGPUFamilyApple9) ? 512u : 256u;
+    const auto warp_cfg = SM50ComputeGSWarpConfig(
+        gs_refl.Primitive, pDesc->GSStripTopology, vs_refl.NumOutputElement,
+        gs_refl.MaxVertexOutput, gs_refl.MaxPrimitiveOutput,
+        gs_refl.VertexOutputBytes, gs_refl.PrimitiveOutputBytes,
+        gs_refl.InstanceCount, no_rast_so, max_object_threads
+    );
+    mesh_tg_size_ = warp_cfg.mesh_tg_size ? warp_cfg.mesh_tg_size : 1u;
+    object_tg_size_ = warp_cfg.vertex_per_warp;
+    payload_memory_length_ = warp_cfg.payload_bytes ? warp_cfg.payload_bytes : 16256u;
 
     VertexShader =
         pDesc->VertexShader->get_shader(ShaderVariantGeometryVertex{
             pDesc->InputLayout, pDesc->GeometryShader,
-            pDesc->IndexBufferFormat, pDesc->GSStripTopology, mesh_tg_size_});
+            pDesc->IndexBufferFormat, pDesc->GSStripTopology, mesh_tg_size_, max_object_threads});
     GeometryShader = pDesc->GeometryShader->get_shader(
       ShaderVariantGeometry{pDesc->VertexShader, pDesc->GSStripTopology,
-                            (uint64_t)pDesc->SOLayout, !pDesc->RasterizationEnabled, mesh_tg_size_});
+                            (uint64_t)pDesc->SOLayout, !pDesc->RasterizationEnabled, mesh_tg_size_, max_object_threads});
    
     if (pDesc->PixelShader) {
       PixelShader = pDesc->PixelShader->get_shader(ShaderVariantPixel{
@@ -121,11 +128,17 @@ public:
 
     info.object_function = vs.Function;
     info.mesh_function = gs.Function;
-    info.payload_memory_length = 16256;
+    info.payload_memory_length = (uint16_t)payload_memory_length_;
 
-    info.immutable_object_buffers = (1 << 16)  | (1 << 21) | (1 << 29) | (1 << 30);
-    info.immutable_mesh_buffers = (1 << 29) | (1 << 30);
-    info.immutable_fragment_buffers = (1 << 29) | (1 << 30);
+    constexpr uint32_t kImmutableGSBuffers =
+        (1u << SM50_BINDING_INDEX_CONSTANT_BUFFER) |
+        (1u << SM50_BINDING_INDEX_ARGUMENT_TABLE) |
+        (1u << SM50_BINDING_INDEX_VERTEX_BUFFER) |
+        (1u << SM50_BINDING_INDEX_CONSTANT_BUFFER2) |
+        (1u << SM50_BINDING_INDEX_ARGUMENT_TABLE2);
+    info.immutable_object_buffers = kImmutableGSBuffers;
+    info.immutable_mesh_buffers = kImmutableGSBuffers;
+    info.immutable_fragment_buffers = kImmutableGSBuffers;
 
     if (PixelShader) {
       info.fragment_function = ps.Function;
@@ -150,8 +163,10 @@ public:
     }
 
     info.raster_sample_count = SampleCount;
-    if (mesh_tg_size_ == 32)
+    if (mesh_tg_size_ > 0 && (mesh_tg_size_ % 32u) == 0)
       info.mesh_tgsize_is_multiple_of_sgwidth = true;
+    if (object_tg_size_ > 0 && (object_tg_size_ % 32u) == 0)
+      info.object_tgsize_is_multiple_of_sgwidth = true;
 
     state_mesh_ = device_->GetMTLDevice().newRenderPipelineState(info, err);
 
@@ -203,6 +218,8 @@ private:
   bool RasterizationEnabled;
   UINT SampleCount;
   uint32_t mesh_tg_size_ = 1;
+  uint32_t object_tg_size_ = 32;
+  uint32_t payload_memory_length_ = 16256;
 
   CompiledShader *VertexShader;
   CompiledShader *PixelShader;

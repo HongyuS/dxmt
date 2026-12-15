@@ -395,6 +395,7 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
   h.update(variant.index_buffer_format);
   h.update(variant.strip_topology);
   h.update(variant.mesh_tg_size);
+  h.update(variant.max_object_threads);
   if (variant.input_layout_handle)
     h.update(variant.input_layout_handle->sha1());
   auto variant_digest = h.final();
@@ -421,6 +422,7 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
     geometry.strip_topology = variant.strip_topology;
     geometry.rasterization_disabled = false;
     geometry.mesh_tg_size = variant.mesh_tg_size;
+    geometry.max_object_threads = variant.max_object_threads;
 
     sm50_bitcode_t compile_result = nullptr;
     sm50_error_t sm50_err = nullptr;
@@ -448,6 +450,7 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
   h.update(variant.strip_topology);
   h.update(variant.rasterization_disabled);
   h.update(variant.mesh_tg_size);
+  h.update(variant.max_object_threads);
   if (variant.stream_output_layout_handle)
     h.update(((IMTLD3D11StreamOutputLayout *)variant.stream_output_layout_handle)->Digest());
   auto variant_digest = h.final();
@@ -459,6 +462,7 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
     geometry.strip_topology = variant.strip_topology;
     geometry.rasterization_disabled = variant.rasterization_disabled;
     geometry.mesh_tg_size = variant.mesh_tg_size;
+    geometry.max_object_threads = variant.max_object_threads;
     if (variant.stream_output_layout_handle) {
       data_so.type = SM50_SHADER_EMULATE_VERTEX_STREAM_OUTPUT;
       data_so.next = common;

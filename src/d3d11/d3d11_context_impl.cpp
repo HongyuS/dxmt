@@ -1679,6 +1679,24 @@ public:
     });
   }
 
+  std::pair<uint32_t, uint32_t>
+  GetCurrentGSVertexCount(D3D11_PRIMITIVE_TOPOLOGY topo) {
+    auto VS = GetManagedShader<PipelineStage::Vertex>();
+    auto GS = GetManagedShader<PipelineStage::Geometry>();
+    if (!VS || !GS)
+      return get_gs_vertex_count(topo);
+    const auto &gs_refl = GS->reflection().GeometryShader;
+    auto cfg = SM50ComputeGSWarpConfig(
+        gs_refl.Primitive, is_strip_topology(topo), VS->reflection().NumOutputElement,
+        gs_refl.MaxVertexOutput, gs_refl.MaxPrimitiveOutput,
+        gs_refl.VertexOutputBytes, gs_refl.PrimitiveOutputBytes,
+        gs_refl.InstanceCount, false, gs_max_object_threads_
+    );
+    if (cfg.vertex_per_warp == 0 || cfg.vertex_increment == 0)
+      return get_gs_vertex_count(topo);
+    return {cfg.vertex_per_warp, cfg.vertex_increment};
+  }
+
   void
   GeometryDraw(
       UINT VertexCountPerInstance, UINT InstanceCount, UINT StartVertexLocation,
@@ -1686,14 +1704,14 @@ public:
   ) {
     auto draw_arguments_offset = PreAllocateArgumentBuffer(sizeof(DXMT_DRAW_ARGUMENTS), 32);
     auto max_object_threadgroups = max_object_threadgroups_;
-    EmitOP([=, topo = state_.InputAssembler.Topology](ArgumentEncodingContext &enc) {
+    auto [vertex_per_warp, vertex_increment_per_wrap] = GetCurrentGSVertexCount(state_.InputAssembler.Topology);
+    EmitOP([=](ArgumentEncodingContext &enc) {
       DXMT_DRAW_ARGUMENTS *draw_argument = enc.getMappedArgumentBuffer<DXMT_DRAW_ARGUMENTS>(draw_arguments_offset);
       draw_argument->StartVertex = StartVertexLocation;
       draw_argument->VertexCount = VertexCountPerInstance;
       draw_argument->InstanceCount = InstanceCount;
       draw_argument->StartInstance = StartInstanceLocation;
 
-      auto [vertex_per_warp, vertex_increment_per_wrap] = get_gs_vertex_count(topo);
       auto warp_count = (VertexCountPerInstance - 1) / vertex_increment_per_wrap + 1;
 
       if (warp_count * InstanceCount > max_object_threadgroups) {
@@ -1721,7 +1739,8 @@ public:
     auto IndexBufferOffset = state_.InputAssembler.IndexBufferOffset;
     auto draw_arguments_offset = PreAllocateArgumentBuffer(sizeof(DXMT_DRAW_INDEXED_ARGUMENTS), 32);
     auto max_object_threadgroups = max_object_threadgroups_;
-    EmitOP([=, topo = state_.InputAssembler.Topology](ArgumentEncodingContext &enc) {
+    auto [vertex_per_warp, vertex_increment_per_wrap] = GetCurrentGSVertexCount(state_.InputAssembler.Topology);
+    EmitOP([=](ArgumentEncodingContext &enc) {
       DXMT_DRAW_INDEXED_ARGUMENTS *draw_argument = enc.getMappedArgumentBuffer<DXMT_DRAW_INDEXED_ARGUMENTS>(draw_arguments_offset);
       draw_argument->BaseVertex = BaseVertexLocation;
       draw_argument->IndexCount = IndexCountPerInstance;
@@ -1730,7 +1749,6 @@ public:
       draw_argument->StartInstance = BaseInstance;
 
       auto [index_buffer, index_sub_offset] = enc.currentIndexBuffer();
-      auto [vertex_per_warp, vertex_increment_per_wrap] = get_gs_vertex_count(topo);
       auto warp_count = (IndexCountPerInstance - 1) / vertex_increment_per_wrap + 1;
 
       if (warp_count * InstanceCount > max_object_threadgroups) {
@@ -1833,14 +1851,13 @@ public:
     ID3D11Buffer *pBufferForArgs, UINT AlignedByteOffsetForArgs
   ) {
     auto max_object_threadgroups = max_object_threadgroups_;
+    auto [vertex_per_warp, vertex_increment_per_wrap] = GetCurrentGSVertexCount(state_.InputAssembler.Topology);
     if (auto bindable = GetResourceCommon(pBufferForArgs)) {
-      EmitOP([=, topo = state_.InputAssembler.Topology, ArgBuffer = bindable->buffer()](ArgumentEncodingContext &enc) {
+      EmitOP([=, ArgBuffer = bindable->buffer()](ArgumentEncodingContext &enc) {
         auto [buffer, buffer_offset] = enc.access<PipelineStage::Vertex>(
             ArgBuffer, AlignedByteOffsetForArgs, sizeof(DXMT_DRAW_ARGUMENTS), ResourceAccess::Read
         );
         auto dispatch_arg = enc.allocateTempBuffer1(sizeof(DXMT_DISPATCH_ARGUMENTS), 4);
-
-        auto [vertex_per_warp, vertex_increment_per_wrap] = get_gs_vertex_count(topo);
   
         enc.bumpVisibilityResultOffset();
         enc.encodeGSDispatchArgumentsMarshal(
@@ -1867,15 +1884,15 @@ public:
   ) {
     auto IndexBufferOffset = state_.InputAssembler.IndexBufferOffset;
     auto max_object_threadgroups = max_object_threadgroups_;
+    auto [vertex_per_warp, vertex_increment_per_wrap] = GetCurrentGSVertexCount(state_.InputAssembler.Topology);
 
     if (auto bindable = GetResourceCommon(pBufferForArgs)) {
-      EmitOP([=, topo = state_.InputAssembler.Topology, ArgBuffer = bindable->buffer()](ArgumentEncodingContext &enc) {
+      EmitOP([=, ArgBuffer = bindable->buffer()](ArgumentEncodingContext &enc) {
         auto [buffer, buffer_offset] = enc.access<PipelineStage::Vertex>(
             ArgBuffer, AlignedByteOffsetForArgs, sizeof(DXMT_DRAW_INDEXED_ARGUMENTS), ResourceAccess::Read
         );
         auto dispatch_arg = enc.allocateTempBuffer1(sizeof(DXMT_DISPATCH_ARGUMENTS), 4);
 
-        auto [vertex_per_warp, vertex_increment_per_wrap] = get_gs_vertex_count(topo);
         auto [index_buffer, index_sub_offset] = enc.currentIndexBuffer();
   
         enc.bumpVisibilityResultOffset();
@@ -5907,6 +5924,7 @@ protected:
   D3D11UserDefinedAnnotation annotation_;
   MTLD3D11ContextExt<ContextInternalState> ext_;
   uint64_t max_object_threadgroups_;
+  uint32_t gs_max_object_threads_;
 
 public:
   MTLD3D11DeviceContextImplBase(MTLD3D11Device *pDevice, ContextInternalState &ctx_state, ContextInternalState::device_mutex_t &mutex) :
@@ -5928,6 +5946,7 @@ public:
     default_depth_stencil_state->Release();
 
     max_object_threadgroups_ = m_parent->GetDXMTDevice().maxObjectThreadgroups();
+    gs_max_object_threads_ = m_parent->GetMTLDevice().supportsFamily(WMTGPUFamilyApple9) ? 512u : 256u;
   }
 };
 
