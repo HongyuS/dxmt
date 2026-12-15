@@ -5,7 +5,7 @@
 #ifndef __AIRCONV_H
 #define __AIRCONV_H
 
-#define AIRCONV_VERSION 32
+#define AIRCONV_VERSION 35
 
 #ifdef __cplusplus
 #include <string>
@@ -311,6 +311,7 @@ struct SM50_SHADER_PSO_GEOMETRY_SHADER_DATA {
   void *next;
   enum SM50_SHADER_COMPILATION_ARGUMENT_TYPE type;
   bool strip_topology;
+  bool rasterization_disabled;
 };
 
 struct SM50_SHADER_PSO_TESSELLATOR_DATA {

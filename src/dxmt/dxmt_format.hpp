@@ -95,7 +95,32 @@ enum MTL_DXGI_FORMAT_FLAG {
   /* device has no BC support: PixelFormat is the uncompressed stand-in,
    * EmulatedBC the original BC format; uploads decompress on the CPU */
   MTL_DXGI_FORMAT_EMULATED_BC = 1024,
+  /* Metal has no 96-bit RGB32 texture format: PixelFormat is RGBA32*,
+   * BytesPerTexel stays 12 for guest pitches, and texture uploads expand
+   * 3x32-bit texels to 4x32-bit (with A=1.0f for float or 1 for int). */
+  MTL_DXGI_FORMAT_EMULATED_RGB32 = 2048,
 };
+
+static inline void
+ExpandRGB32ToRGBA32(
+    void *dst, const void *src, uint32_t width, uint32_t height, size_t src_row_pitch, bool is_float
+) {
+  uint32_t alpha_bits = is_float ? 0x3f800000u : 1u;
+  auto *out = static_cast<uint32_t *>(dst);
+  auto *in_base = static_cast<const uint8_t *>(src);
+  size_t row_step = src_row_pitch ? src_row_pitch : (size_t)width * 12;
+  for (uint32_t y = 0; y < height; y++) {
+    auto *in = reinterpret_cast<const uint32_t *>(in_base + (size_t)y * row_step);
+    for (uint32_t x = 0; x < width; x++) {
+      out[0] = in[0];
+      out[1] = in[1];
+      out[2] = in[2];
+      out[3] = alpha_bits;
+      in += 3;
+      out += 4;
+    }
+  }
+}
 
 struct MTL_DXGI_FORMAT_DESC {
   WMTPixelFormat PixelFormat;

@@ -1049,11 +1049,15 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
     }
     case WMTRenderCommandSetViewports: {
       struct wmtcmd_render_setviewports *body = (struct wmtcmd_render_setviewports *)next;
+      if (body->viewport_count == 0)
+        break;
       [encoder setViewports:(const MTLViewport *)body->viewports.ptr count:body->viewport_count];
       break;
     }
     case WMTRenderCommandSetScissorRects: {
       struct wmtcmd_render_setscissorrects *body = (struct wmtcmd_render_setscissorrects *)next;
+      if (body->rect_count == 0)
+        break;
       [encoder setScissorRects:(const MTLScissorRect *)body->scissor_rects.ptr count:body->rect_count];
       break;
     }

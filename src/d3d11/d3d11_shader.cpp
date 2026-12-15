@@ -321,6 +321,7 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
   Sha1HashState h;
   h.update(getGlobalShaderFlag());
   h.update(((IMTLD3D11StreamOutputLayout *)variant.stream_output_layout_handle)->Digest());
+  h.update(variant.index_buffer_format);
   if (variant.input_layout_handle)
     h.update(variant.input_layout_handle->sha1());
   auto variant_digest = h.final();
@@ -337,16 +338,23 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
                 (MTL_SHADER_STREAM_OUTPUT_ELEMENT_DESC **)&data_so.elements,
                 data_so.strides);
 
-    if (variant.input_layout_handle) {
+    if (variant.input_layout_handle || variant.index_buffer_format != SM50_INDEX_BUFFER_FORMAT_NONE) {
       data_so.next = &data_vertex_pulling;
       data_vertex_pulling.type = SM50_SHADER_IA_INPUT_LAYOUT;
       data_vertex_pulling.next = common;
-      data_vertex_pulling.slot_mask =
-          variant.input_layout_handle->input_slot_mask();
-      data_vertex_pulling.num_elements =
-          variant.input_layout_handle->input_layout_element(
-              (MTL_SHADER_INPUT_LAYOUT_ELEMENT_DESC **)&data_vertex_pulling
-                  .elements);
+      data_vertex_pulling.index_buffer_format = variant.index_buffer_format;
+      if (variant.input_layout_handle) {
+        data_vertex_pulling.slot_mask =
+            variant.input_layout_handle->input_slot_mask();
+        data_vertex_pulling.num_elements =
+            variant.input_layout_handle->input_layout_element(
+                (MTL_SHADER_INPUT_LAYOUT_ELEMENT_DESC **)&data_vertex_pulling
+                    .elements);
+      } else {
+        data_vertex_pulling.slot_mask = 0;
+        data_vertex_pulling.num_elements = 0;
+        data_vertex_pulling.elements = nullptr;
+      }
     }
 
     sm50_bitcode_t compile_result = nullptr;
@@ -397,6 +405,7 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
     geometry.type = SM50_SHADER_PSO_GEOMETRY_SHADER;
     geometry.next = &ia_layout;
     geometry.strip_topology = variant.strip_topology;
+    geometry.rasterization_disabled = false;
 
     sm50_bitcode_t compile_result = nullptr;
     sm50_error_t sm50_err = nullptr;
@@ -422,13 +431,30 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
   h.update(getGlobalShaderFlag());
   h.update(variant.vertex_shader_handle->sha1());
   h.update(variant.strip_topology);
+  h.update(variant.rasterization_disabled);
+  if (variant.stream_output_layout_handle)
+    h.update(((IMTLD3D11StreamOutputLayout *)variant.stream_output_layout_handle)->Digest());
   auto variant_digest = h.final();
   std::string func_name = "gs_" + shader->sha1().string().substr(0, 8) + "_" + variant_digest.string() + "_a" + std::to_string(AIRCONV_VERSION);
   auto proc = [=](const char *func_name, SM50_SHADER_COMMON_DATA *common) -> sm50_bitcode_t  {
+    SM50_SHADER_EMULATE_VERTEX_STREAM_OUTPUT_DATA data_so{};
     SM50_SHADER_PSO_GEOMETRY_SHADER_DATA geometry;
     geometry.type = SM50_SHADER_PSO_GEOMETRY_SHADER;
-    geometry.next = common;
     geometry.strip_topology = variant.strip_topology;
+    geometry.rasterization_disabled = variant.rasterization_disabled;
+    if (variant.stream_output_layout_handle) {
+      data_so.type = SM50_SHADER_EMULATE_VERTEX_STREAM_OUTPUT;
+      data_so.next = common;
+      data_so.num_output_slots = 4;
+      data_so.num_elements =
+          ((IMTLD3D11StreamOutputLayout *)variant.stream_output_layout_handle)
+              ->GetStreamOutputElements(
+                  (MTL_SHADER_STREAM_OUTPUT_ELEMENT_DESC **)&data_so.elements,
+                  data_so.strides);
+      geometry.next = &data_so;
+    } else {
+      geometry.next = common;
+    }
 
     sm50_bitcode_t compile_result = nullptr;
     sm50_error_t sm50_err = nullptr;

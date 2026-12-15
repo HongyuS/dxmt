@@ -228,6 +228,14 @@ public:
       }
 
       view_format = format.PixelFormat;
+      if (format.Flag & MTL_DXGI_FORMAT_EMULATED_RGB32) {
+        if (view_format == WMTPixelFormatRGBA32Float)
+          view_format = WMTPixelFormatR32Float;
+        else if (view_format == WMTPixelFormatRGBA32Sint)
+          view_format = WMTPixelFormatR32Sint;
+        else
+          view_format = WMTPixelFormatR32Uint;
+      }
       offset = finalDesc.Buffer.FirstElement * format.BytesPerTexel;
       size = finalDesc.Buffer.NumElements * format.BytesPerTexel;
       viewElementOffset = finalDesc.Buffer.FirstElement;

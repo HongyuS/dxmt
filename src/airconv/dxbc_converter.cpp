@@ -622,9 +622,36 @@ llvm::Error convert_dxbc_vertex_shader(
       });
     }
   }
+  bool is_indexed_so = vertex_so && ia_layout && ia_layout->index_buffer_format != SM50_INDEX_BUFFER_FORMAT_NONE;
+  uint32_t so_draw_argument_idx = ~0u;
+  uint32_t so_index_buffer_idx = ~0u;
   if (vertex_so) {
     auto bv = func_signature.DefineInput(air::InputBaseVertex{});
     auto vid = func_signature.DefineInput(air::InputVertexID{});
+    if (is_indexed_so) {
+      so_draw_argument_idx = func_signature.DefineInput(air::ArgumentBindingBuffer{
+        .buffer_size = {},
+        .location_index = SM50_BINDING_INDEX_DRAW_ARGUMENTS,
+        .array_size = 0,
+        .memory_access = air::MemoryAccess::read,
+        .address_space = air::AddressSpace::constant,
+        .type = air::MSLWhateverStruct{"draw_indexed_arguments", types._dxmt_draw_indexed_arguments},
+        .arg_name = "draw_arguments",
+        .raster_order_group = {}
+      });
+      so_index_buffer_idx = func_signature.DefineInput(air::ArgumentBindingBuffer{
+        .buffer_size = {},
+        .location_index = SM50_BINDING_INDEX_INDEX_BUFFER,
+        .array_size = 0,
+        .memory_access = air::MemoryAccess::read,
+        .address_space = air::AddressSpace::device,
+        .type = ia_layout->index_buffer_format == SM50_INDEX_BUFFER_FORMAT_UINT16
+                    ? air::MSLRepresentableType(air::MSLUshort{})
+                    : air::MSLRepresentableType(air::MSLUint{}),
+        .arg_name = "index_buffer",
+        .raster_order_group = {}
+      });
+    }
     auto so_table = func_signature.DefineInput(air::ArgumentBindingBuffer{
       .buffer_size = {},
       .location_index = SM50_BINDING_INDEX_STREAM_OUTPUT0,
@@ -636,7 +663,7 @@ llvm::Error convert_dxbc_vertex_shader(
       .raster_order_group = {}
     });
     epilogue.Add([=](llvm::Value *value, IOHelper &io) -> llvm::Expected<llvm::Value *> {
-      return io.PopulateOutputStreamOutput(value, vertex_so, bv, vid, so_table);
+      return io.PopulateOutputStreamOutput(value, vertex_so, bv, vid, so_table, so_draw_argument_idx);
     });
   }
 
@@ -688,13 +715,31 @@ llvm::Error convert_dxbc_vertex_shader(
 
   setup_metal_version(module, metal_version);
 
-  resource_map.vertex_id_with_base = function->getArg(vertex_idx);
-  resource_map.base_vertex_id = function->getArg(base_vertex_idx);
   resource_map.instance_id_with_base = function->getArg(instance_idx);
   resource_map.base_instance_id = function->getArg(base_instance_idx);
-  resource_map.vertex_id = builder.CreateSub(
-    resource_map.vertex_id_with_base, resource_map.base_vertex_id
-  );
+  if (is_indexed_so) {
+    auto draw_idx = function->getArg(vertex_idx);
+    auto draw_arguments = builder.CreateLoad(
+      types._dxmt_draw_indexed_arguments, function->getArg(so_draw_argument_idx)
+    );
+    auto start_index = builder.CreateExtractValue(draw_arguments, 2);
+    auto base_vertex = builder.CreateExtractValue(draw_arguments, 3);
+    auto index_buffer = function->getArg(so_index_buffer_idx);
+    auto index_buffer_element_type = index_buffer->getType()->getNonOpaquePointerElementType();
+    auto raw_index = builder.CreateLoad(
+      index_buffer_element_type,
+      builder.CreateGEP(index_buffer_element_type, index_buffer, {builder.CreateAdd(start_index, draw_idx)})
+    );
+    resource_map.vertex_id = builder.CreateZExt(raw_index, types._int);
+    resource_map.base_vertex_id = base_vertex;
+    resource_map.vertex_id_with_base = builder.CreateAdd(resource_map.vertex_id, resource_map.base_vertex_id);
+  } else {
+    resource_map.vertex_id_with_base = function->getArg(vertex_idx);
+    resource_map.base_vertex_id = function->getArg(base_vertex_idx);
+    resource_map.vertex_id = builder.CreateSub(
+      resource_map.vertex_id_with_base, resource_map.base_vertex_id
+    );
+  }
   resource_map.instance_id = builder.CreateSub(
     resource_map.instance_id_with_base, resource_map.base_instance_id
   );

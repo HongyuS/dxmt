@@ -1366,6 +1366,48 @@ public:
     if (status == DrawCallStatus::Tessellation) {
       return TessellationDrawIndexed(ControlPointCount, IndexCount, StartIndexLocation, BaseVertexLocation, 1, 0);
     };
+    if (auto so_layout = com_cast<IMTLD3D11StreamOutputLayout>(state_.ShaderStages[PipelineStage::Geometry].Shader.ptr())) {
+      bool ds_enabled =
+          (state_.OutputMerger.DepthStencilState ? state_.OutputMerger.DepthStencilState : default_depth_stencil_state)
+              ->IsEnabled();
+      bool rast_enabled = (state_.ShaderStages[PipelineStage::Pixel].Shader || ds_enabled) &&
+                          (so_layout->RasterizedStream() != D3D11_SO_NO_RASTERIZED_STREAM);
+      WMTPrimitiveType DrawPrim = rast_enabled ? Primitive : WMTPrimitiveTypePoint;
+      auto IndexBufferOffset = state_.InputAssembler.IndexBufferOffset;
+      auto draw_arguments_offset = PreAllocateArgumentBuffer(sizeof(DXMT_DRAW_INDEXED_ARGUMENTS), 32);
+      EmitOP([DrawPrim, IndexBufferOffset, IndexCount, StartIndexLocation, BaseVertexLocation,
+              draw_arguments_offset](ArgumentEncodingContext &enc) {
+        DXMT_DRAW_INDEXED_ARGUMENTS *draw_argument =
+            enc.getMappedArgumentBuffer<DXMT_DRAW_INDEXED_ARGUMENTS>(draw_arguments_offset);
+        draw_argument->IndexCount = IndexCount;
+        draw_argument->InstanceCount = 1;
+        draw_argument->StartIndex = StartIndexLocation;
+        draw_argument->BaseVertex = BaseVertexLocation;
+        draw_argument->StartInstance = 0;
+
+        enc.bumpVisibilityResultOffset();
+        auto [index_buffer, index_sub_offset] = enc.currentIndexBuffer();
+        enc.resolveRenderPassBarrier();
+        enc.currentRenderEncoder()->use_emulated_so = 1;
+        auto &ib_cmd = enc.encodeRenderCommand<wmtcmd_render_setbuffer>();
+        ib_cmd.type = WMTRenderCommandSetVertexBuffer;
+        ib_cmd.buffer = index_buffer;
+        ib_cmd.offset = IndexBufferOffset + index_sub_offset;
+        ib_cmd.index = SM50_BINDING_INDEX_INDEX_BUFFER;
+        auto &da_cmd = enc.encodeRenderCommand<wmtcmd_render_setbufferoffset>();
+        da_cmd.type = WMTRenderCommandSetVertexBufferOffset;
+        da_cmd.offset = enc.getFinalArgumentBufferOffset(draw_arguments_offset);
+        da_cmd.index = SM50_BINDING_INDEX_DRAW_ARGUMENTS;
+        auto &cmd = enc.encodeRenderCommand<wmtcmd_render_draw>();
+        cmd.type = WMTRenderCommandDraw;
+        cmd.primitive_type = DrawPrim;
+        cmd.vertex_start = 0;
+        cmd.vertex_count = IndexCount;
+        cmd.base_instance = 0;
+        cmd.instance_count = 1;
+      });
+      return;
+    }
     auto IndexType =
         state_.InputAssembler.IndexBufferFormat == DXGI_FORMAT_R32_UINT ? WMTIndexTypeUInt32 : WMTIndexTypeUInt16;
     auto IndexBufferOffset =
@@ -1452,6 +1494,48 @@ public:
           ControlPointCount, IndexCountPerInstance, StartIndexLocation, BaseVertexLocation, InstanceCount,
           StartInstanceLocation
       );
+    }
+    if (auto so_layout = com_cast<IMTLD3D11StreamOutputLayout>(state_.ShaderStages[PipelineStage::Geometry].Shader.ptr())) {
+      bool ds_enabled =
+          (state_.OutputMerger.DepthStencilState ? state_.OutputMerger.DepthStencilState : default_depth_stencil_state)
+              ->IsEnabled();
+      bool rast_enabled = (state_.ShaderStages[PipelineStage::Pixel].Shader || ds_enabled) &&
+                          (so_layout->RasterizedStream() != D3D11_SO_NO_RASTERIZED_STREAM);
+      WMTPrimitiveType DrawPrim = rast_enabled ? Primitive : WMTPrimitiveTypePoint;
+      auto IndexBufferOffset = state_.InputAssembler.IndexBufferOffset;
+      auto draw_arguments_offset = PreAllocateArgumentBuffer(sizeof(DXMT_DRAW_INDEXED_ARGUMENTS), 32);
+      EmitOP([DrawPrim, IndexBufferOffset, IndexCountPerInstance, InstanceCount, StartIndexLocation,
+              BaseVertexLocation, StartInstanceLocation, draw_arguments_offset](ArgumentEncodingContext &enc) {
+        DXMT_DRAW_INDEXED_ARGUMENTS *draw_argument =
+            enc.getMappedArgumentBuffer<DXMT_DRAW_INDEXED_ARGUMENTS>(draw_arguments_offset);
+        draw_argument->IndexCount = IndexCountPerInstance;
+        draw_argument->InstanceCount = InstanceCount;
+        draw_argument->StartIndex = StartIndexLocation;
+        draw_argument->BaseVertex = BaseVertexLocation;
+        draw_argument->StartInstance = StartInstanceLocation;
+
+        enc.bumpVisibilityResultOffset();
+        auto [index_buffer, index_sub_offset] = enc.currentIndexBuffer();
+        enc.resolveRenderPassBarrier();
+        enc.currentRenderEncoder()->use_emulated_so = 1;
+        auto &ib_cmd = enc.encodeRenderCommand<wmtcmd_render_setbuffer>();
+        ib_cmd.type = WMTRenderCommandSetVertexBuffer;
+        ib_cmd.buffer = index_buffer;
+        ib_cmd.offset = IndexBufferOffset + index_sub_offset;
+        ib_cmd.index = SM50_BINDING_INDEX_INDEX_BUFFER;
+        auto &da_cmd = enc.encodeRenderCommand<wmtcmd_render_setbufferoffset>();
+        da_cmd.type = WMTRenderCommandSetVertexBufferOffset;
+        da_cmd.offset = enc.getFinalArgumentBufferOffset(draw_arguments_offset);
+        da_cmd.index = SM50_BINDING_INDEX_DRAW_ARGUMENTS;
+        auto &cmd = enc.encodeRenderCommand<wmtcmd_render_draw>();
+        cmd.type = WMTRenderCommandDraw;
+        cmd.primitive_type = DrawPrim;
+        cmd.vertex_start = 0;
+        cmd.vertex_count = IndexCountPerInstance;
+        cmd.base_instance = StartInstanceLocation;
+        cmd.instance_count = InstanceCount;
+      });
+      return;
     }
     auto IndexType =
         state_.InputAssembler.IndexBufferFormat == DXGI_FORMAT_R32_UINT ? WMTIndexTypeUInt32 : WMTIndexTypeUInt16;
@@ -1855,6 +1939,11 @@ public:
   DrawAuto() override {
     std::lock_guard<mutex_t> lock(mutex);
 
+    static bool logged = false;
+    if (!logged) {
+      logged = true;
+      WARN("DrawAuto called (unimplemented)");
+    }
     EmitST([](ArgumentEncodingContext &enc) { enc.setCompatibilityFlag(FeatureCompatibility::UnsupportedDrawAuto); });
   }
 
@@ -1998,7 +2087,15 @@ public:
       state_.InputAssembler.IndexBuffer = nullptr;
       EmitST([](ArgumentEncodingContext &enc) { enc.bindIndexBuffer({}); });
     }
-    state_.InputAssembler.IndexBufferFormat = Format;
+    if (state_.InputAssembler.IndexBufferFormat != Format) {
+      state_.InputAssembler.IndexBufferFormat = Format;
+      if (cmdbuf_state == CommandBufferState::GeometryRenderPipelineReady ||
+          cmdbuf_state == CommandBufferState::TessellationRenderPipelineReady ||
+          (cmdbuf_state == CommandBufferState::RenderPipelineReady &&
+           com_cast<IMTLD3D11StreamOutputLayout>(state_.ShaderStages[PipelineStage::Geometry].Shader.ptr()))) {
+        InvalidateRenderPipeline();
+      }
+    }
     state_.InputAssembler.IndexBufferOffset = Offset;
   }
   void
@@ -2279,13 +2376,25 @@ public:
     if (!ValidateMultiSOTargets(NumBuffers, ppSOTargets))
       return;
 
+    auto sanitize_so_offset = [](UINT raw, uint64_t buf_len) -> UINT {
+      if (raw == 0xFFFFFFFFu) {
+        static bool warned = false;
+        if (!warned) {
+          warned = true;
+          WARN("SOSetTargets: append offset -1 clamped to 0");
+        }
+        return 0;
+      }
+      return (raw < buf_len) ? raw : 0;
+    };
+
     for (unsigned slot = 0; slot < D3D11_SO_BUFFER_SLOT_COUNT; slot++) {
       auto pBuffer = slot < NumBuffers ? GetResourceCommon(ppSOTargets[slot]) : nullptr;
       if (pBuffer && (pBuffer->bindFlags() & D3D11_BIND_STREAM_OUTPUT)) {
         bool replaced = false;
         auto &entry = state_.StreamOutput.Targets.bind(slot, {pBuffer}, replaced);
+        auto offset = sanitize_so_offset(pOffsets ? pOffsets[slot] : 0, pBuffer->buffer()->length());
         if (!replaced) {
-          auto offset = pOffsets ? pOffsets[slot] : 0;
           if (offset != entry.Offset) {
             state_.StreamOutput.Targets.set_dirty(slot);
             entry.Offset = offset;
@@ -2296,7 +2405,7 @@ public:
           continue;
         }
         entry.Buffer = pBuffer;
-        entry.Offset = pOffsets ? pOffsets[slot] : 0;
+        entry.Offset = offset;
         SOResolveSRVHazard(pBuffer);
         ResolveIAHazard(pBuffer);
         /**
@@ -3427,6 +3536,10 @@ public:
         if constexpr (stage == PipelineStage::Vertex) {
           state_.InputAssembler.VertexBuffers.set_dirty();
         }
+        if constexpr (stage == PipelineStage::Geometry) {
+          if (state_.StreamOutput.Targets.any_bound())
+            state_.StreamOutput.Targets.set_dirty();
+        }
         if constexpr (stage == PipelineStage::Compute) {
           state_.ComputeStageUAV.UAVs.set_dirty();
         } else {
@@ -4488,6 +4601,39 @@ public:
     std::lock_guard<mutex_t> lock(mutex);
 
     if (auto dst = GetTexture(cmd.pDst)) {
+      if (cmd.DstFormat.Flag & MTL_DXGI_FORMAT_EMULATED_RGB32) {
+        uint32_t bytes_per_row = cmd.DstSize.width * 16;
+        uint32_t bytes_per_image = bytes_per_row * cmd.DstSize.height;
+        bool is_float = (cmd.DstFormat.PixelFormat == WMTPixelFormatRGBA32Float);
+        size_t src_row_pitch = (cmd.DstSize.height <= 1 && SrcRowPitch == 0) ? (size_t)cmd.DstSize.width * 12 : SrcRowPitch;
+        size_t src_depth_pitch = (cmd.DstSize.depth <= 1 && SrcDepthPitch == 0) ? src_row_pitch * cmd.DstSize.height : SrcDepthPitch;
+        auto [staging_buffer, offset] = AllocateStagingBuffer(bytes_per_image * cmd.DstSize.depth, 16);
+        auto scratch = std::unique_ptr<uint8_t[]>(new uint8_t[bytes_per_image]);
+        for (unsigned depthSlice = 0; depthSlice < cmd.DstSize.depth; depthSlice++) {
+          ExpandRGB32ToRGBA32(
+              scratch.get(), ((const uint8_t *)pSrcData) + depthSlice * src_depth_pitch,
+              cmd.DstSize.width, cmd.DstSize.height, src_row_pitch, is_float
+          );
+          staging_buffer.updateContents(offset + depthSlice * bytes_per_image, scratch.get(), bytes_per_image);
+        }
+        SwitchToBlitEncoder(CommandBufferState::UpdateBlitEncoderActive);
+        EmitOP([staging_buffer, offset, dst = std::move(dst), cmd = std::move(cmd), bytes_per_row,
+                bytes_per_image](ArgumentEncodingContext &enc) {
+          auto texture = enc.access(dst, cmd.Dst.MipLevel, cmd.Dst.ArraySlice, ResourceAccess::Write);
+          auto &cmd_cptex = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_texture>();
+          cmd_cptex.type = WMTBlitCommandCopyFromBufferToTexture;
+          cmd_cptex.src = staging_buffer;
+          cmd_cptex.src_offset = offset;
+          cmd_cptex.bytes_per_row = bytes_per_row;
+          cmd_cptex.bytes_per_image = bytes_per_image;
+          cmd_cptex.size = cmd.DstSize;
+          cmd_cptex.dst = texture;
+          cmd_cptex.slice = cmd.Dst.ArraySlice;
+          cmd_cptex.level = cmd.Dst.MipLevel;
+          cmd_cptex.origin = cmd.DstOrigin;
+        });
+        return;
+      }
       if (cmd.DstFormat.Flag & MTL_DXGI_FORMAT_EMULATED_BC) {
         /* pSrcData is BC blocks (SrcRowPitch = bytes per block row); the
          * Metal texture is uncompressed, so decompress on the way in */
@@ -4845,22 +4991,28 @@ public:
         dsv_info.PixelFormat = state_.OutputMerger.DSV->pixelFormat();
         dsv_info.ReadOnlyFlags =  state_.OutputMerger.DSV->readonlyFlags();
       } else if (effective_render_target == 0) {
-        if (!state_.OutputMerger.UAVs.any_bound()) {
+        if (state_.OutputMerger.UAVs.any_bound()) {
+          D3D11_ASSERT(state_.Rasterizer.NumViewports);
+          IMTLD3D11RasterizerState *state =
+              state_.Rasterizer.RasterizerState ? state_.Rasterizer.RasterizerState : default_rasterizer_state;
+          auto &viewport = state_.Rasterizer.viewports[0];
+          render_target_width = viewport.Width;
+          render_target_height = viewport.Height;
+          sample_count = state->UAVOnlySampleCount();
+          if (!(render_target_width && render_target_height)) {
+            ERR("uav only rendering is enabled but viewport is empty");
+            return false;
+          }
+          uav_only = true;
+        } else if (state_.StreamOutput.Targets.any_bound()) {
+          render_target_width = 1;
+          render_target_height = 1;
+          sample_count = 1;
+          uav_only = true;
+        } else {
           DEBUG("No rendering attachment or uav is bounded");
           return false;
         }
-        D3D11_ASSERT(state_.Rasterizer.NumViewports);
-        IMTLD3D11RasterizerState *state =
-            state_.Rasterizer.RasterizerState ? state_.Rasterizer.RasterizerState : default_rasterizer_state;
-        auto &viewport = state_.Rasterizer.viewports[0];
-        render_target_width = viewport.Width;
-        render_target_height = viewport.Height;
-        sample_count = state->UAVOnlySampleCount();
-        if (!(render_target_width && render_target_height)) {
-          ERR("uav only rendering is enabled but viewport is empty");
-          return false;
-        }
-        uav_only = true;
       }
 
       auto allocated_encoder_argbuf_size = std::make_unique<uint64_t>(0);
@@ -5019,6 +5171,9 @@ public:
       Desc.PixelShader = nullptr; // Even rasterization is disabled, Metal still checks if VS-PS signatures match.
     Desc.SampleMask = state_.OutputMerger.SampleMask;
     Desc.GSPassthrough = GS ? GS->reflection().GeometryShader.GSPassThrough : ~0u;
+    if (Desc.GeometryShader != nullptr && Desc.SOLayout != nullptr) {
+      Desc.GSPassthrough = ~0u;
+    }
     if (unlikely(Desc.GSPassthrough == ~0u && Desc.GeometryShader != nullptr)) {
       Desc.GSStripTopology = is_strip_topology(state_.InputAssembler.Topology);
     } else {
@@ -5031,13 +5186,19 @@ public:
     } else {
       Desc.IndexBufferFormat = SM50_INDEX_BUFFER_FORMAT_NONE;
     }
-    Desc.SampleCount = state_.OutputMerger.SampleCount;
+    Desc.SampleCount = state_.OutputMerger.SampleCount ? state_.OutputMerger.SampleCount : 1;
   }
 
   template <bool IndexedDraw>
   DrawCallStatus
   FinalizeTessellationRenderPipeline() {
-    if (cmdbuf_state == CommandBufferState::TessellationRenderPipelineReady)
+    SM50_INDEX_BUFFER_FORMAT expected_ib_fmt = IndexedDraw
+        ? (state_.InputAssembler.IndexBufferFormat == DXGI_FORMAT_R32_UINT
+               ? SM50_INDEX_BUFFER_FORMAT_UINT32
+               : SM50_INDEX_BUFFER_FORMAT_UINT16)
+        : SM50_INDEX_BUFFER_FORMAT_NONE;
+    if (cmdbuf_state == CommandBufferState::TessellationRenderPipelineReady &&
+        active_pipeline_index_format_ == expected_ib_fmt)
       return DrawCallStatus::Tessellation;
     auto HS = GetManagedShader<PipelineStage::Hull>();
     if (!HS) {
@@ -5072,12 +5233,12 @@ public:
       return DrawCallStatus::Invalid;
     }
 
-    MTLCompiledTessellationMeshPipeline *pipeline;
+    MTLCompiledTessellationMeshPipeline *pipeline = nullptr;
 
     MTL_GRAPHICS_PIPELINE_DESC pipelineDesc;
     InitializeGraphicsPipelineDesc<IndexedDraw>(pipelineDesc);
 
-    if (FAILED(device->CreateTessellationMeshPipeline(&pipelineDesc, &pipeline))) {
+    if (FAILED(device->CreateTessellationMeshPipeline(&pipelineDesc, &pipeline)) || !pipeline) {
       return DrawCallStatus::Invalid;
     }
 
@@ -5100,6 +5261,7 @@ public:
     });
 
     cmdbuf_state = CommandBufferState::TessellationRenderPipelineReady;
+    active_pipeline_index_format_ = pipelineDesc.IndexBufferFormat;
 
     if (previous_render_pipeline_state != CommandBufferState::TessellationRenderPipelineReady) {
       state_.InputAssembler.VertexBuffers.set_dirty();
@@ -5121,17 +5283,25 @@ public:
   template <bool IndexedDraw>
   DrawCallStatus
   FinalizeGeometryRenderPipeline() {
-    if (cmdbuf_state == CommandBufferState::GeometryRenderPipelineReady)
+    SM50_INDEX_BUFFER_FORMAT expected_ib_fmt = IndexedDraw
+        ? (state_.InputAssembler.IndexBufferFormat == DXGI_FORMAT_R32_UINT
+               ? SM50_INDEX_BUFFER_FORMAT_UINT32
+               : SM50_INDEX_BUFFER_FORMAT_UINT16)
+        : SM50_INDEX_BUFFER_FORMAT_NONE;
+    if (cmdbuf_state == CommandBufferState::GeometryRenderPipelineReady &&
+        active_pipeline_index_format_ == expected_ib_fmt)
       return DrawCallStatus::Geometry;
     if (!SwitchToRenderEncoder()) {
       return DrawCallStatus::Invalid;
     }
 
-    MTLCompiledGeometryPipeline *pipeline;
+    MTLCompiledGeometryPipeline *pipeline = nullptr;
 
     MTL_GRAPHICS_PIPELINE_DESC pipelineDesc;
     InitializeGraphicsPipelineDesc<IndexedDraw>(pipelineDesc);
-    device->CreateGeometryPipeline(&pipelineDesc, &pipeline);
+    if (FAILED(device->CreateGeometryPipeline(&pipelineDesc, &pipeline)) || !pipeline) {
+      return DrawCallStatus::Invalid;
+    }
     EmitST([pso = std::move(pipeline)](ArgumentEncodingContext& enc) {
       auto render_encoder = enc.currentRenderEncoder();
       render_encoder->use_geometry = 1;
@@ -5149,6 +5319,7 @@ public:
     });
 
     cmdbuf_state = CommandBufferState::GeometryRenderPipelineReady;
+    active_pipeline_index_format_ = pipelineDesc.IndexBufferFormat;
 
     if (previous_render_pipeline_state != CommandBufferState::GeometryRenderPipelineReady) {
       state_.InputAssembler.VertexBuffers.set_dirty();
@@ -5158,6 +5329,8 @@ public:
       state_.ShaderStages[PipelineStage::Geometry].ConstantBuffers.set_dirty();
       state_.ShaderStages[PipelineStage::Geometry].SRVs.set_dirty();
       state_.ShaderStages[PipelineStage::Geometry].Samplers.set_dirty();
+      if (state_.StreamOutput.Targets.any_bound())
+        state_.StreamOutput.Targets.set_dirty();
       previous_render_pipeline_state = CommandBufferState::GeometryRenderPipelineReady;
     }
 
@@ -5174,11 +5347,19 @@ public:
     if (state_.ShaderStages[PipelineStage::Hull].Shader) {
       return FinalizeTessellationRenderPipeline<IndexedDraw>();
     }
-    if (cmdbuf_state == CommandBufferState::RenderPipelineReady)
+    SM50_INDEX_BUFFER_FORMAT expected_ib_fmt = IndexedDraw
+        ? (state_.InputAssembler.IndexBufferFormat == DXGI_FORMAT_R32_UINT
+               ? SM50_INDEX_BUFFER_FORMAT_UINT32
+               : SM50_INDEX_BUFFER_FORMAT_UINT16)
+        : SM50_INDEX_BUFFER_FORMAT_NONE;
+    if (cmdbuf_state == CommandBufferState::RenderPipelineReady &&
+        (!com_cast<IMTLD3D11StreamOutputLayout>(state_.ShaderStages[PipelineStage::Geometry].Shader.ptr()) ||
+         active_pipeline_index_format_ == expected_ib_fmt))
       return DrawCallStatus::Ordinary;
     auto GS = GetManagedShader<PipelineStage::Geometry>();
     if (GS) {
-      if (GS->reflection().GeometryShader.GSPassThrough == ~0u) {
+      if (GS->reflection().GeometryShader.GSPassThrough == ~0u ||
+          com_cast<IMTLD3D11StreamOutputLayout>(state_.ShaderStages[PipelineStage::Geometry].Shader.ptr())) {
         return FinalizeGeometryRenderPipeline<IndexedDraw>();
       }
     }
@@ -5187,12 +5368,14 @@ public:
       return DrawCallStatus::Invalid;
     }
 
-    MTLCompiledGraphicsPipeline *pipeline;
+    MTLCompiledGraphicsPipeline *pipeline = nullptr;
 
     MTL_GRAPHICS_PIPELINE_DESC pipelineDesc;
     InitializeGraphicsPipelineDesc<IndexedDraw>(pipelineDesc);
 
-    device->CreateGraphicsPipeline(&pipelineDesc, &pipeline);
+    if (FAILED(device->CreateGraphicsPipeline(&pipelineDesc, &pipeline)) || !pipeline) {
+      return DrawCallStatus::Invalid;
+    }
     EmitST([pso = std::move(pipeline)](ArgumentEncodingContext& enc) {
       MTL_COMPILED_GRAPHICS_PIPELINE GraphicsPipeline{};
       pso->GetPipeline(&GraphicsPipeline); // may block
@@ -5208,12 +5391,15 @@ public:
     });
 
     cmdbuf_state = CommandBufferState::RenderPipelineReady;
+    active_pipeline_index_format_ = pipelineDesc.IndexBufferFormat;
 
     if (previous_render_pipeline_state != CommandBufferState::RenderPipelineReady) {
       state_.InputAssembler.VertexBuffers.set_dirty();
       state_.ShaderStages[PipelineStage::Vertex].ConstantBuffers.set_dirty();
       state_.ShaderStages[PipelineStage::Vertex].SRVs.set_dirty();
       state_.ShaderStages[PipelineStage::Vertex].Samplers.set_dirty();
+      if (state_.StreamOutput.Targets.any_bound())
+        state_.StreamOutput.Targets.set_dirty();
       previous_render_pipeline_state = CommandBufferState::RenderPipelineReady;
     }
 
@@ -5348,9 +5534,11 @@ public:
       ERR("Shader not found?");
       return false;
     }
-    MTLCompiledComputePipeline *pipeline;
+    MTLCompiledComputePipeline *pipeline = nullptr;
     MTL_COMPUTE_PIPELINE_DESC desc{CS};
-    device->CreateComputePipeline(&desc, &pipeline);
+    if (FAILED(device->CreateComputePipeline(&desc, &pipeline)) || !pipeline) {
+      return false;
+    }
 
     EmitST([pso = std::move(pipeline),
             tg_size = WMTSize{CS->reflection().ThreadgroupSize[0],
@@ -5387,15 +5575,29 @@ public:
       return;
     if (!state_.StreamOutput.Targets.any_dirty())
       return;
+    if (!state_.StreamOutput.Targets.any_bound()) {
+      state_.StreamOutput.Targets.clear_dirty();
+      return;
+    }
 
-    auto offset = PreAllocateArgumentBuffer(16 /* size of two pointer */ * kStreamOutputSlots, 32);
-
-    if (cmdbuf_state == CommandBufferState::RenderPipelineReady)
+    if (cmdbuf_state == CommandBufferState::RenderPipelineReady) {
+      if (!com_cast<IMTLD3D11StreamOutputLayout>(state_.ShaderStages[PipelineStage::Geometry].Shader.ptr())) {
+        state_.StreamOutput.Targets.clear_dirty();
+        return;
+      }
+      auto offset = PreAllocateArgumentBuffer(16 /* size of two pointer */ * kStreamOutputSlots, 32);
       EmitST([=](ArgumentEncodingContext &enc) { enc.encodeStreamOutputBuffers<PipelineKind::Ordinary>(offset); });
-    else if (cmdbuf_state == CommandBufferState::TessellationRenderPipelineReady)
+    } else if (cmdbuf_state == CommandBufferState::TessellationRenderPipelineReady) {
+      auto offset = PreAllocateArgumentBuffer(16 /* size of two pointer */ * kStreamOutputSlots, 32);
       EmitST([=](ArgumentEncodingContext &enc) { enc.encodeStreamOutputBuffers<PipelineKind::Tessellation>(offset); });
-    else if (cmdbuf_state == CommandBufferState::GeometryRenderPipelineReady)
+    } else if (cmdbuf_state == CommandBufferState::GeometryRenderPipelineReady) {
+      if (!com_cast<IMTLD3D11StreamOutputLayout>(state_.ShaderStages[PipelineStage::Geometry].Shader.ptr())) {
+        state_.StreamOutput.Targets.clear_dirty();
+        return;
+      }
+      auto offset = PreAllocateArgumentBuffer(16 /* size of two pointer */ * kStreamOutputSlots, 32);
       EmitST([=](ArgumentEncodingContext &enc) { enc.encodeStreamOutputBuffers<PipelineKind::Geometry>(offset); });
+    }
 
     state_.StreamOutput.Targets.clear_dirty();
   }
@@ -5495,6 +5697,7 @@ protected:
   MTLD3D11Device *device;
   CommandBufferState cmdbuf_state = CommandBufferState::Idle;
   CommandBufferState previous_render_pipeline_state = CommandBufferState::Idle;
+  SM50_INDEX_BUFFER_FORMAT active_pipeline_index_format_ = SM50_INDEX_BUFFER_FORMAT_NONE;
   ContextInternalState &ctx_state;
   ContextInternalState::device_mutex_t &mutex;
 

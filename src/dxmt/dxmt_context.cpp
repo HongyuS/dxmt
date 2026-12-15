@@ -24,6 +24,7 @@
 #include "dxmt_occlusion_query.hpp"
 #include "dxmt_presenter.hpp"
 #include "wsi_platform.hpp"
+#include <atomic>
 #include <cstdint>
 #include <cfloat>
 
@@ -156,12 +157,36 @@ ArgumentEncodingContext::encodeStreamOutputBuffers<PipelineKind::Ordinary>(uint6
 template <>
 void
 ArgumentEncodingContext::encodeStreamOutputBuffers<PipelineKind::Tessellation>(uint64_t offset) {
-  ERR("unimplemented stream output from tessellation pipeline");
+  static std::atomic<uint32_t> s_so_tess_err{0};
+  if (s_so_tess_err.fetch_add(1, std::memory_order_relaxed) < 8)
+    ERR("unimplemented stream output from tessellation pipeline");
 }
 template <>
 void
 ArgumentEncodingContext::encodeStreamOutputBuffers<PipelineKind::Geometry>(uint64_t offset) {
-  ERR("unimplemented stream output from geometry pipeline");
+  SO_BUFFER_ENTRY *entries = getMappedArgumentBuffer<SO_BUFFER_ENTRY>(offset);
+
+  for (unsigned slot = 0; slot < kStreamOutputSlots; slot++) {
+    auto &state = so_[slot];
+    auto &buffer = state.buffer;
+    if (!buffer.ptr()) {
+      entries[slot].buffer_handle = 0;
+      entries[slot].counter_handle = 0;
+      continue;
+    }
+    auto [buffer_alloc, buffer_offset] = access<PipelineStage::Geometry>(buffer, state.offset, 0, ResourceAccess::Write);
+    entries[slot].buffer_handle = buffer_alloc->gpuAddress() + buffer_offset + state.offset;
+    entries[slot].counter_handle = 0;
+    makeResident<PipelineStage::Geometry, PipelineKind::Geometry>(buffer.ptr(), false, true);
+  };
+  {
+    auto &cmd = encodeRenderCommand<wmtcmd_render_setbufferoffset>();
+    cmd.offset = getFinalArgumentBufferOffset(offset);
+    cmd.index = SM50_BINDING_INDEX_STREAM_OUTPUT0;
+    cmd.type = WMTRenderCommandSetMeshBufferOffset;
+  }
+
+  currentRenderEncoder()->use_emulated_so = 1;
 }
 
 template void ArgumentEncodingContext::encodeConstantBuffers<PipelineStage::Vertex, PipelineKind::Ordinary>(
@@ -982,8 +1007,10 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
       encoder.setVertexBuffer(gpu_buffer_, 0, SM50_BINDING_INDEX_VERTEX_BUFFER);
       encoder.setVertexBuffer(gpu_buffer_, 0, SM50_BINDING_INDEX_CONSTANT_BUFFER);
       encoder.setVertexBuffer(gpu_buffer_, 0, SM50_BINDING_INDEX_ARGUMENT_TABLE);
-      if (data->use_emulated_so)
+      if (data->use_emulated_so) {
         encoder.setVertexBuffer(gpu_buffer_, 0, SM50_BINDING_INDEX_STREAM_OUTPUT0);
+        encoder.setVertexBuffer(gpu_buffer_, 0, SM50_BINDING_INDEX_DRAW_ARGUMENTS);
+      }
       encoder.setFragmentBuffer(gpu_buffer_, 0, SM50_BINDING_INDEX_CONSTANT_BUFFER);
       encoder.setFragmentBuffer(gpu_buffer_, 0, SM50_BINDING_INDEX_ARGUMENT_TABLE);
       if (data->use_geometry || data->use_tessellation) {
@@ -997,6 +1024,8 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
         encoder.setObjectBuffer(gpu_buffer_, 0, SM50_BINDING_INDEX_ARGUMENT_TABLE);
         encoder.setMeshBuffer(gpu_buffer_, 0, SM50_BINDING_INDEX_CONSTANT_BUFFER);
         encoder.setMeshBuffer(gpu_buffer_, 0, SM50_BINDING_INDEX_ARGUMENT_TABLE);
+        if (data->use_emulated_so)
+          encoder.setMeshBuffer(gpu_buffer_, 0, SM50_BINDING_INDEX_STREAM_OUTPUT0);
       }
       if (data->gs_arg_marshal_tasks.size()) {
         auto task_count = data->gs_arg_marshal_tasks.size();

@@ -68,7 +68,8 @@ public:
 
   llvm::Value *PopulateOutputStreamOutput(
       llvm::Value *StructRet, const SM50_SHADER_EMULATE_VERTEX_STREAM_OUTPUT_DATA *VertexSO,
-      uint32_t BaseVertexArgumentIndex, uint32_t VertexIDArgumentIndex, uint32_t StreamOutputTableArgumentIndex
+      uint32_t BaseVertexArgumentIndex, uint32_t VertexIDArgumentIndex, uint32_t StreamOutputTableArgumentIndex,
+      uint32_t DrawArgumentsIndex = ~0u
   );
 
   void PopulateMeshOutputRenderTargetArrayIndex(uint32_t FromRegister, uint32_t Mask, llvm::Value *PrimitiveId);

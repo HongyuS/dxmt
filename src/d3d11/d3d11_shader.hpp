@@ -162,9 +162,13 @@ struct ShaderVariantGeometry {
   using this_type = ShaderVariantGeometry;
   ManagedShader vertex_shader_handle;
   bool strip_topology;
+  uint64_t stream_output_layout_handle = 0;
+  bool rasterization_disabled = false;
   bool operator==(const this_type &rhs) const {
     return vertex_shader_handle == rhs.vertex_shader_handle &&
-           strip_topology == rhs.strip_topology;
+           strip_topology == rhs.strip_topology &&
+           stream_output_layout_handle == rhs.stream_output_layout_handle &&
+           rasterization_disabled == rhs.rasterization_disabled;
   }
 };
 
@@ -177,9 +181,11 @@ struct ShaderVariantVertexStreamOutput {
   using this_type = ShaderVariantVertexStreamOutput;
   ManagedInputLayout input_layout_handle;
   uint64_t stream_output_layout_handle;
+  SM50_INDEX_BUFFER_FORMAT index_buffer_format = SM50_INDEX_BUFFER_FORMAT_NONE;
   bool operator==(const this_type &rhs) const {
     return input_layout_handle == rhs.input_layout_handle &&
-           stream_output_layout_handle == rhs.stream_output_layout_handle;
+           stream_output_layout_handle == rhs.stream_output_layout_handle &&
+           index_buffer_format == rhs.index_buffer_format;
   }
 };
 

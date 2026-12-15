@@ -81,6 +81,10 @@ public:
         ignore_map_flag_no_wait_ = Config::getInstance().getOption<bool>("d3d11.ignoreMapFlagNoWait", false);
       }
 
+  ~MTLD3D11ImmediateContext() override {
+    WaitUntilGPUIdle();
+  }
+
   HRESULT
   STDMETHODCALLTYPE
   QueryInterface(REFIID riid, void **ppvObject) override {
@@ -313,7 +317,7 @@ public:
     };
     if (auto dynamic = GetDynamicTexture(pResource, Subresource, &row_pitch, &depth_pitch)) {
       BlitObject texture(device, pResource);
-      if (texture.FormatDescription.Flag & MTL_DXGI_FORMAT_EMULATED_BC)
+      if (texture.FormatDescription.Flag & (MTL_DXGI_FORMAT_EMULATED_BC | MTL_DXGI_FORMAT_EMULATED_RGB32))
         /* the ring buffer holds BC blocks; the pSrcData path decompresses at
          * record time (the GPU-visible copy of a dynamic name is not CPU
          * readable at encode time) */

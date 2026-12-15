@@ -33,6 +33,9 @@ InitializeAndNormalizeViewDescriptor(
   }
 
   FixDepthStencilFormat(pTexture, metal_format);
+  if (metal_format.Flag & MTL_DXGI_FORMAT_EMULATED_RGB32) {
+    metal_format.PixelFormat = (WMTPixelFormat)(WMTPixelFormatAlphaIsOne | metal_format.PixelFormat);
+  }
   WMTTextureType TextureType = pTexture->textureType();
   switch (ViewDesc.ViewDimension) {
   default:

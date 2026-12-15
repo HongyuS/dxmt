@@ -374,7 +374,8 @@ IOHelper::PopulateDefaultCoverageMask(llvm::Value *StructRet, uint32_t to_elemen
 llvm::Value *
 IOHelper::PopulateOutputStreamOutput(
     llvm::Value *StructRet, const SM50_SHADER_EMULATE_VERTEX_STREAM_OUTPUT_DATA *vertex_so,
-    uint32_t base_vertex_arg_index, uint32_t vertex_id_arg_index, uint32_t stream_output_table_arg_index
+    uint32_t base_vertex_arg_index, uint32_t vertex_id_arg_index, uint32_t stream_output_table_arg_index,
+    uint32_t draw_arguments_arg_index
 ) {
   auto base_vertex = function->getArg(base_vertex_arg_index);
   auto vertex_id = function->getArg(vertex_id_arg_index);
@@ -383,21 +384,52 @@ IOHelper::PopulateOutputStreamOutput(
       function->getArg(stream_output_table_arg_index),
       so_entries_type->getPointerTo((uint32_t)air::AddressSpace::constant)
   );
-  auto slot0_entry = ir.CreateLoad(so_entries_type, ir.CreateConstInBoundsGEP1_32(so_entries_type, so_entries, 0));
-  auto slot0 = ir.CreateExtractValue(slot0_entry, {0});
-  auto adjusted_vertex_id = ir.CreateSub(vertex_id, base_vertex);
-  auto output_regs = ir.CreateBitOrPointerCast(io.output.ptr_int4, llvm::PointerType::get(types._int, 0));
-  for (unsigned i = 0; i < vertex_so->num_elements; i++) {
-    auto &element = vertex_so->elements[i];
-    if (element.reg_id == 0xffffffff)
-      continue;
-    auto ptr = ir.CreateConstGEP1_32(types._int, output_regs, (unsigned)(element.reg_id * 4 + element.component));
-    auto target_offset = ir.CreateAdd(
-        ir.CreateMul(adjusted_vertex_id, air.getInt(vertex_so->strides[element.output_slot /* expected to be 0 */])),
-        air.getInt(element.offset)
+  llvm::Value *adjusted_vertex_id = nullptr;
+  if (draw_arguments_arg_index != ~0u) {
+    auto draw_args = ir.CreateLoad(
+        types._dxmt_draw_indexed_arguments, function->getArg(draw_arguments_arg_index)
     );
-    auto target_ptr = ir.CreateGEP(types._int, slot0, {ir.CreateLShr(target_offset, 2)});
-    ir.CreateStore(ir.CreateLoad(types._int, ptr), target_ptr, true);
+    auto index_count = ir.CreateExtractValue(draw_args, 0);
+    adjusted_vertex_id = ir.CreateAdd(ir.CreateMul(io.instance_id, index_count), vertex_id);
+  } else {
+    adjusted_vertex_id = ir.CreateSub(vertex_id, base_vertex);
+  }
+  auto output_regs = ir.CreateBitOrPointerCast(io.output.ptr_int4, llvm::PointerType::get(types._int, 0));
+  for (unsigned slot = 0; slot < 4; slot++) {
+    if (vertex_so->strides[slot] == 0)
+      continue;
+    bool has_elem = false;
+    for (unsigned i = 0; i < vertex_so->num_elements; i++) {
+      if (vertex_so->elements[i].reg_id != 0xffffffff && vertex_so->elements[i].output_slot == slot) {
+        has_elem = true;
+        break;
+      }
+    }
+    if (!has_elem)
+      continue;
+    auto slot_entry =
+        ir.CreateLoad(so_entries_type, ir.CreateConstInBoundsGEP1_32(so_entries_type, so_entries, slot));
+    auto slot_ptr = ir.CreateExtractValue(slot_entry, {0});
+    auto *null_ptr = llvm::ConstantPointerNull::get(llvm::cast<llvm::PointerType>(slot_ptr->getType()));
+    auto *is_bound = ir.CreateICmpNE(slot_ptr, null_ptr);
+    auto *write_bb = llvm::BasicBlock::Create(air.getContext(), "so_write_" + std::to_string(slot), function);
+    auto *done_bb = llvm::BasicBlock::Create(air.getContext(), "so_done_" + std::to_string(slot), function);
+    ir.CreateCondBr(is_bound, write_bb, done_bb);
+    ir.SetInsertPoint(write_bb);
+    for (unsigned i = 0; i < vertex_so->num_elements; i++) {
+      auto &element = vertex_so->elements[i];
+      if (element.reg_id == 0xffffffff || element.output_slot != slot)
+        continue;
+      auto ptr = ir.CreateConstGEP1_32(types._int, output_regs, (unsigned)(element.reg_id * 4 + element.component));
+      auto target_offset = ir.CreateAdd(
+          ir.CreateMul(adjusted_vertex_id, air.getInt(vertex_so->strides[slot])),
+          air.getInt(element.offset)
+      );
+      auto target_ptr = ir.CreateGEP(types._int, slot_ptr, {ir.CreateLShr(target_offset, 2)});
+      ir.CreateStore(ir.CreateLoad(types._int, ptr), target_ptr, true);
+    }
+    ir.CreateBr(done_bb);
+    ir.SetInsertPoint(done_bb);
   }
   return StructRet;
 }

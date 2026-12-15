@@ -9,6 +9,7 @@
 #include "sha1/sha1_util.hpp"
 #include "../d3d10/d3d10_shader.hpp"
 #include "../d3d10/d3d10_input_layout.hpp"
+#include <algorithm>
 #include <cstring>
 #include <shared_mutex>
 
@@ -190,8 +191,6 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
 
   ShaderCache& scache_;
 
-  task_scheduler<ThreadpoolWork *> scheduler_;
-
   MTLD3D11Device *device;
   StateObjectCache<D3D11_BLEND_DESC1, IMTLD3D11BlendState> blend_states;
 
@@ -216,6 +215,9 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
 
   std::unordered_map<ManagedShader, std::unique_ptr<MTLCompiledComputePipeline>> pipelines_cs_;
   dxmt::mutex mutex_cs_;
+
+  // Declared last so worker threads are joined before cached shaders and pipelines are destroyed.
+  task_scheduler<ThreadpoolWork *> scheduler_;
 
   CachedSM50Shader *CreateShader(const void *pBytecode,
                                  uint32_t BytecodeLength) {
@@ -362,8 +364,20 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
       return E_FAIL;
     }
     buffer.resize(num_metal_so_elements);
-    for (unsigned i = 0; i < NumStrides; i++) {
-      strides[i] = pStrides[i];
+    std::array<uint32_t, 4> computed_strides = {{}};
+    for (const auto &el : buffer) {
+      if (el.OutputSlot < 4) {
+        computed_strides[el.OutputSlot] =
+            std::max(computed_strides[el.OutputSlot], el.Offset + (uint32_t)sizeof(float));
+      }
+    }
+    for (unsigned i = 0; i < std::min<UINT>(NumStrides, 4); i++) {
+      strides[i] = pStrides ? pStrides[i] : 0;
+    }
+    for (unsigned slot = 0; slot < 4; slot++) {
+      if (strides[slot] == 0 && computed_strides[slot] > 0) {
+        strides[slot] = computed_strides[slot];
+      }
     }
     MTL_STREAM_OUTPUT_DESC desc;
     memcpy(desc.Strides, strides.data(), sizeof(strides));

@@ -62,6 +62,7 @@ resolve_cache_dir(NSString *path, bool path_is_file) {
       sqlite3_close(_db);
       return nil;
     }
+    sqlite3_busy_timeout(_db, 1000);
 
     NSString *sqlGet = [NSString stringWithFormat:@"SELECT value FROM %@ WHERE key = ?;", tableName];
     if (sqlite3_prepare_v2(_db, sqlGet.UTF8String, -1, &_stmt, NULL) != SQLITE_OK) {
@@ -131,6 +132,7 @@ resolve_cache_dir(NSString *path, bool path_is_file) {
       close(fd);
       return nil;
     }
+    sqlite3_busy_timeout(_db, 1000);
 
     sqlite3_exec(_db, "PRAGMA journal_mode=WAL;", NULL, NULL, NULL);
     sqlite3_exec(_db, "PRAGMA synchronous=NORMAL;", NULL, NULL, NULL);

@@ -295,6 +295,44 @@ ResourceInitializer::initWithData(
   auto height_sub = std::max(1u, texture->height() >> level);
   auto depth_sub = std::max(1u, texture->depth() >> level);
 
+  if (format_flags & MTL_DXGI_FORMAT_EMULATED_RGB32) {
+    bool is_1d_tex = (texture->textureType() == WMTTextureType1D) || (texture->textureType() == WMTTextureType1DArray);
+    bool is_3d_tex = texture->textureType() == WMTTextureType3D;
+    bool is_float = (texture->pixelFormat() == WMTPixelFormatRGBA32Float);
+    size_t bytes_per_row_needed = (size_t)width_sub * 16;
+    size_t bytes_per_image_needed = bytes_per_row_needed * height_sub;
+    size_t src_row_pitch = is_1d_tex ? (size_t)width_sub * 12 : row_pitch;
+    size_t src_depth_pitch = is_3d_tex ? depth_pitch : (src_row_pitch * height_sub);
+    size_t total_bytes_needed = bytes_per_image_needed * depth_sub;
+    auto scratch = std::unique_ptr<uint8_t[]>(new uint8_t[bytes_per_image_needed]);
+
+    std::lock_guard<dxmt::mutex> lock(mutex_);
+    do {
+      RETAIN(allocation);
+      ALLOC_BLIT(wmtcmd_blit_copy_from_buffer_to_texture, copy);
+      ALLOC_GPU(temp, total_bytes_needed);
+
+      for (auto depth = 0u; depth < depth_sub; depth++) {
+        ExpandRGB32ToRGBA32(
+            scratch.get(), ptr_add(data, depth * src_depth_pitch), width_sub, height_sub, src_row_pitch, is_float
+        );
+        temp.updateContents(temp_offset + depth * bytes_per_image_needed, scratch.get(), bytes_per_image_needed);
+      }
+
+      copy->type = WMTBlitCommandCopyFromBufferToTexture;
+      copy->src = temp;
+      copy->src_offset = temp_offset;
+      copy->bytes_per_row = bytes_per_row_needed;
+      copy->bytes_per_image = is_3d_tex ? bytes_per_image_needed : 0;
+      copy->size = {width_sub, height_sub, depth_sub};
+      copy->dst = allocation->texture();
+      copy->slice = slice;
+      copy->level = level;
+      copy->origin = {0, 0, 0};
+    } while (0);
+    return current_seq_id_;
+  }
+
   auto block_size = 1u;
 
   switch (texture->pixelFormat()) {

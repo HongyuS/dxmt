@@ -279,7 +279,7 @@ public:
       return;
     if (auto dynamic = GetDynamicTexture(pResource, Subresource, &row_pitch, &depth_pitch)) {
       BlitObject texture(device, pResource);
-      if (texture.FormatDescription.Flag & MTL_DXGI_FORMAT_EMULATED_BC) {
+      if (texture.FormatDescription.Flag & (MTL_DXGI_FORMAT_EMULATED_BC | MTL_DXGI_FORMAT_EMULATED_RGB32)) {
         /* The ring buffer holds BC blocks; the pSrcData path decompresses at
          * record time (the GPU-visible copy of a dynamic name is not CPU
          * readable at encode time).  On a deferred context the app wrote

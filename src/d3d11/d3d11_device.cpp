@@ -16,12 +16,14 @@
 #include "d3d11_state_object.hpp"
 #include "dxgi_interfaces.h"
 #include "../d3d10/d3d10_device.hpp"
+#include "../d3d10/d3d10_shader.hpp"
 #include "dxmt_command_queue.hpp"
 #include "dxmt_device.hpp"
 #include "dxmt_format.hpp"
 #include "ftl.hpp"
 #include "d3d11_resource.hpp"
 #include "dxgi_object.hpp"
+#include <atomic>
 #include <memory>
 #include "d3d11_4.h"
 #include "util_win32_compat.h"
@@ -40,6 +42,62 @@ const GUID kGpaUUID = {0xccffef16,
                        0x7b69,
                        0x468f,
                        {0xbc, 0xe3, 0xcd, 0x95, 0x33, 0x69, 0xa3, 0x9a}};
+
+class MTLD3D11GeometryShaderWithSO final
+    : public MTLD3D11DeviceChild<IMTLD3D11StreamOutputLayout, IMTLD3D11Shader> {
+  Com<ID3D11GeometryShader> base_gs_;
+  ManagedShader managed_shader_;
+  Com<IMTLD3D11StreamOutputLayout> so_layout_;
+  MTLD3D10GeometryShader d3d10_;
+
+public:
+  MTLD3D11GeometryShaderWithSO(MTLD3D11Device *device,
+                               Com<ID3D11GeometryShader> &&base_gs,
+                               ManagedShader managed_shader,
+                               Com<IMTLD3D11StreamOutputLayout> &&so_layout)
+      : MTLD3D11DeviceChild<IMTLD3D11StreamOutputLayout, IMTLD3D11Shader>(device),
+        base_gs_(std::move(base_gs)),
+        managed_shader_(managed_shader),
+        so_layout_(std::move(so_layout)),
+        d3d10_(this) {}
+
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppvObject) final {
+    if (ppvObject == nullptr)
+      return E_POINTER;
+    *ppvObject = nullptr;
+    if (riid == __uuidof(IUnknown) || riid == __uuidof(ID3D11DeviceChild) ||
+        riid == __uuidof(ID3D11GeometryShader) ||
+        riid == __uuidof(IMTLD3D11StreamOutputLayout)) {
+      *ppvObject = ref_and_cast<IMTLD3D11StreamOutputLayout>(this);
+      return S_OK;
+    }
+    if (riid == __uuidof(IMTLD3D11Shader)) {
+      *ppvObject = ref_and_cast<IMTLD3D11Shader>(this);
+      return S_OK;
+    }
+    if (riid == __uuidof(ID3D10DeviceChild) ||
+        riid == __uuidof(ID3D10GeometryShader)) {
+      *ppvObject = ref_and_cast<MTLD3D10GeometryShader>(&d3d10_);
+      return S_OK;
+    }
+    if (logQueryInterfaceError(__uuidof(ID3D11GeometryShader), riid)) {
+      WARN("D3D11GeometryShaderWithSO: Unknown interface query ", str::format(riid));
+    }
+    return E_NOINTERFACE;
+  }
+
+  ManagedShader GetManagedShader() override { return managed_shader_; }
+
+  uint32_t STDMETHODCALLTYPE GetStreamOutputElements(
+      MTL_SHADER_STREAM_OUTPUT_ELEMENT_DESC **ppElements,
+      uint32_t Strides[4]) override {
+    return so_layout_->GetStreamOutputElements(ppElements, Strides);
+  }
+
+  Sha1Digest &Digest() override { return so_layout_->Digest(); }
+
+  UINT RasterizedStream() override { return so_layout_->RasterizedStream(); }
+};
 
 class MTLD3D11DeviceImpl final : public MTLD3D11Device, public IMTLD3D11DeviceExt, public IMTLSwapChainFactory {
 friend class MTLD3D11DXGIDevice;
@@ -261,6 +319,30 @@ public:
                                               ppGeometryShader);
   }
 
+  static uint32_t GetDXBCShaderType(const void *pBytecode, SIZE_T BytecodeLength) {
+    if (!pBytecode || BytecodeLength < 32)
+      return 0xFFFFFFFFu;
+    const uint8_t *b = static_cast<const uint8_t *>(pBytecode);
+    if (b[0] != 'D' || b[1] != 'X' || b[2] != 'B' || b[3] != 'C')
+      return 0xFFFFFFFFu;
+    uint32_t chunkCount = 0;
+    memcpy(&chunkCount, b + 28, sizeof(chunkCount));
+    if (chunkCount > 256 || 32 + (SIZE_T)chunkCount * 4 > BytecodeLength)
+      return 0xFFFFFFFFu;
+    for (uint32_t i = 0; i < chunkCount; i++) {
+      uint32_t off = 0;
+      memcpy(&off, b + 32 + i * 4, sizeof(off));
+      if (off > BytecodeLength || BytecodeLength - off < 12)
+        continue;
+      if (memcmp(b + off, "SHDR", 4) == 0 || memcmp(b + off, "SHEX", 4) == 0) {
+        uint32_t ver = 0;
+        memcpy(&ver, b + off + 8, sizeof(ver));
+        return (ver >> 16) & 0xFFFFu; // 1 = VS, 2 = GS
+      }
+    }
+    return 0xFFFFFFFFu;
+  }
+
   HRESULT STDMETHODCALLTYPE CreateGeometryShaderWithStreamOutput(
       const void *pShaderBytecode, SIZE_T BytecodeLength,
       const D3D11_SO_DECLARATION_ENTRY *pSODeclaration, UINT NumEntries,
@@ -271,22 +353,64 @@ public:
     if (pClassLinkage != nullptr)
       WARN("Class linkage not supported");
 
-    if (NumEntries > 0 && RasterizedStream == D3D11_SO_NO_RASTERIZED_STREAM &&
-        ((char *)pShaderBytecode)[0] == 'D' &&
-        ((char *)pShaderBytecode)[1] == 'X' &&
-        ((char *)pShaderBytecode)[2] == 'B' &&
-        ((char *)pShaderBytecode)[3] == 'C') {
-      // FIXME: ensure the input shader is a vertex shader
-      WARN("Emulate stream output");
+    uint32_t shaderType = GetDXBCShaderType(pShaderBytecode, BytecodeLength);
+    uint32_t maxSlot = 0;
+    if (pSODeclaration) {
+      for (UINT i = 0; i < NumEntries; i++) {
+        if (pSODeclaration[i].OutputSlot > maxSlot)
+          maxSlot = pSODeclaration[i].OutputSlot;
+      }
+    }
+    static std::atomic<uint32_t> s_so_create_log{0};
+    if (s_so_create_log.fetch_add(1, std::memory_order_relaxed) < 24) {
+      Logger::info(str::format(
+          "CreateGeometryShaderWithStreamOutput: type=", shaderType,
+          " entries=", NumEntries, " numStrides=", NumStrides,
+          " s0=", (NumStrides > 0 && pBufferStrides) ? pBufferStrides[0] : 0u,
+          " maxSlot=", maxSlot, " rast=", RasterizedStream));
+    }
 
+    if (NumEntries > 0 && shaderType == 1u) {
       Com<IMTLD3D11StreamOutputLayout> so_layout;
       HRESULT hr = pipeline_cache_->AddStreamOutputLayout(
           pShaderBytecode, NumEntries, pSODeclaration, NumStrides,
-          pBufferStrides, RasterizedStream, &so_layout);
+          pBufferStrides, D3D11_SO_NO_RASTERIZED_STREAM, &so_layout);
       if (SUCCEEDED(hr))
         return so_layout->QueryInterface(IID_PPV_ARGS(ppGeometryShader));
+      ERR("CreateGeometryShaderWithStreamOutput: VS stream output layout failed hr=", hr);
+      return hr;
     }
-    ERR("CreateGeometryShaderWithStreamOutput: not supported, expect problem");
+    if (NumEntries > 0 && shaderType == 2u) {
+      Com<ID3D11GeometryShader> base_gs;
+      HRESULT hr = pipeline_cache_->AddGeometryShader(pShaderBytecode, BytecodeLength, &base_gs);
+      if (FAILED(hr)) {
+        ERR("CreateGeometryShaderWithStreamOutput: GS shader compilation failed hr=", hr);
+        return hr;
+      }
+      Com<IMTLD3D11StreamOutputLayout> so_layout;
+      hr = pipeline_cache_->AddStreamOutputLayout(
+          pShaderBytecode, NumEntries, pSODeclaration, NumStrides,
+          pBufferStrides, RasterizedStream, &so_layout);
+      if (FAILED(hr)) {
+        ERR("CreateGeometryShaderWithStreamOutput: GS stream output layout failed hr=", hr);
+        return hr;
+      }
+      ManagedShader managed_shader = nullptr;
+      if (auto shader_iface = com_cast<IMTLD3D11Shader>(base_gs.ptr()))
+        managed_shader = shader_iface->GetManagedShader();
+      if (!managed_shader)
+        return E_FAIL;
+      if (!ppGeometryShader)
+        return S_FALSE;
+      *ppGeometryShader = ref(new MTLD3D11GeometryShaderWithSO(
+          this, std::move(base_gs), managed_shader, std::move(so_layout)));
+      return S_OK;
+    }
+    static std::atomic<uint32_t> s_so_unsupported_log{0};
+    if (s_so_unsupported_log.fetch_add(1, std::memory_order_relaxed) < 16) {
+      ERR("CreateGeometryShaderWithStreamOutput: not supported, expect problem (type=",
+          shaderType, " entries=", NumEntries, ")");
+    }
     return pipeline_cache_->AddGeometryShader(pShaderBytecode, BytecodeLength,
                                               ppGeometryShader);
   }

@@ -494,27 +494,30 @@ MTLQueryDXGIFormat(WMT::Device device, uint32_t format, MTL_DXGI_FORMAT_DESC &de
     break;
   }
   case DXGI_FORMAT_R32G32B32_TYPELESS: {
-    description.PixelFormat = WMTPixelFormatR32Uint;
+    description.PixelFormat = WMTPixelFormatRGBA32Uint;
     description.BytesPerTexel = 12;
-    description.Flag = MTL_DXGI_FORMAT_TYPELESS;
+    description.Flag = MTL_DXGI_FORMAT_TYPELESS | MTL_DXGI_FORMAT_EMULATED_RGB32;
     break;
   }
   case DXGI_FORMAT_R32G32B32_UINT: {
-    description.PixelFormat = WMTPixelFormatR32Uint;
+    description.PixelFormat = WMTPixelFormatRGBA32Uint;
     description.AttributeFormat = WMTAttributeFormatUInt3;
     description.BytesPerTexel = 12;
+    description.Flag = MTL_DXGI_FORMAT_EMULATED_RGB32;
     break;
   }
   case DXGI_FORMAT_R32G32B32_SINT: {
-    description.PixelFormat = WMTPixelFormatR32Sint;
+    description.PixelFormat = WMTPixelFormatRGBA32Sint;
     description.AttributeFormat = WMTAttributeFormatInt3;
     description.BytesPerTexel = 12;
+    description.Flag = MTL_DXGI_FORMAT_EMULATED_RGB32;
     break;
   }
   case DXGI_FORMAT_R32G32B32_FLOAT: {
-    description.PixelFormat = WMTPixelFormatR32Float;
+    description.PixelFormat = WMTPixelFormatRGBA32Float;
     description.AttributeFormat = WMTAttributeFormatFloat3;
     description.BytesPerTexel = 12;
+    description.Flag = MTL_DXGI_FORMAT_EMULATED_RGB32;
     break;
   }
   case DXGI_FORMAT_R16G16B16A16_TYPELESS: {

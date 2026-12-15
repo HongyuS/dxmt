@@ -37,6 +37,28 @@ ReplaceRegionCompressed(
   );
 }
 
+static void
+ReplaceRegionRGB32(
+    WMT::Texture target, const MTL_DXGI_FORMAT_DESC &format, uint32_t width, uint32_t height, uint32_t depth,
+    uint32_t level, uint32_t slice, const void *data, uint32_t row_pitch, uint32_t slice_pitch
+) {
+  size_t bytes_per_row = (size_t)width * 16;
+  size_t bytes_per_image = bytes_per_row * height;
+  bool is_float = (format.PixelFormat == WMTPixelFormatRGBA32Float);
+  auto scratch = std::unique_ptr<uint8_t[]>(new uint8_t[bytes_per_image * depth]);
+  for (uint32_t z = 0; z < depth; z++) {
+    ExpandRGB32ToRGBA32(
+        scratch.get() + z * bytes_per_image,
+        static_cast<const uint8_t *>(data) + (size_t)z * slice_pitch,
+        width, height, row_pitch, is_float
+    );
+  }
+  target.replaceRegion(
+      {0, 0, 0}, {width, height, depth}, level, slice, scratch.get(), bytes_per_row,
+      depth > 1 ? bytes_per_image : 0
+  );
+}
+
 template <>
 void InitializeTextureData(MTLD3D11Device *pDevice, WMT::Texture target,
                            const D3D11_TEXTURE3D_DESC1 &Desc,
@@ -51,6 +73,11 @@ void InitializeTextureData(MTLD3D11Device *pDevice, WMT::Texture target,
   for (uint32_t level = 0; level < Desc.MipLevels; level++) {
     if (format.Flag & MTL_DXGI_FORMAT_EMULATED_BC) {
       ReplaceRegionCompressed(
+          target, format, width, height, depth, level, 0, subresources[level].pSysMem,
+          subresources[level].SysMemPitch, subresources[level].SysMemSlicePitch
+      );
+    } else if (format.Flag & MTL_DXGI_FORMAT_EMULATED_RGB32) {
+      ReplaceRegionRGB32(
           target, format, width, height, depth, level, 0, subresources[level].pSysMem,
           subresources[level].SysMemPitch, subresources[level].SysMemSlicePitch
       );
@@ -92,6 +119,13 @@ void InitializeTextureData(MTLD3D11Device *pDevice, WMT::Texture target,
         );
         continue;
       }
+      if (format.Flag & MTL_DXGI_FORMAT_EMULATED_RGB32) {
+        ReplaceRegionRGB32(
+            target, format, width, height, 1, level, slice, subresources[idx].pSysMem,
+            subresources[idx].SysMemPitch, 0
+        );
+        continue;
+      }
       target.replaceRegion(
           {0, 0, 0}, {width, height, 1}, level, slice,
           subresources[idx].pSysMem,
@@ -109,10 +143,19 @@ void InitializeTextureData(MTLD3D11Device *pDevice, WMT::Texture target,
   /* BC formats are not legal on 1D textures, so no emulated-BC handling. */
   if (subresources == nullptr)
     return;
+  MTL_DXGI_FORMAT_DESC format;
+  MTLQueryDXGIFormat(pDevice->GetMTLDevice(), Desc.Format, format);
   uint32_t width = Desc.Width;
   for (uint32_t level = 0; level < Desc.MipLevels; level++) {
     for (uint32_t slice = 0; slice < Desc.ArraySize; slice++) {
       auto idx = D3D11CalcSubresource(level, slice, Desc.MipLevels);
+      if (format.Flag & MTL_DXGI_FORMAT_EMULATED_RGB32) {
+        ReplaceRegionRGB32(
+            target, format, width, 1, 1, level, slice, subresources[idx].pSysMem,
+            subresources[idx].SysMemPitch, 0
+        );
+        continue;
+      }
       uint32_t bytes_per_row = 0, _, __;
       GetLinearTextureLayout(pDevice, Desc, level, bytes_per_row, _, __, false);
       target.replaceRegion(

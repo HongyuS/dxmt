@@ -105,12 +105,18 @@ convert_dxbc_geometry_shader(
   auto shader_info = &(pShaderInternal->shader_info);
 
   bool is_strip = false;
+  bool rasterization_disabled = false;
 
   uint32_t max_output_register = pShaderInternal->max_output_register;
   SM50_SHADER_PSO_GEOMETRY_SHADER_DATA *pso_data = nullptr;
   if (args_get_data<SM50_SHADER_PSO_GEOMETRY_SHADER, SM50_SHADER_PSO_GEOMETRY_SHADER_DATA>(pArgs, &pso_data)) {
     is_strip = pso_data->strip_topology;
+    rasterization_disabled = pso_data->rasterization_disabled;
   }
+  SM50_SHADER_EMULATE_VERTEX_STREAM_OUTPUT_DATA *gs_so = nullptr;
+  args_get_data<SM50_SHADER_EMULATE_VERTEX_STREAM_OUTPUT, SM50_SHADER_EMULATE_VERTEX_STREAM_OUTPUT_DATA>(
+      pArgs, &gs_so
+  );
   SM50_SHADER_METAL_VERSION metal_version = SM50_SHADER_METAL_310;
   SM50_SHADER_FLAG shader_flags = {};
   SM50_SHADER_COMMON_DATA *sm50_common = nullptr;
@@ -162,6 +168,19 @@ convert_dxbc_geometry_shader(
   // it's intended to declare a bit more max primitive count
   auto mesh_idx = func_signature.DefineInput(air::InputMesh{(uint32_t)max_vertex_out, (uint32_t)max_vertex_out, topology});
   uint32_t tg_in_grid_idx = func_signature.DefineInput(air::InputThreadgroupPositionInGrid{});
+  uint32_t so_table = ~0u;
+  if (gs_so) {
+    so_table = func_signature.DefineInput(air::ArgumentBindingBuffer{
+      .buffer_size = {},
+      .location_index = SM50_BINDING_INDEX_STREAM_OUTPUT0,
+      .array_size = 0,
+      .memory_access = air::MemoryAccess::read,
+      .address_space = air::AddressSpace::constant,
+      .type = air::MSLUint{},
+      .arg_name = "stream_outputs",
+      .raster_order_group = {}
+    });
+  }
 
   if (pShaderInternal->clip_distance_scalars.size() > 0) {
     func_signature.DefineMeshVertexOutput(
@@ -201,6 +220,77 @@ convert_dxbc_geometry_shader(
   auto primitive_count = builder.CreateAlloca(types._int, nullptr, "primitive_count");
   builder.CreateStore(zero_const, primitive_count);
 
+  auto *so_vertex_ty = llvm::ArrayType::get(types._int4, std::max(1u, max_output_register));
+  llvm::AllocaInst *so_emit_count = nullptr;
+  llvm::AllocaInst *so_prev0 = nullptr;
+  llvm::AllocaInst *so_prev1 = nullptr;
+  if (gs_so) {
+    so_emit_count = builder.CreateAlloca(types._int, nullptr, "so_emit_count");
+    builder.CreateStore(zero_const, so_emit_count);
+    if (topology == air::MeshOutputTopology::Line || topology == air::MeshOutputTopology::Triangle) {
+      so_prev0 = builder.CreateAlloca(so_vertex_ty, nullptr, "so_prev0");
+    }
+    if (topology == air::MeshOutputTopology::Triangle) {
+      so_prev1 = builder.CreateAlloca(so_vertex_ty, nullptr, "so_prev1");
+    }
+  }
+  llvm::Value *invocation_id = nullptr;
+
+  auto copy_regs = [&](llvm::Value *dst_ptr, llvm::Value *src_ptr) {
+    for (unsigned r = 0; r < max_output_register; r++) {
+      auto *s = builder.CreateConstGEP2_32(so_vertex_ty, src_ptr, 0, r);
+      auto *d = builder.CreateConstGEP2_32(so_vertex_ty, dst_ptr, 0, r);
+      builder.CreateStore(builder.CreateLoad(types._int4, s), d);
+    }
+  };
+
+  auto emit_so_vertex = [&](llvm::Value *so_vertex_idx, llvm::Value *src_ptr_int4) {
+    auto so_entries_type = types._dxmt_stream_output_buffer_entry;
+    auto so_entries = builder.CreateBitCast(
+        function->getArg(so_table), so_entries_type->getPointerTo((uint32_t)air::AddressSpace::constant));
+    auto output_regs = builder.CreateBitOrPointerCast(
+        src_ptr_int4, llvm::PointerType::get(types._int, 0));
+    for (unsigned slot = 0; slot < 4; slot++) {
+      if (gs_so->strides[slot] == 0)
+        continue;
+      bool has_elem = false;
+      for (unsigned i = 0; i < gs_so->num_elements; i++) {
+        if (gs_so->elements[i].reg_id != 0xffffffff && gs_so->elements[i].output_slot == slot) {
+          has_elem = true;
+          break;
+        }
+      }
+      if (!has_elem)
+        continue;
+      auto slot_entry = builder.CreateLoad(
+          so_entries_type, builder.CreateConstInBoundsGEP1_32(so_entries_type, so_entries, slot));
+      auto slot_ptr = builder.CreateExtractValue(slot_entry, {0});
+      auto *null_ptr = llvm::ConstantPointerNull::get(llvm::cast<llvm::PointerType>(slot_ptr->getType()));
+      auto *is_bound = builder.CreateICmpNE(slot_ptr, null_ptr);
+      auto *write_bb = llvm::BasicBlock::Create(context, "gs_so_write_" + std::to_string(slot), function);
+      auto *done_bb = llvm::BasicBlock::Create(context, "gs_so_done_" + std::to_string(slot), function);
+      builder.CreateCondBr(is_bound, write_bb, done_bb);
+      builder.SetInsertPoint(write_bb);
+      for (unsigned i = 0; i < gs_so->num_elements; i++) {
+        auto &element = gs_so->elements[i];
+        if (element.reg_id == 0xffffffff || element.output_slot != slot)
+          continue;
+        if (element.reg_id >= max_output_register)
+          continue;
+        auto *ptr = builder.CreateConstGEP1_32(
+            types._int, output_regs, (unsigned)(element.reg_id * 4 + element.component));
+        auto *target_offset = builder.CreateAdd(
+            builder.CreateMul(so_vertex_idx, builder.getInt32(gs_so->strides[slot])),
+            builder.getInt32(element.offset));
+        auto *target_ptr = builder.CreateGEP(
+            types._int, slot_ptr, {builder.CreateLShr(target_offset, 2)});
+        builder.CreateStore(builder.CreateLoad(types._int, ptr), target_ptr, true);
+      }
+      builder.CreateBr(done_bb);
+      builder.SetInsertPoint(done_bb);
+    }
+  };
+
   auto mesh_ptr = function->getArg(mesh_idx);
 
   resource_map.mesh = mesh_ptr;
@@ -232,24 +322,60 @@ convert_dxbc_geometry_shader(
           builder.CreateICmpEQ(zero_const, builder.CreateAnd(current_write_vertex, one_const)), types._int
       );
 
-      MeshOutputContext gs_out_ctx{current_vertex_with_offset, current_primitive_idx};
-      for (auto &h : gs_output_handlers) {
-        h(gs_out_ctx, io);
+      if (gs_so) {
+        auto *so_tri_bb = llvm::BasicBlock::Create(context, "gs_so_tri", function);
+        auto *so_tri_done_bb = llvm::BasicBlock::Create(context, "gs_so_tri_done", function);
+        auto *has_tri = builder.CreateICmpUGE(current_write_vertex, two_const);
+        builder.CreateCondBr(has_tri, so_tri_bb, so_tri_done_bb);
+        builder.SetInsertPoint(so_tri_bb);
+        auto *cur_emit_cnt = builder.CreateLoad(types._int, so_emit_count);
+        uint32_t max_so_verts = max_vertex_out > 2 ? (uint32_t)(3 * (max_vertex_out - 2)) : 0u;
+        auto *base_idx = builder.CreateAdd(
+            builder.CreateMul(invocation_id, builder.getInt32(max_so_verts)),
+            cur_emit_cnt);
+        auto *odd_vtx = builder.CreateICmpNE(builder.CreateAnd(current_write_vertex, one_const), zero_const);
+        auto *even_bb = llvm::BasicBlock::Create(context, "gs_so_tri_even", function);
+        auto *odd_bb = llvm::BasicBlock::Create(context, "gs_so_tri_odd", function);
+        auto *tri_merge_bb = llvm::BasicBlock::Create(context, "gs_so_tri_merge", function);
+        builder.CreateCondBr(odd_vtx, odd_bb, even_bb);
+        builder.SetInsertPoint(even_bb);
+        emit_so_vertex(base_idx, so_prev0);
+        emit_so_vertex(builder.CreateAdd(base_idx, one_const), so_prev1);
+        emit_so_vertex(builder.CreateAdd(base_idx, two_const), resource_map.output.ptr_int4);
+        builder.CreateBr(tri_merge_bb);
+        builder.SetInsertPoint(odd_bb);
+        emit_so_vertex(base_idx, so_prev0);
+        emit_so_vertex(builder.CreateAdd(base_idx, one_const), resource_map.output.ptr_int4);
+        emit_so_vertex(builder.CreateAdd(base_idx, two_const), so_prev1);
+        builder.CreateBr(tri_merge_bb);
+        builder.SetInsertPoint(tri_merge_bb);
+        builder.CreateStore(builder.CreateAdd(cur_emit_cnt, builder.getInt32(3)), so_emit_count);
+        builder.CreateBr(so_tri_done_bb);
+        builder.SetInsertPoint(so_tri_done_bb);
+        copy_regs(so_prev0, so_prev1);
+        copy_regs(so_prev1, resource_map.output.ptr_int4);
       }
-      emit_clip_distances(current_vertex_with_offset);
 
-      auto triple_primitive_idx = builder.CreateMul(current_primitive_idx, builder.getInt32(3));
-      air.CreateSetMeshIndex(
-          builder.CreateAdd(triple_primitive_idx, zero_const), current_vertex_with_offset
-      );
-      air.CreateSetMeshIndex(
-          builder.CreateAdd(triple_primitive_idx, one_const),
-          builder.CreateSub(builder.CreateAdd(current_vertex_with_offset, two_const), even_winding)
-      );
-      air.CreateSetMeshIndex(
-          builder.CreateAdd(triple_primitive_idx, two_const),
-          builder.CreateAdd(builder.CreateAdd(current_vertex_with_offset, one_const), even_winding)
-      );
+      if (!(gs_so && rasterization_disabled)) {
+        MeshOutputContext gs_out_ctx{current_vertex_with_offset, current_primitive_idx};
+        for (auto &h : gs_output_handlers) {
+          h(gs_out_ctx, io);
+        }
+        emit_clip_distances(current_vertex_with_offset);
+
+        auto triple_primitive_idx = builder.CreateMul(current_primitive_idx, builder.getInt32(3));
+        air.CreateSetMeshIndex(
+            builder.CreateAdd(triple_primitive_idx, zero_const), current_vertex_with_offset
+        );
+        air.CreateSetMeshIndex(
+            builder.CreateAdd(triple_primitive_idx, one_const),
+            builder.CreateSub(builder.CreateAdd(current_vertex_with_offset, two_const), even_winding)
+        );
+        air.CreateSetMeshIndex(
+            builder.CreateAdd(triple_primitive_idx, two_const),
+            builder.CreateAdd(builder.CreateAdd(current_vertex_with_offset, one_const), even_winding)
+        );
+      }
 
       builder.CreateStore(builder.CreateAdd(one_const, current_write_vertex), next_write_vertex);
     };
@@ -280,20 +406,41 @@ convert_dxbc_geometry_shader(
       auto current_primitive_count = builder.CreateLoad(types._int, primitive_count);
       auto current_primitive_idx = builder.CreateAdd(current_primitive_count, current_write_vertex);
 
-      MeshOutputContext gs_out_ctx{current_vertex_with_offset, current_primitive_idx};
-      for (auto &h : gs_output_handlers) {
-        h(gs_out_ctx, io);
+      if (gs_so) {
+        auto *so_line_bb = llvm::BasicBlock::Create(context, "gs_so_line", function);
+        auto *so_line_done_bb = llvm::BasicBlock::Create(context, "gs_so_line_done", function);
+        auto *has_line = builder.CreateICmpUGE(current_write_vertex, one_const);
+        builder.CreateCondBr(has_line, so_line_bb, so_line_done_bb);
+        builder.SetInsertPoint(so_line_bb);
+        auto *cur_emit_cnt = builder.CreateLoad(types._int, so_emit_count);
+        uint32_t max_so_verts = max_vertex_out > 1 ? (uint32_t)(2 * (max_vertex_out - 1)) : 0u;
+        auto *base_idx = builder.CreateAdd(
+            builder.CreateMul(invocation_id, builder.getInt32(max_so_verts)),
+            cur_emit_cnt);
+        emit_so_vertex(base_idx, so_prev0);
+        emit_so_vertex(builder.CreateAdd(base_idx, one_const), resource_map.output.ptr_int4);
+        builder.CreateStore(builder.CreateAdd(cur_emit_cnt, two_const), so_emit_count);
+        builder.CreateBr(so_line_done_bb);
+        builder.SetInsertPoint(so_line_done_bb);
+        copy_regs(so_prev0, resource_map.output.ptr_int4);
       }
-      emit_clip_distances(current_vertex_with_offset);
 
-      auto double_primitive_idx = builder.CreateMul(current_primitive_idx, builder.getInt32(2));
-      air.CreateSetMeshIndex(
-          builder.CreateAdd(double_primitive_idx, zero_const), current_vertex_with_offset
-      );
-      air.CreateSetMeshIndex(
-          builder.CreateAdd(double_primitive_idx, one_const),
-          builder.CreateAdd(current_vertex_with_offset, one_const)
-      );
+      if (!(gs_so && rasterization_disabled)) {
+        MeshOutputContext gs_out_ctx{current_vertex_with_offset, current_primitive_idx};
+        for (auto &h : gs_output_handlers) {
+          h(gs_out_ctx, io);
+        }
+        emit_clip_distances(current_vertex_with_offset);
+
+        auto double_primitive_idx = builder.CreateMul(current_primitive_idx, builder.getInt32(2));
+        air.CreateSetMeshIndex(
+            builder.CreateAdd(double_primitive_idx, zero_const), current_vertex_with_offset
+        );
+        air.CreateSetMeshIndex(
+            builder.CreateAdd(double_primitive_idx, one_const),
+            builder.CreateAdd(current_vertex_with_offset, one_const)
+        );
+      }
     };
     resource_map.call_cut = [&]() {
       auto current_write_vertex = builder.CreateLoad(types._int, next_write_vertex);
@@ -317,13 +464,22 @@ convert_dxbc_geometry_shader(
       auto current_write_vertex = builder.CreateLoad(types._int, next_write_vertex);
       builder.CreateStore(builder.CreateAdd(one_const, current_write_vertex), next_write_vertex);
 
-      MeshOutputContext gs_out_ctx{current_write_vertex, current_write_vertex};
-      for (auto &h : gs_output_handlers) {
-        h(gs_out_ctx, io);
+      if (gs_so) {
+        auto *so_idx = builder.CreateAdd(
+            builder.CreateMul(invocation_id, builder.getInt32((uint32_t)max_vertex_out)),
+            current_write_vertex);
+        emit_so_vertex(so_idx, resource_map.output.ptr_int4);
       }
-      emit_clip_distances(current_write_vertex);
-      air.CreateSetMeshPointSize(current_write_vertex, air.getFloat(1.0));
-      air.CreateSetMeshIndex(current_write_vertex, current_write_vertex);
+
+      if (!(gs_so && rasterization_disabled)) {
+        MeshOutputContext gs_out_ctx{current_write_vertex, current_write_vertex};
+        for (auto &h : gs_output_handlers) {
+          h(gs_out_ctx, io);
+        }
+        emit_clip_distances(current_write_vertex);
+        air.CreateSetMeshPointSize(current_write_vertex, air.getFloat(1.0));
+        air.CreateSetMeshIndex(current_write_vertex, current_write_vertex);
+      }
     };
     resource_map.call_cut = []() {
       // there is nothing to cut!
@@ -337,6 +493,13 @@ convert_dxbc_geometry_shader(
       builder.CreateLoad(types._int, builder.CreateConstInBoundsGEP1_32(types._int, payload, 2));
 
   resource_map.patch_id = builder.CreateAdd(builder.CreateMul(warp_id, builder.getInt32(warp_primitive_count)), primitive_id_in_warp);
+  invocation_id = resource_map.patch_id;
+  if (pShaderInternal->gs_instance_count > 1) {
+    invocation_id = builder.CreateAdd(
+        builder.CreateMul(resource_map.patch_id, builder.getInt32(pShaderInternal->gs_instance_count)),
+        resource_map.gs_instance_id
+    );
+  }
 
   auto input_per_vertex_type = llvm::ArrayType::get(types._int4, pVertexStage->max_output_register);
   auto input_per_vertex_type_float = llvm::ArrayType::get(types._float4, pVertexStage->max_output_register);
@@ -507,7 +670,9 @@ convert_dxbc_geometry_shader(
     return err;
   }
   resource_map.call_cut();
-  if (topology == air::MeshOutputTopology::Point)
+  if (gs_so && rasterization_disabled)
+    air.CreateSetMeshPrimitiveCount(zero_const);
+  else if (topology == air::MeshOutputTopology::Point)
     air.CreateSetMeshPrimitiveCount(builder.CreateLoad(types._int, next_write_vertex));
   else
     air.CreateSetMeshPrimitiveCount(builder.CreateLoad(types._int, primitive_count));

@@ -201,18 +201,14 @@ HRESULT ExtractMTLStreamOutputElements(
           entry.OutputSlot);
       return E_INVALIDARG;
     }
-    // FIXME: support more than 1 output slot
-    if (entry.OutputSlot != 0) {
-      ERR("CreateEmulatedVertexStreamOutputShader: only slot 0 supported");
-      return E_INVALIDARG;
-    }
-    if ((entry.ComponentCount - entry.StartComponent) < 0 ||
-        (entry.ComponentCount + entry.StartComponent) > 4) {
-      ERR("CreateEmulatedVertexStreamOutputShader: invalid components");
-      return E_INVALIDARG;
-    }
-    if ((entry.ComponentCount - entry.StartComponent) == 0) {
+    if (entry.ComponentCount == 0) {
       continue;
+    }
+    if (entry.StartComponent >= 4 || entry.ComponentCount > 4 ||
+        (entry.StartComponent + entry.ComponentCount) > 4) {
+      ERR("CreateEmulatedVertexStreamOutputShader: invalid components start=",
+          (uint32_t)entry.StartComponent, " count=", (uint32_t)entry.ComponentCount);
+      return E_INVALIDARG;
     }
     if (entry.SemanticName == nullptr) {
       // skip hole
@@ -238,10 +234,17 @@ HRESULT ExtractMTLStreamOutputElements(
       return E_INVALIDARG;
     }
     auto reg_id = pDesc->Register;
-    for (unsigned i = 0; i < entry.ComponentCount; i++) {
+    unsigned elem_base = pDesc->Mask ? (unsigned)__builtin_ctz(pDesc->Mask) : 0u;
+    if (elem_base + entry.StartComponent + entry.ComponentCount > 4) {
+      ERR("CreateEmulatedVertexStreamOutputShader: rebased component out of range base=",
+          elem_base, " start=", (uint32_t)entry.StartComponent,
+          " count=", (uint32_t)entry.ComponentCount);
+      return E_INVALIDARG;
+    }
+    for (unsigned j = 0; j < entry.ComponentCount; j++) {
       auto offset = offsets[entry.OutputSlot];
       offsets[entry.OutputSlot] += sizeof(float);
-      auto component = entry.StartComponent + i;
+      auto component = elem_base + entry.StartComponent + j;
       pStreamOut[element_count++] = {.Register = reg_id,
                                      .Component = component,
                                      .OutputSlot = entry.OutputSlot,

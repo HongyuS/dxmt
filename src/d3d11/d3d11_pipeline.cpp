@@ -15,7 +15,8 @@ public:
                               MTL_GRAPHICS_PIPELINE_DESC *pDesc)
       : num_rtvs(pDesc->NumColorAttachments),
         depth_stencil_format(pDesc->DepthStencilFormat),
-        topology_class(pDesc->TopologyClass), device_(pDevice),
+        topology_class((pDesc->SOLayout && !pDesc->RasterizationEnabled) ? WMTPrimitiveTopologyClassPoint : pDesc->TopologyClass),
+        device_(pDevice),
         pBlendState(pDesc->BlendState),
         RasterizationEnabled(pDesc->RasterizationEnabled),
         SampleCount(pDesc->SampleCount) {
@@ -32,7 +33,7 @@ public:
     if (pDesc->SOLayout) {
       VertexShader =
           pDesc->VertexShader->get_shader(ShaderVariantVertexStreamOutput{
-              pDesc->InputLayout, (uint64_t)pDesc->SOLayout});
+              pDesc->InputLayout, (uint64_t)pDesc->SOLayout, pDesc->IndexBufferFormat});
     } else {
       VertexShader = pDesc->VertexShader->get_shader(ShaderVariantVertex{
           pDesc->InputLayout, pDesc->GSPassthrough, !pDesc->RasterizationEnabled});
