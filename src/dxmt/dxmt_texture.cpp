@@ -90,9 +90,17 @@ TextureAllocation::TextureAllocation(
 
 void
 TextureAllocation::free(){
-  detachResidency();
 #ifdef __i386__
-  wsi::aligned_free(mappedMemory);
+  void *raw = mappedMemory;
+  mappedMemory = nullptr;
+  if (!detachResidency(raw, raw ? +[](void *p) { wsi::aligned_free(p); } : nullptr)) {
+    cached_view_.clear();
+    obj_ = nullptr;
+    buffer_ = nullptr;
+    wsi::aligned_free(raw);
+  }
+#else
+  detachResidency();
 #endif
   delete this;
 };

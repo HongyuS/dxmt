@@ -55,13 +55,16 @@ public:
   }
 
 protected:
-  void
-  detachResidency() {
+  bool
+  detachResidency(void *cleanup_ctx = nullptr, void (*cleanup_fn)(void *) = nullptr) {
     if (residency_) {
+      bool deferred = false;
       if (auto alloc = residencyAllocation())
-        residency_->removeAllocation(alloc);
+        deferred = residency_->removeAllocation(alloc, cleanup_ctx, cleanup_fn);
       residency_ = nullptr;
+      return deferred;
     }
+    return false;
   }
 
 private:

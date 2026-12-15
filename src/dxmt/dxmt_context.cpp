@@ -73,10 +73,18 @@ ArgumentEncodingContext::ArgumentEncodingContext(CommandQueue &queue, WMT::Devic
 };
 
 ArgumentEncodingContext::~ArgumentEncodingContext() {
+  void *raw = dummy_cbuffer_host_;
+  dummy_cbuffer_host_ = nullptr;
+  bool deferred = false;
   if (use_residency_set_ && dummy_cbuffer_) {
-    residency_->removeAllocation(dummy_cbuffer_);
+    deferred = residency_->removeAllocation(
+        dummy_cbuffer_, raw, raw ? +[](void *p) { wsi::aligned_free(p); } : nullptr
+    );
   }
-  wsi::aligned_free(dummy_cbuffer_host_);
+  dummy_cbuffer_ = nullptr;
+  if (raw && !deferred) {
+    wsi::aligned_free(raw);
+  }
 };
 
 template void ArgumentEncodingContext::encodeVertexBuffers<PipelineKind::Ordinary>(uint32_t slot_mask, uint64_t argument_buffer_offset);
@@ -1767,27 +1775,34 @@ ArgumentEncodingContext::optimizeStoreActions(EncoderData **encoders, unsigned e
         if (col.store_action != WMTStoreActionStore &&
             col.store_action != WMTStoreActionStoreAndMultisampleResolve)
           continue;
+        auto *tex = col.attachment->allocation->descriptor;
+        uint32_t att_w = std::max(tex->width(col.attachment->key) >> col.level, 1u);
+        uint32_t att_h = std::max(tex->height(col.attachment->key) >> col.level, 1u);
         if (isAttachmentDeadAfter(
                 encoders, encoder_count, j, col.attachment.ptr(), col.level, col.slice, col.depth_plane,
-                r0->render_target_array_length, r0->render_target_width, r0->render_target_height, 0
+                r0->render_target_array_length, att_w, att_h, 0
             )) {
           downgrade(col.store_action);
         }
       }
       if (r0->depth.attachment && r0->depth.store_action == WMTStoreActionStore) {
+        auto *tex = r0->depth.attachment->allocation->descriptor;
+        uint32_t att_w = std::max(tex->width(r0->depth.attachment->key) >> r0->depth.level, 1u);
+        uint32_t att_h = std::max(tex->height(r0->depth.attachment->key) >> r0->depth.level, 1u);
         if (isAttachmentDeadAfter(
                 encoders, encoder_count, j, r0->depth.attachment.ptr(), r0->depth.level, r0->depth.slice,
-                r0->depth.depth_plane, r0->render_target_array_length, r0->render_target_width,
-                r0->render_target_height, 1
+                r0->depth.depth_plane, r0->render_target_array_length, att_w, att_h, 1
             )) {
           r0->depth.store_action = WMTStoreActionDontCare;
         }
       }
       if (r0->stencil.attachment && r0->stencil.store_action == WMTStoreActionStore) {
+        auto *tex = r0->stencil.attachment->allocation->descriptor;
+        uint32_t att_w = std::max(tex->width(r0->stencil.attachment->key) >> r0->stencil.level, 1u);
+        uint32_t att_h = std::max(tex->height(r0->stencil.attachment->key) >> r0->stencil.level, 1u);
         if (isAttachmentDeadAfter(
                 encoders, encoder_count, j, r0->stencil.attachment.ptr(), r0->stencil.level, r0->stencil.slice,
-                r0->stencil.depth_plane, r0->render_target_array_length, r0->render_target_width,
-                r0->render_target_height, 2
+                r0->stencil.depth_plane, r0->render_target_array_length, att_w, att_h, 2
             )) {
           r0->stencil.store_action = WMTStoreActionDontCare;
         }

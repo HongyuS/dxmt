@@ -147,71 +147,92 @@ public:
     encode_adds_.push_back(alloc);
   }
 
-  void
-  removeAllocation(WMT::Allocation alloc) {
+  struct DeferredCleanup {
+    void *ctx;
+    void (*fn)(void *);
+  };
+
+  bool
+  removeAllocation(WMT::Allocation alloc, void *cleanup_ctx = nullptr, void (*cleanup_fn)(void *) = nullptr) {
     if (!alloc)
-      return;
+      return false;
     std::lock_guard<dxmt::mutex> lock(mutex_);
     if (!residency_set_)
-      return;
+      return false;
     pending_removals_.emplace_back(alloc);
+    if (cleanup_fn)
+      pending_cleanups_.push_back({cleanup_ctx, cleanup_fn});
     dirty_.store(true, std::memory_order_release);
+    return true;
   }
 
   void
   commit() {
     if (likely(encode_adds_.empty() && !dirty_.load(std::memory_order_acquire)))
       return;
-    std::lock_guard<dxmt::mutex> lock(mutex_);
-    if (!residency_set_) {
-      encode_adds_.clear();
-      pending_adds_.clear();
-      pending_removals_.clear();
-      dirty_.store(false, std::memory_order_relaxed);
-      return;
+    std::vector<DeferredCleanup> cleanups;
+    {
+      std::lock_guard<dxmt::mutex> lock(mutex_);
+      if (!residency_set_) {
+        encode_adds_.clear();
+        pending_adds_.clear();
+        pending_removals_.clear();
+        cleanups.swap(pending_cleanups_);
+        dirty_.store(false, std::memory_order_relaxed);
+      } else {
+        bool changed = false;
+        if (!encode_adds_.empty()) {
+          residency_set_.addAllocations(encode_adds_.data(), encode_adds_.size());
+          encode_adds_.clear();
+          changed = true;
+        }
+        if (!pending_adds_.empty()) {
+          scratch_handles_.clear();
+          scratch_handles_.reserve(pending_adds_.size());
+          for (auto &ref : pending_adds_)
+            scratch_handles_.push_back(ref);
+          residency_set_.addAllocations(scratch_handles_.data(), scratch_handles_.size());
+          changed = true;
+        }
+        if (!pending_removals_.empty()) {
+          scratch_handles_.clear();
+          scratch_handles_.reserve(pending_removals_.size());
+          for (auto &ref : pending_removals_)
+            scratch_handles_.push_back(ref);
+          residency_set_.removeAllocations(scratch_handles_.data(), scratch_handles_.size());
+          changed = true;
+        }
+        if (changed) {
+          residency_set_.commit();
+        }
+        pending_adds_.clear();
+        pending_removals_.clear();
+        cleanups.swap(pending_cleanups_);
+        dirty_.store(false, std::memory_order_relaxed);
+      }
     }
-    bool changed = false;
-    if (!encode_adds_.empty()) {
-      residency_set_.addAllocations(encode_adds_.data(), encode_adds_.size());
-      encode_adds_.clear();
-      changed = true;
-    }
-    if (!pending_adds_.empty()) {
-      scratch_handles_.clear();
-      scratch_handles_.reserve(pending_adds_.size());
-      for (auto &ref : pending_adds_)
-        scratch_handles_.push_back(ref);
-      residency_set_.addAllocations(scratch_handles_.data(), scratch_handles_.size());
-      changed = true;
-    }
-    if (!pending_removals_.empty()) {
-      scratch_handles_.clear();
-      scratch_handles_.reserve(pending_removals_.size());
-      for (auto &ref : pending_removals_)
-        scratch_handles_.push_back(ref);
-      residency_set_.removeAllocations(scratch_handles_.data(), scratch_handles_.size());
-      changed = true;
-    }
-    if (changed) {
-      residency_set_.commit();
-    }
-    pending_adds_.clear();
-    pending_removals_.clear();
-    dirty_.store(false, std::memory_order_relaxed);
+    for (auto &c : cleanups)
+      c.fn(c.ctx);
   }
 
   void
   shutdown() {
-    std::lock_guard<dxmt::mutex> lock(mutex_);
-    encode_adds_.clear();
-    pending_adds_.clear();
-    pending_removals_.clear();
-    if (residency_set_) {
-      residency_set_.removeAllAllocations();
-      residency_set_.commit();
-      residency_set_ = nullptr;
+    std::vector<DeferredCleanup> cleanups;
+    {
+      std::lock_guard<dxmt::mutex> lock(mutex_);
+      encode_adds_.clear();
+      pending_adds_.clear();
+      if (residency_set_) {
+        residency_set_.removeAllAllocations();
+        residency_set_.commit();
+        residency_set_ = nullptr;
+      }
+      pending_removals_.clear();
+      cleanups.swap(pending_cleanups_);
+      dirty_.store(false, std::memory_order_relaxed);
     }
-    dirty_.store(false, std::memory_order_relaxed);
+    for (auto &c : cleanups)
+      c.fn(c.ctx);
   }
 
 private:
@@ -221,6 +242,7 @@ private:
   std::vector<WMT::Allocation> encode_adds_;
   std::vector<WMT::Reference<WMT::Allocation>> pending_adds_;
   std::vector<WMT::Reference<WMT::Allocation>> pending_removals_;
+  std::vector<DeferredCleanup> pending_cleanups_;
   std::vector<WMT::Allocation> scratch_handles_;
   std::atomic<uint32_t> refcount_{0u};
 };

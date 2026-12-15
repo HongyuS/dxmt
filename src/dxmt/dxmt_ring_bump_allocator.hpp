@@ -121,12 +121,18 @@ public:
     Rc<ResidencyRegistry> residency;
 
     ~Block() {
+      void *raw = owns_mapped_memory ? mapped_address : nullptr;
+      mapped_address = nullptr;
+      owns_mapped_memory = false;
+      bool deferred = false;
       if (residency && buffer) {
-        residency->removeAllocation(buffer);
+        deferred = residency->removeAllocation(
+            buffer, raw, raw ? +[](void *p) { free(p); } : nullptr
+        );
       }
-      if (owns_mapped_memory && mapped_address) {
-        free(mapped_address);
-        mapped_address = nullptr;
+      buffer = nullptr;
+      if (raw && !deferred) {
+        free(raw);
       }
     };
 

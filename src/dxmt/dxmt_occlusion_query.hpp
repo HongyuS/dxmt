@@ -184,13 +184,8 @@ public:
       device_(device),
       residency_(std::move(residency)) {}
   ~VisibilityBufferPool() {
-    for (auto &e : free_list_) {
-      if (residency_ && e.buffer)
-        residency_->removeAllocation(e.buffer);
-#ifdef __i386__
-      wsi::aligned_free(e.mapped);
-#endif
-    }
+    for (auto &e : free_list_)
+      destroyEntry(e);
   }
 
   VisibilityBufferPool(const VisibilityBufferPool &) = delete;
@@ -242,14 +237,31 @@ public:
       free_list_.push_back(std::move(entry));
       return;
     }
-    if (residency_)
-      residency_->removeAllocation(entry.buffer);
-#ifdef __i386__
-    wsi::aligned_free(entry.mapped);
-#endif
+    destroyEntry(entry);
   }
 
 private:
+  void
+  destroyEntry(Entry &e) {
+#ifdef __i386__
+    void *raw = e.mapped;
+    e.mapped = nullptr;
+    bool deferred = false;
+    if (residency_ && e.buffer) {
+      deferred = residency_->removeAllocation(
+          e.buffer, raw, raw ? +[](void *p) { wsi::aligned_free(p); } : nullptr
+      );
+    }
+    e.buffer = nullptr;
+    if (raw && !deferred)
+      wsi::aligned_free(raw);
+#else
+    if (residency_ && e.buffer)
+      residency_->removeAllocation(e.buffer);
+    e.buffer = nullptr;
+#endif
+  }
+
   WMT::Device device_;
   Rc<ResidencyRegistry> residency_;
   dxmt::mutex mutex_;

@@ -97,10 +97,23 @@ BufferAllocation::BufferAllocation(
 
 void
 BufferAllocation::free() {
-  detachResidency();
-  if (placed_buffer) {
-    wsi::aligned_free(placed_buffer);
+  if (external_backing_) {
+    auto *raw = external_backing_.release();
+    if (!detachResidency(raw, +[](void *p) { delete static_cast<ExternalBufferBacking *>(p); })) {
+      cached_view_.clear();
+      obj_ = nullptr;
+      delete raw;
+    }
+  } else if (placed_buffer) {
+    void *raw = placed_buffer;
     placed_buffer = nullptr;
+    if (!detachResidency(raw, +[](void *p) { wsi::aligned_free(p); })) {
+      cached_view_.clear();
+      obj_ = nullptr;
+      wsi::aligned_free(raw);
+    }
+  } else {
+    detachResidency();
   }
   delete this;
 }
