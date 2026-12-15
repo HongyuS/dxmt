@@ -379,8 +379,16 @@ public:
   uint32_t hull_maximum_threads_per_patch = 0;
   std::vector<ScalarInfo> clip_distance_scalars;
   std::vector<ScalarInfo> cull_distance_scalars;
+  struct MeshPrimitiveOutput {
+    enum Kind : uint8_t { RenderTargetArrayIndex, ViewportArrayIndex, PrimitiveID };
+    Kind kind;
+    uint32_t reg;
+    uint32_t mask;
+  };
   microsoft::D3D10_SB_PRIMITIVE gs_input_primitive = {};
   std::vector<std::function<void(MeshOutputContext &, IOHelper &)>> mesh_output_handlers;
+  std::vector<std::function<void(MeshOutputContext &, IOHelper &)>> mesh_vertex_output_handlers;
+  std::vector<MeshPrimitiveOutput> mesh_primitive_outputs;
   uint32_t num_mesh_vertex_data = 0;
   microsoft::D3D10_SB_PRIMITIVE_TOPOLOGY gs_output_topology = {};
   uint32_t gs_max_vertex_output = 0;
@@ -445,6 +453,8 @@ void setup_immediate_constant_buffer(
   const ShaderInfo *shader_info, io_binding_map &resource_map,
   air::AirType &types, llvm::Module &module, llvm::IRBuilder<> &builder
 );
+
+uint32_t compute_gs_mesh_tg_size(const SM50ShaderInternal *pGeometryStage, bool is_strip, bool rasterization_disabled);
 
 llvm::Error convert_dxbc_geometry_shader(
   SM50ShaderInternal *pShaderInternal, const char *name,

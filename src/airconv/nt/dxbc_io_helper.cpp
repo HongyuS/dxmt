@@ -452,6 +452,11 @@ IOHelper::PopulateMeshOutputPrimitiveID(uint32_t from_reg, uint32_t mask, llvm::
   air.CreateSetMeshPrimitiveID(primitive_id, result);
 }
 
+llvm::Value *
+IOHelper::LoadMeshPrimitiveOutputValue(uint32_t from_reg, uint32_t mask) {
+  return ToDesiredTypeFromIntVec4(LoadFromArrayAt(io.output.ptr_int4, air.getInt(from_reg)), types._int, mask);
+}
+
 void
 IOHelper::PopulateMeshOutputPosition(uint32_t from_reg, uint32_t mask, llvm::Value *vertex_id) {
   auto result = LoadFromArrayAt(io.output.ptr_float4, air.getInt(from_reg));

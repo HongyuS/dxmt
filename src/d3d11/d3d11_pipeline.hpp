@@ -34,6 +34,7 @@ struct MTL_COMPUTE_PIPELINE_DESC {
 
 struct MTL_COMPILED_GRAPHICS_PIPELINE {
   WMT::RenderPipelineState PipelineState;
+  uint32_t MeshThreadgroupSize = 1;
 };
 
 struct MTL_COMPILED_COMPUTE_PIPELINE {
@@ -44,6 +45,7 @@ struct MTL_COMPILED_TESSELLATION_MESH_PIPELINE {
   WMT::RenderPipelineState PipelineState;
   uint32_t NumControlPointOutputElement;
   uint32_t ThreadsPerPatch;
+  uint32_t MeshThreadgroupSize = 32;
 };
 
 namespace std {

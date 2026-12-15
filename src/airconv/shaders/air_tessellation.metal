@@ -21,7 +21,17 @@ uint fxp32_ceil(fxp32 f) {
 }
 
 fxp32 fxp32_invb(uint n, fxp32 v) {
-  return (fxp32)(((ulong)n << 32) / v);
+  if ((v & 0xffffu) == 0u) {
+    return (n << 16) / (v >> 16);
+  }
+  uint q = (uint)(((float)n * 4294967296.0f) / (float)v);
+  ulong prod = (ulong)q * (ulong)v;
+  ulong num = (ulong)n << 32;
+  if (prod > num)
+    q--;
+  else if (num - prod >= (ulong)v)
+    q++;
+  return q;
 }
 
 using fxp16 = ushort;
@@ -636,9 +646,7 @@ int get_domain_patch_index(int workload_index, object_data int *data) {
 
 template <partitioning partition>
 domain_location
-get_domain_location_impl(int workload_index, int thread_index, object_data int *data) {
-  simdgroup_barrier(mem_flags::mem_none);
-
+get_domain_location_impl(int workload_index, int thread_index, int next_base, object_data int *data) {
   domain_location ret{float2(0), false, false};
   object_data TessMeshWorkload &workload = ((object_data TessMeshWorkload *)data)[workload_index];
 
@@ -651,46 +659,45 @@ get_domain_location_impl(int workload_index, int thread_index, object_data int *
     ret.uv = (float2)get_domain_point<partition>(workload, thread_index);
   }
 
-  simdgroup_barrier(mem_flags::mem_none);
-  ret.iterate = simd_all(ret.active);
+  ret.iterate = (next_base < count);
 
   return ret;
 };
 
-domain_location get_domain_location_integer(int workload_index, int thread_index, object_data int *data) asm(
+domain_location get_domain_location_integer(int workload_index, int thread_index, int next_base, object_data int *data) asm(
     "dxmt.get_domain_location.integer"
 );
 
 domain_location
-get_domain_location_integer(int workload_index, int thread_index, object_data int *data) {
-  return get_domain_location_impl<partitioning::integer>(workload_index, thread_index, data);
+get_domain_location_integer(int workload_index, int thread_index, int next_base, object_data int *data) {
+  return get_domain_location_impl<partitioning::integer>(workload_index, thread_index, next_base, data);
 };
 
-domain_location get_domain_location_pow2(int workload_index, int thread_index, object_data int *data) asm(
+domain_location get_domain_location_pow2(int workload_index, int thread_index, int next_base, object_data int *data) asm(
     "dxmt.get_domain_location.pow2"
 );
 
 domain_location
-get_domain_location_pow2(int workload_index, int thread_index, object_data int *data) {
-  return get_domain_location_impl<partitioning::pow2>(workload_index, thread_index, data);
+get_domain_location_pow2(int workload_index, int thread_index, int next_base, object_data int *data) {
+  return get_domain_location_impl<partitioning::pow2>(workload_index, thread_index, next_base, data);
 };
 
 domain_location
-get_domain_location_odd(int workload_index, int thread_index, object_data int *data) asm("dxmt.get_domain_location.odd"
+get_domain_location_odd(int workload_index, int thread_index, int next_base, object_data int *data) asm("dxmt.get_domain_location.odd"
 );
 
 domain_location
-get_domain_location_odd(int workload_index, int thread_index, object_data int *data) {
-  return get_domain_location_impl<partitioning::fractional_odd>(workload_index, thread_index, data);
+get_domain_location_odd(int workload_index, int thread_index, int next_base, object_data int *data) {
+  return get_domain_location_impl<partitioning::fractional_odd>(workload_index, thread_index, next_base, data);
 };
 
-domain_location get_domain_location_even(int workload_index, int thread_index, object_data int *data) asm(
+domain_location get_domain_location_even(int workload_index, int thread_index, int next_base, object_data int *data) asm(
     "dxmt.get_domain_location.even"
 );
 
 domain_location
-get_domain_location_even(int workload_index, int thread_index, object_data int *data) {
-  return get_domain_location_impl<partitioning::fractional_even>(workload_index, thread_index, data);
+get_domain_location_even(int workload_index, int thread_index, int next_base, object_data int *data) {
+  return get_domain_location_impl<partitioning::fractional_even>(workload_index, thread_index, next_base, data);
 };
 
 struct dummy_vertex {
@@ -699,13 +706,13 @@ struct dummy_vertex {
 
 using MeshTri = metal::mesh<dummy_vertex, void, 130, 128, topology::triangle>;
 
-void generatePrimitiveTriangle(int workload_index, object_data int *data, MeshTri mesh) asm(
+void generatePrimitiveTriangle(int workload_index, int thread_index, int tg_size, object_data int *data, MeshTri mesh) asm(
     "dxmt.domain_generate_primitives.triangle"
 );
 
 void
-generate_triangle_for_edges(MeshTri mesh, short base_inner, short base_outer, short inner, short outer, short provoke_offset, short ccw_xor) {
-  for (short i = 0; i <= inner; i++) {
+generate_triangle_for_edges(MeshTri mesh, short base_inner, short base_outer, short inner, short outer, short provoke_offset, short ccw_xor, short tid, short tg_size) {
+  for (short i = tid; i <= inner; i += tg_size) {
     half frac_left = half(i) / half(inner + 1);
     half frac_right = half(i + 1) / half(inner + 1);
     short left = frac_left <= 0.5 ? floor(frac_left * half(outer)) : ceil(frac_left * half(outer));
@@ -728,8 +735,10 @@ generate_triangle_for_edges(MeshTri mesh, short base_inner, short base_outer, sh
 }
 
 void
-generatePrimitiveTriangle(int workload_index, object_data int *data, MeshTri mesh) {
+generatePrimitiveTriangle(int workload_index, int thread_index, int tg_size, object_data int *data, MeshTri mesh) {
   object_data TessMeshWorkload &workload = ((object_data TessMeshWorkload *)data)[workload_index];
+  short tid = (short)thread_index;
+  short stride = (short)tg_size;
 
   short primitive_count = 0;
   {
@@ -738,7 +747,7 @@ generatePrimitiveTriangle(int workload_index, object_data int *data, MeshTri mes
     short base_outer = max_in + 1;
 
     primitive_count += max_in + max_out;
-    generate_triangle_for_edges(mesh, 0, base_outer, max_in, max_out, 0, 0);
+    generate_triangle_for_edges(mesh, 0, base_outer, max_in, max_out, 0, 0, tid, stride);
   }
 
   if (workload.has_complement) {
@@ -748,19 +757,24 @@ generatePrimitiveTriangle(int workload_index, object_data int *data, MeshTri mes
     short base_outer = base_inner + max_in + 1;
 
     primitive_count += max_in + max_out;
-    generate_triangle_for_edges(mesh, base_inner, base_outer, max_in, max_out, 2, 0);
+    generate_triangle_for_edges(mesh, base_inner, base_outer, max_in, max_out, 2, 0, tid, stride);
   }
 
-  mesh.set_primitive_count(primitive_count);
+  threadgroup_barrier(mem_flags::mem_none);
+  if (tid == 0) {
+    mesh.set_primitive_count(primitive_count);
+  }
 }
 
-void generatePrimitiveTriangleCCW(int workload_index, object_data int *data, MeshTri mesh) asm(
+void generatePrimitiveTriangleCCW(int workload_index, int thread_index, int tg_size, object_data int *data, MeshTri mesh) asm(
     "dxmt.domain_generate_primitives.triangle_ccw"
 );
 
 void
-generatePrimitiveTriangleCCW(int workload_index, object_data int *data, MeshTri mesh) {
+generatePrimitiveTriangleCCW(int workload_index, int thread_index, int tg_size, object_data int *data, MeshTri mesh) {
   object_data TessMeshWorkload &workload = ((object_data TessMeshWorkload *)data)[workload_index];
+  short tid = (short)thread_index;
+  short stride = (short)tg_size;
 
   short primitive_count = 0;
   {
@@ -769,7 +783,7 @@ generatePrimitiveTriangleCCW(int workload_index, object_data int *data, MeshTri 
     short base_outer = max_in + 1;
 
     primitive_count += max_in + max_out;
-    generate_triangle_for_edges(mesh, 0, base_outer, max_in, max_out, 0, 3);
+    generate_triangle_for_edges(mesh, 0, base_outer, max_in, max_out, 0, 3, tid, stride);
   }
 
   if (workload.has_complement) {
@@ -779,48 +793,35 @@ generatePrimitiveTriangleCCW(int workload_index, object_data int *data, MeshTri 
     short base_outer = base_inner + max_in + 1;
 
     primitive_count += max_in + max_out;
-    generate_triangle_for_edges(mesh, base_inner, base_outer, max_in, max_out, 2, 3);
+    generate_triangle_for_edges(mesh, base_inner, base_outer, max_in, max_out, 2, 3, tid, stride);
   }
 
-  mesh.set_primitive_count(primitive_count);
+  threadgroup_barrier(mem_flags::mem_none);
+  if (tid == 0) {
+    mesh.set_primitive_count(primitive_count);
+  }
 }
 
-void generatePrimitivePoint(int workload_index, object_data int *data, MeshTri mesh) asm(
+void generatePrimitivePoint(int workload_index, int thread_index, int tg_size, object_data int *data, MeshTri mesh) asm(
     "dxmt.domain_generate_primitives.point"
 );
 
 void
-generatePrimitivePoint(int workload_index, object_data int *data, MeshTri mesh) {
+generatePrimitivePoint(int workload_index, int thread_index, int tg_size, object_data int *data, MeshTri mesh) {
   object_data TessMeshWorkload &workload = ((object_data TessMeshWorkload *)data)[workload_index];
+  short tid = (short)thread_index;
+  short stride = (short)tg_size;
 
-  short index_count = 0;
+  short count = workload.inner_factor_i + workload.outer_factor_i + 2;
+  if (workload.has_complement)
+    count += workload.inner_factor_c_i + workload.outer_factor_c_i + 2;
 
-  {
-    short max_in = workload.inner_factor_i;
-    short max_out = workload.outer_factor_i;
-    short base_outer = max_in + 1;
-
-    for (short i = 0; i < max_in + 1; i++) {
-      mesh.set_index(index_count++, i);
-    }
-    for (short i = 0; i < max_out + 1; i++) {
-      mesh.set_index(index_count++, i + base_outer);
-    }
+  for (short i = tid; i < count; i += stride) {
+    mesh.set_index(i, i);
   }
 
-  if (workload.has_complement) {
-    short max_in = workload.inner_factor_c_i;
-    short max_out = workload.outer_factor_c_i;
-    short base_inner = 2 + workload.inner_factor_i + workload.outer_factor_i;
-    short base_outer = base_inner + max_in + 1;
-
-    for (short i = 0; i < max_in + 1; i++) {
-      mesh.set_index(index_count++, i + base_inner);
-    }
-    for (short i = 0; i < max_out + 1; i++) {
-      mesh.set_index(index_count++, i + base_outer);
-    }
+  threadgroup_barrier(mem_flags::mem_none);
+  if (tid == 0) {
+    mesh.set_primitive_count(count);
   }
-
-  mesh.set_primitive_count(index_count);
 }

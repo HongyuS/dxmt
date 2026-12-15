@@ -634,6 +634,8 @@ initialize_geometry_signature(dxmt::dxbc::SM50ShaderInternal *shader) {
 
   const EntryPoint &entry = shader->dxil_entry;
   auto &mesh_output_handlers = shader->mesh_output_handlers;
+  auto &mesh_vertex_output_handlers = shader->mesh_vertex_output_handlers;
+  auto &mesh_primitive_outputs = shader->mesh_primitive_outputs;
   uint32_t &num_mesh_vertex_data = shader->num_mesh_vertex_data;
 
   uint32_t input_count = (uint32_t)entry.inputs.size();
@@ -666,6 +668,9 @@ initialize_geometry_signature(dxmt::dxbc::SM50ShaderInternal *shader) {
       mesh_output_handlers.push_back([=](MeshOutputContext &output, IOHelper &io) {
         io.PopulateMeshOutputPosition(reg, mask, output.vertex_id);
       });
+      mesh_vertex_output_handlers.push_back([=](MeshOutputContext &output, IOHelper &io) {
+        io.PopulateMeshOutputPosition(reg, mask, output.vertex_id);
+      });
       break;
     }
     case SemanticKind::Arbitrary: {
@@ -683,6 +688,9 @@ initialize_geometry_signature(dxmt::dxbc::SM50ShaderInternal *shader) {
         mesh_output_handlers.push_back([=, type = *msl_type](MeshOutputContext &output, IOHelper &io) {
           io.PopulateMeshOutputVertexData(reg, mask, mesh_vertex_data_index, output.vertex_id, type);
         });
+        mesh_vertex_output_handlers.push_back([=, type = *msl_type](MeshOutputContext &output, IOHelper &io) {
+          io.PopulateMeshOutputVertexData(reg, mask, mesh_vertex_data_index, output.vertex_id, type);
+        });
       }
       break;
     }
@@ -691,6 +699,7 @@ initialize_geometry_signature(dxmt::dxbc::SM50ShaderInternal *shader) {
       mesh_output_handlers.push_back([=](MeshOutputContext &output, IOHelper &io) {
         io.PopulateMeshOutputRenderTargetArrayIndex(reg, mask, output.primitive_id);
       });
+      mesh_primitive_outputs.push_back({SM50ShaderInternal::MeshPrimitiveOutput::RenderTargetArrayIndex, reg, mask});
       break;
     }
     case SemanticKind::ViewPortArrayIndex: {
@@ -698,6 +707,7 @@ initialize_geometry_signature(dxmt::dxbc::SM50ShaderInternal *shader) {
       mesh_output_handlers.push_back([=](MeshOutputContext &output, IOHelper &io) {
         io.PopulateMeshOutputViewportArrayIndex(reg, mask, output.primitive_id);
       });
+      mesh_primitive_outputs.push_back({SM50ShaderInternal::MeshPrimitiveOutput::ViewportArrayIndex, reg, mask});
       break;
     }
     case SemanticKind::ClipDistance:
@@ -718,6 +728,9 @@ initialize_geometry_signature(dxmt::dxbc::SM50ShaderInternal *shader) {
         mesh_output_handlers.push_back([=, reg = reg + row](MeshOutputContext &output, IOHelper &io) {
           io.PopulateMeshOutputVertexData(reg, mask, mesh_vertex_data_index, output.vertex_id, air::msl_float4);
         });
+        mesh_vertex_output_handlers.push_back([=, reg = reg + row](MeshOutputContext &output, IOHelper &io) {
+          io.PopulateMeshOutputVertexData(reg, mask, mesh_vertex_data_index, output.vertex_id, air::msl_float4);
+        });
       }
       break;
     }
@@ -726,6 +739,7 @@ initialize_geometry_signature(dxmt::dxbc::SM50ShaderInternal *shader) {
       mesh_output_handlers.push_back([=](MeshOutputContext &output, IOHelper &io) {
         io.PopulateMeshOutputPrimitiveID(reg, mask, output.primitive_id);
       });
+      mesh_primitive_outputs.push_back({SM50ShaderInternal::MeshPrimitiveOutput::PrimitiveID, reg, mask});
       break;
     }
     default:
@@ -1221,6 +1235,14 @@ initialize(
     case microsoft::D3D10_SB_GEOMETRY_SHADER:
       pRefl->GeometryShader.GSPassThrough = ~0u;
       pRefl->GeometryShader.Primitive = shader->gs_input_primitive;
+      pRefl->GeometryShader.MeshThreadsList =
+          (uint8_t)dxmt::dxbc::compute_gs_mesh_tg_size(shader.get(), false, false);
+      pRefl->GeometryShader.MeshThreadsStrip =
+          (uint8_t)dxmt::dxbc::compute_gs_mesh_tg_size(shader.get(), true, false);
+      pRefl->GeometryShader.MeshThreadsNoRastList =
+          (uint8_t)dxmt::dxbc::compute_gs_mesh_tg_size(shader.get(), false, true);
+      pRefl->GeometryShader.MeshThreadsNoRastStrip =
+          (uint8_t)dxmt::dxbc::compute_gs_mesh_tg_size(shader.get(), true, true);
       break;
     case microsoft::D3D11_SB_HULL_SHADER: {
       auto threads_per_patch = next_pow2(shader->hull_maximum_threads_per_patch);

@@ -2810,14 +2810,15 @@ Converter::DomainGetPatchIndex(llvm::Value *WorkloadIndex, llvm::Value *DataPtr)
 
 std::tuple<llvm::Value *, llvm::Value *, llvm::Value *>
 Converter::DomainGetLocation(
-    llvm::Value *WorkloadIndex, llvm::Value *ThreadIndex, llvm::Value *DataPtr, TessellatorPartitioning Partitioning
+    llvm::Value *WorkloadIndex, llvm::Value *ThreadIndex, llvm::Value *NextBase, llvm::Value *DataPtr,
+    TessellatorPartitioning Partitioning
 ) {
   using namespace llvm;
 
   auto &Context = air.getContext();
   auto Attrs = AttributeList::get(
-      Context, {{3U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)},
-                {3U, Attribute::get(Context, Attribute::AttrKind::NoCapture)},
+      Context, {{4U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)},
+                {4U, Attribute::get(Context, Attribute::AttrKind::NoCapture)},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)}}
@@ -2830,6 +2831,8 @@ Converter::DomainGetLocation(
   Ops.push_back(WorkloadIndex);
   Tys.push_back(ThreadIndex->getType());
   Ops.push_back(ThreadIndex);
+  Tys.push_back(NextBase->getType());
+  Ops.push_back(NextBase);
   Tys.push_back(DataPtr->getType());
   Ops.push_back(DataPtr);
 
@@ -2864,15 +2867,16 @@ Converter::DomainGetLocation(
 
 void
 Converter::DomainGeneratePrimitives(
-    llvm::Value *WorkloadIndex, llvm::Value *DataPtr, TessellatorOutputPrimitive Primitive
+    llvm::Value *WorkloadIndex, llvm::Value *ThreadIndex, llvm::Value *TGSize, llvm::Value *DataPtr,
+    TessellatorOutputPrimitive Primitive
 ) {
   using namespace llvm;
 
   auto &Context = air.getContext();
   auto Attrs = AttributeList::get(
-      Context, {{2U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)},
-                {2U, Attribute::get(Context, Attribute::AttrKind::NoCapture)},
-                {3U, Attribute::get(Context, Attribute::AttrKind::NoCapture)},
+      Context, {{4U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)},
+                {4U, Attribute::get(Context, Attribute::AttrKind::NoCapture)},
+                {5U, Attribute::get(Context, Attribute::AttrKind::NoCapture)},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
                 {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)}}
   );
@@ -2882,6 +2886,10 @@ Converter::DomainGeneratePrimitives(
 
   Tys.push_back(WorkloadIndex->getType());
   Ops.push_back(WorkloadIndex);
+  Tys.push_back(ThreadIndex->getType());
+  Ops.push_back(ThreadIndex);
+  Tys.push_back(TGSize->getType());
+  Ops.push_back(TGSize);
   Tys.push_back(DataPtr->getType());
   Ops.push_back(DataPtr);
   Tys.push_back(air.getMeshHandleType());

@@ -851,6 +851,12 @@ convert_dxbc_tesselator_domain_shader(
   args_get_data<SM50_SHADER_ROOT_SIGNATURE, SM50_SHADER_ROOT_SIGNATURE_DATA>(pArgs, &rootsig);
 
   auto [final_maxtessfactor, factor_int] = get_final_maxtessfactor(pHullStage, pArgs);
+  uint32_t mesh_tg_size = 32;
+  SM50_SHADER_PSO_TESSELLATOR_DATA *pso_tess = nullptr;
+  if (args_get_data<SM50_SHADER_PSO_TESSELLATOR, SM50_SHADER_PSO_TESSELLATOR_DATA>(pArgs, &pso_tess) &&
+      pso_tess->mesh_tg_size >= 32) {
+    mesh_tg_size = pso_tess->mesh_tg_size;
+  }
 
   Prologues prologue;
   Epilogues epilogue;
@@ -1059,9 +1065,10 @@ convert_dxbc_tesselator_domain_shader(
   phi_thread_index_base->addIncoming(air.getInt(0), entry_bb);
 
   auto actual_thread_index = builder.CreateAdd(phi_thread_index_base, thread_index);
+  auto next_thread_index_base = builder.CreateAdd(phi_thread_index_base, air.getInt(mesh_tg_size));
 
   auto [location, active, iterate] = dxbc.DomainGetLocation(
-      workload_index, actual_thread_index, data, get_partitioning(pHullStage)
+      workload_index, actual_thread_index, next_thread_index_base, data, get_partitioning(pHullStage)
   );
 
   // It accidentally works on quad as well
@@ -1130,16 +1137,16 @@ convert_dxbc_tesselator_domain_shader(
   builder.CreateBr(vertex_end);
 
   builder.SetInsertPoint(vertex_end);
-  phi_thread_index_base->addIncoming(builder.CreateAdd(phi_thread_index_base, air.getInt(32)), vertex_end);
+  phi_thread_index_base->addIncoming(next_thread_index_base, vertex_end);
   builder.CreateCondBr(iterate, vertex_start, generate_primitive_pre);
 
   builder.SetInsertPoint(generate_primitive_pre);
-  builder.CreateCondBr(
-      builder.CreateICmp(llvm::CmpInst::ICMP_EQ, thread_index, builder.getInt32(0)), generate_primitive, real_return
-  );
+  builder.CreateBr(generate_primitive);
   builder.SetInsertPoint(generate_primitive);
 
-  dxbc.DomainGeneratePrimitives(workload_index, data, get_output_primitive(pHullStage));
+  dxbc.DomainGeneratePrimitives(
+      workload_index, thread_index, air.getInt(mesh_tg_size), data, get_output_primitive(pHullStage)
+  );
 
   builder.CreateBr(real_return);
   builder.SetInsertPoint(real_return);

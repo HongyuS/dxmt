@@ -78,6 +78,8 @@ public:
 
   void PopulateMeshOutputPrimitiveID(uint32_t FromRegister, uint32_t Mask, llvm::Value *PrimitiveId);
 
+  llvm::Value *LoadMeshPrimitiveOutputValue(uint32_t FromRegister, uint32_t Mask);
+
   void PopulateMeshOutputPosition(uint32_t FromRegister, uint32_t Mask, llvm::Value *VertexId);
 
   void PopulateMeshOutputVertexData(

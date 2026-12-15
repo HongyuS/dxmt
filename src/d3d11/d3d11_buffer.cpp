@@ -91,13 +91,20 @@ public:
       TResourceBase<tag_buffer>(*pDesc, device) {
     buffer_ = new Buffer(pDesc->ByteWidth, device->GetMTLDevice());
     Flags<BufferAllocationFlag> flags;
-    if (!m_parent->IsTraced() && pDesc->Usage == D3D11_USAGE_DYNAMIC)
+    const bool is_default_cbuffer =
+        (pDesc->Usage == D3D11_USAGE_DEFAULT && pDesc->BindFlags == D3D11_BIND_CONSTANT_BUFFER);
+    const bool is_uma = device->GetMTLDevice().supportsFamily(WMTGPUFamilyApple7);
+    if (!m_parent->IsTraced() && (pDesc->Usage == D3D11_USAGE_DYNAMIC || (is_default_cbuffer && is_uma)))
       flags.set(BufferAllocationFlag::CpuWriteCombined);
     // if (pDesc->Usage != D3D11_USAGE_DEFAULT)
     if (pDesc->Usage == D3D11_USAGE_IMMUTABLE)
       flags.set(BufferAllocationFlag::GpuReadonly);
     if (pDesc->Usage != D3D11_USAGE_DYNAMIC) {
-      if (pInitialData)
+      if (is_default_cbuffer) {
+        flags.set(BufferAllocationFlag::SuballocateFromOnePage);
+        if (!is_uma)
+          flags.set(BufferAllocationFlag::GpuManaged);
+      } else if (pInitialData)
         flags.set(BufferAllocationFlag::GpuManaged);
       else if (pDesc->BindFlags & kD3D11OutputBindFlags)
         flags.set(BufferAllocationFlag::GpuPrivate);

@@ -863,6 +863,8 @@ public:
 
   uint32_t tess_num_output_control_point_element;
   uint32_t tess_threads_per_patch;
+  uint32_t tess_mesh_tg_size = 32;
+  uint32_t gs_mesh_tg_size = 1;
 
 private:
   // Declared ahead of the command helpers below, which build their pipelines through this context

@@ -258,6 +258,7 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
     pso_tess.type = SM50_SHADER_PSO_TESSELLATOR;
     pso_tess.next = common;
     pso_tess.max_potential_tess_factor = variant.max_potential_tess_factor;
+    pso_tess.mesh_tg_size = 0;
 
     sm50_bitcode_t compile_result = nullptr;
     sm50_error_t sm50_err = nullptr;
@@ -285,6 +286,7 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
   h.update(variant.gs_passthrough);
   h.update(variant.rasterization_disabled);
   h.update(variant.max_potential_tess_factor);
+  h.update(variant.mesh_tg_size);
   auto variant_digest = h.final();
   std::string func_name = "ds_" + shader->sha1().string().substr(0, 8) + "_" + variant_digest.string() + "_a" + std::to_string(AIRCONV_VERSION);
   auto proc = [=](const char *func_name, SM50_SHADER_COMMON_DATA *common) -> sm50_bitcode_t  {
@@ -297,6 +299,7 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
     pso_tess.type = SM50_SHADER_PSO_TESSELLATOR;
     pso_tess.next = common;
     pso_tess.max_potential_tess_factor = variant.max_potential_tess_factor;
+    pso_tess.mesh_tg_size = variant.mesh_tg_size;
 
     sm50_bitcode_t compile_result = nullptr;
     sm50_error_t sm50_err = nullptr;
@@ -381,6 +384,7 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
   h.update(variant.geometry_shader_handle->sha1());
   h.update(variant.index_buffer_format);
   h.update(variant.strip_topology);
+  h.update(variant.mesh_tg_size);
   if (variant.input_layout_handle)
     h.update(variant.input_layout_handle->sha1());
   auto variant_digest = h.final();
@@ -406,6 +410,7 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
     geometry.next = &ia_layout;
     geometry.strip_topology = variant.strip_topology;
     geometry.rasterization_disabled = false;
+    geometry.mesh_tg_size = variant.mesh_tg_size;
 
     sm50_bitcode_t compile_result = nullptr;
     sm50_error_t sm50_err = nullptr;
@@ -432,6 +437,7 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
   h.update(variant.vertex_shader_handle->sha1());
   h.update(variant.strip_topology);
   h.update(variant.rasterization_disabled);
+  h.update(variant.mesh_tg_size);
   if (variant.stream_output_layout_handle)
     h.update(((IMTLD3D11StreamOutputLayout *)variant.stream_output_layout_handle)->Digest());
   auto variant_digest = h.final();
@@ -442,6 +448,7 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
     geometry.type = SM50_SHADER_PSO_GEOMETRY_SHADER;
     geometry.strip_topology = variant.strip_topology;
     geometry.rasterization_disabled = variant.rasterization_disabled;
+    geometry.mesh_tg_size = variant.mesh_tg_size;
     if (variant.stream_output_layout_handle) {
       data_so.type = SM50_SHADER_EMULATE_VERTEX_STREAM_OUTPUT;
       data_so.next = common;

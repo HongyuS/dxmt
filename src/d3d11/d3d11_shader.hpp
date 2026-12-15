@@ -136,11 +136,13 @@ struct ShaderVariantTessellationDomain {
   uint32_t gs_passthrough;
   uint32_t max_potential_tess_factor;
   bool rasterization_disabled;
+  uint32_t mesh_tg_size = 32;
   bool operator==(const this_type &rhs) const {
     return hull_shader_handle == rhs.hull_shader_handle &&
            gs_passthrough == rhs.gs_passthrough &&
            max_potential_tess_factor == rhs.max_potential_tess_factor &&
-           rasterization_disabled == rhs.rasterization_disabled;
+           rasterization_disabled == rhs.rasterization_disabled &&
+           mesh_tg_size == rhs.mesh_tg_size;
   }
 };
 
@@ -150,11 +152,13 @@ struct ShaderVariantGeometryVertex {
   ManagedShader geometry_shader_handle;
   SM50_INDEX_BUFFER_FORMAT index_buffer_format;
   bool strip_topology;
+  uint32_t mesh_tg_size = 1;
   bool operator==(const this_type &rhs) const {
     return input_layout_handle == rhs.input_layout_handle &&
            geometry_shader_handle == rhs.geometry_shader_handle &&
            index_buffer_format == rhs.index_buffer_format &&
-           strip_topology == rhs.strip_topology;
+           strip_topology == rhs.strip_topology &&
+           mesh_tg_size == rhs.mesh_tg_size;
   }
 };
 
@@ -164,11 +168,13 @@ struct ShaderVariantGeometry {
   bool strip_topology;
   uint64_t stream_output_layout_handle = 0;
   bool rasterization_disabled = false;
+  uint32_t mesh_tg_size = 1;
   bool operator==(const this_type &rhs) const {
     return vertex_shader_handle == rhs.vertex_shader_handle &&
            strip_topology == rhs.strip_topology &&
            stream_output_layout_handle == rhs.stream_output_layout_handle &&
-           rasterization_disabled == rhs.rasterization_disabled;
+           rasterization_disabled == rhs.rasterization_disabled &&
+           mesh_tg_size == rhs.mesh_tg_size;
   }
 };
 

@@ -161,16 +161,25 @@ public:
         return E_INVALIDARG;
       case D3D11_MAP_WRITE_DISCARD: {
         if (bind_flag & D3D11_BIND_VERTEX_BUFFER) {
-          state_.InputAssembler.VertexBuffers.set_dirty();
+          for (auto [slot, entry] : state_.InputAssembler.VertexBuffers) {
+            if (entry.Buffer.ptr() && entry.Buffer->buffer().ptr() == dynamic->buffer)
+              state_.InputAssembler.VertexBuffers.set_dirty(slot);
+          }
         }
         if (bind_flag & D3D11_BIND_CONSTANT_BUFFER) {
           for (auto &stage : state_.ShaderStages) {
-            stage.ConstantBuffers.set_dirty();
+            for (auto [slot, entry] : stage.ConstantBuffers) {
+              if (entry.Buffer.ptr() && entry.Buffer->buffer().ptr() == dynamic->buffer)
+                stage.ConstantBuffers.set_dirty(slot);
+            }
           }
         }
         if (bind_flag & D3D11_BIND_SHADER_RESOURCE) {
           for (auto &stage : state_.ShaderStages) {
-            stage.SRVs.set_dirty();
+            for (auto [slot, entry] : stage.SRVs) {
+              if (entry.SRV.ptr() && entry.SRV->buffer_ == dynamic->buffer)
+                stage.SRVs.set_dirty(slot);
+            }
           }
         }
 

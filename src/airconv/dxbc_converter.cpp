@@ -1300,6 +1300,14 @@ AIRCONV_API int SM50Initialize(
         pRefl->GeometryShader.GSPassThrough = ~0u;
       }
       pRefl->GeometryShader.Primitive = sm50_shader->gs_input_primitive;
+      pRefl->GeometryShader.MeshThreadsList =
+          (uint8_t)dxmt::dxbc::compute_gs_mesh_tg_size(sm50_shader.get(), false, false);
+      pRefl->GeometryShader.MeshThreadsStrip =
+          (uint8_t)dxmt::dxbc::compute_gs_mesh_tg_size(sm50_shader.get(), true, false);
+      pRefl->GeometryShader.MeshThreadsNoRastList =
+          (uint8_t)dxmt::dxbc::compute_gs_mesh_tg_size(sm50_shader.get(), false, true);
+      pRefl->GeometryShader.MeshThreadsNoRastStrip =
+          (uint8_t)dxmt::dxbc::compute_gs_mesh_tg_size(sm50_shader.get(), true, true);
     }
     if (sm50_shader->shader_type == microsoft::D3D10_SB_PIXEL_SHADER) {
       pRefl->PixelShader.ValidRenderTargets = sm50_shader->pso_valid_output_reg_mask;

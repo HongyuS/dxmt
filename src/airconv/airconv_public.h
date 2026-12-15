@@ -5,7 +5,7 @@
 #ifndef __AIRCONV_H
 #define __AIRCONV_H
 
-#define AIRCONV_VERSION 35
+#define AIRCONV_VERSION 36
 
 #ifdef __cplusplus
 #include <string>
@@ -88,6 +88,10 @@ struct MTL_GEOMETRY_SHADER_REFLECTION {
     uint32_t GSPassThrough;
   };
   uint32_t Primitive;
+  uint8_t MeshThreadsList;
+  uint8_t MeshThreadsStrip;
+  uint8_t MeshThreadsNoRastList;
+  uint8_t MeshThreadsNoRastStrip;
 };
 
 struct MTL_POST_TESSELLATOR_REFLECTION {
@@ -312,12 +316,14 @@ struct SM50_SHADER_PSO_GEOMETRY_SHADER_DATA {
   enum SM50_SHADER_COMPILATION_ARGUMENT_TYPE type;
   bool strip_topology;
   bool rasterization_disabled;
+  uint32_t mesh_tg_size;
 };
 
 struct SM50_SHADER_PSO_TESSELLATOR_DATA {
   void *next;
   enum SM50_SHADER_COMPILATION_ARGUMENT_TYPE type;
   uint32_t max_potential_tess_factor;
+  uint32_t mesh_tg_size;
 };
 
 struct SM50_SHADER_ROOT_SIGNATURE_DATA {

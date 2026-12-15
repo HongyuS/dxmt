@@ -48,10 +48,22 @@ BufferAllocation::BufferAllocation(WMT::Device device, const WMTBufferInfo &info
   // (sub)allocate a minimum of 256B buffer so that texture can be created
   info_.length = std::max(info_.length, 256ull);
   suballocation_size_ = info_.length;
-  if (flags_.test(BufferAllocationFlag::SuballocateFromOnePage) && suballocation_size_ <= DXMT_PAGE_SIZE) {
-    suballocation_size_ = align(info_.length, 16);
-    suballocation_count_ = DXMT_PAGE_SIZE / suballocation_size_;
-    info_.length = DXMT_PAGE_SIZE;
+  if (flags_.test(BufferAllocationFlag::SuballocateFromOnePage)) {
+    // Match macOS ARM64 16KB VM page size (zero extra GPU memory vs 4KB) and
+    // use a 64KB slab for 2KB..16KB constant buffers so suballocation count
+    // stays in [4, 64] without bloating fenceTrackers.
+    uint64_t pool_size = DXMT_PAGE_SIZE;
+    if (!flags_.test(BufferAllocationFlag::CpuPlaced)) {
+      if (suballocation_size_ <= 2048ull)
+        pool_size = std::max<uint64_t>(DXMT_PAGE_SIZE, 16384ull);
+      else if (suballocation_size_ <= 16384ull)
+        pool_size = std::max<uint64_t>(DXMT_PAGE_SIZE, 65536ull);
+    }
+    if (suballocation_size_ <= pool_size) {
+      suballocation_size_ = align(info_.length, 16);
+      suballocation_count_ = pool_size / suballocation_size_;
+      info_.length = pool_size;
+    }
   }
   fenceTrackers.resize(suballocation_count_);
   if (flags_.test(BufferAllocationFlag::CpuPlaced)) {

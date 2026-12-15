@@ -784,7 +784,7 @@ public:
         }
         rootsig.next = &data_ia_layout;
 
-        SM50_SHADER_PSO_GEOMETRY_SHADER_DATA geometry;
+        SM50_SHADER_PSO_GEOMETRY_SHADER_DATA geometry{};
         geometry.type = SM50_SHADER_PSO_GEOMETRY_SHADER;
         geometry.next = &rootsig;
 
@@ -822,7 +822,7 @@ public:
         }
         rootsig.next = &common;
 
-        SM50_SHADER_PSO_GEOMETRY_SHADER_DATA geometry;
+        SM50_SHADER_PSO_GEOMETRY_SHADER_DATA geometry{};
         geometry.type = SM50_SHADER_PSO_GEOMETRY_SHADER;
         geometry.next = &rootsig;
 
@@ -1041,7 +1041,7 @@ public:
           );
         }
 
-        SM50_SHADER_PSO_TESSELLATOR_DATA pso_tess;
+        SM50_SHADER_PSO_TESSELLATOR_DATA pso_tess{};
         pso_tess.type = SM50_SHADER_PSO_TESSELLATOR;
         pso_tess.next = &rootsig;
         pso_tess.max_potential_tess_factor = max_potential_factor;

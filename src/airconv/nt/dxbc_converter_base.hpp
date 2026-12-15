@@ -491,11 +491,15 @@ public:
   llvm::Value *DomainGetPatchIndex(llvm::Value *WorkloadIndex, llvm::Value *DataPtr);
 
   std::tuple<llvm::Value *, llvm::Value *, llvm::Value *> DomainGetLocation(
-      llvm::Value *WorkloadIndex, llvm::Value *ThreadIndex, llvm::Value *DataPtr, TessellatorPartitioning Partitioning
+      llvm::Value *WorkloadIndex, llvm::Value *ThreadIndex, llvm::Value *NextBase, llvm::Value *DataPtr,
+      TessellatorPartitioning Partitioning
   );
 
   void
-  DomainGeneratePrimitives(llvm::Value *WorkloadIndex, llvm::Value *DataPtr, TessellatorOutputPrimitive Primitive);
+  DomainGeneratePrimitives(
+      llvm::Value *WorkloadIndex, llvm::Value *ThreadIndex, llvm::Value *TGSize, llvm::Value *DataPtr,
+      TessellatorOutputPrimitive Primitive
+  );
 
   llvm::Value * CreateGEPInt32WithBoundCheck(BufferResourceHandle &Buffer, llvm::Value* Index);
 

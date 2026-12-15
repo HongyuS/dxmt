@@ -809,6 +809,8 @@ void handle_signature_ds(
   uint32_t &max_output_register = sm50_shader->max_output_register;
   auto &func_signature = sm50_shader->func_signature;
   auto &mesh_output_handlers = sm50_shader->mesh_output_handlers;
+  auto &mesh_vertex_output_handlers = sm50_shader->mesh_vertex_output_handlers;
+  auto &mesh_primitive_outputs = sm50_shader->mesh_primitive_outputs;
   uint32_t &num_mesh_vertex_data = sm50_shader->num_mesh_vertex_data;
 
   auto findOutputElement = [&](auto matcher) -> Signature {
@@ -1073,6 +1075,8 @@ handle_signature_gs(
   uint32_t &max_output_register = sm50_shader->max_output_register;
   auto &func_signature = sm50_shader->func_signature;
   auto &mesh_output_handlers = sm50_shader->mesh_output_handlers;
+  auto &mesh_vertex_output_handlers = sm50_shader->mesh_vertex_output_handlers;
+  auto &mesh_primitive_outputs = sm50_shader->mesh_primitive_outputs;
   uint32_t &num_mesh_vertex_data = sm50_shader->num_mesh_vertex_data;
 
   auto findOutputElement = [&](auto matcher) -> Signature {
@@ -1140,6 +1144,7 @@ handle_signature_gs(
       mesh_output_handlers.push_back([=](MeshOutputContext &output, IOHelper &io) {
         io.PopulateMeshOutputPrimitiveID(reg, mask, output.primitive_id);
       });
+      mesh_primitive_outputs.push_back({SM50ShaderInternal::MeshPrimitiveOutput::PrimitiveID, reg, mask});
       break;
      }
      default:
@@ -1170,6 +1175,9 @@ handle_signature_gs(
       mesh_output_handlers.push_back([=](MeshOutputContext &output, IOHelper &io) {
         io.PopulateMeshOutputVertexData(reg, mask, mesh_vertex_data_index, output.vertex_id, msl_float4);
       });
+      mesh_vertex_output_handlers.push_back([=](MeshOutputContext &output, IOHelper &io) {
+        io.PopulateMeshOutputVertexData(reg, mask, mesh_vertex_data_index, output.vertex_id, msl_float4);
+      });
       max_output_register = std::max(reg + 1, max_output_register);
       break;
     }
@@ -1188,12 +1196,18 @@ handle_signature_gs(
       mesh_output_handlers.push_back([=](MeshOutputContext &output, IOHelper &io) {
         io.PopulateMeshOutputVertexData(reg, mask, mesh_vertex_data_index, output.vertex_id, msl_float4);
       });
+      mesh_vertex_output_handlers.push_back([=](MeshOutputContext &output, IOHelper &io) {
+        io.PopulateMeshOutputVertexData(reg, mask, mesh_vertex_data_index, output.vertex_id, msl_float4);
+      });
       max_output_register = std::max(reg + 1, max_output_register);
       break;
     }
     case D3D10_SB_NAME_POSITION: {
       func_signature.DefineMeshVertexOutput(OutputPosition{.type = msl_float4});
       mesh_output_handlers.push_back([=](MeshOutputContext &output, IOHelper &io) {
+        io.PopulateMeshOutputPosition(reg, mask, output.vertex_id);
+      });
+      mesh_vertex_output_handlers.push_back([=](MeshOutputContext &output, IOHelper &io) {
         io.PopulateMeshOutputPosition(reg, mask, output.vertex_id);
       });
       break;
@@ -1203,6 +1217,7 @@ handle_signature_gs(
       mesh_output_handlers.push_back([=](MeshOutputContext &output, IOHelper &io) {
         io.PopulateMeshOutputRenderTargetArrayIndex(reg, mask, output.primitive_id);
       });
+      mesh_primitive_outputs.push_back({SM50ShaderInternal::MeshPrimitiveOutput::RenderTargetArrayIndex, reg, mask});
       break;
     }
     case D3D10_SB_NAME_VIEWPORT_ARRAY_INDEX: {
@@ -1210,6 +1225,7 @@ handle_signature_gs(
       mesh_output_handlers.push_back([=](MeshOutputContext &output, IOHelper &io) {
         io.PopulateMeshOutputViewportArrayIndex(reg, mask, output.primitive_id);
       });
+      mesh_primitive_outputs.push_back({SM50ShaderInternal::MeshPrimitiveOutput::ViewportArrayIndex, reg, mask});
       break;
     }
     default:
@@ -1239,6 +1255,9 @@ handle_signature_gs(
         .index = mesh_vertex_data_index
       });
       mesh_output_handlers.push_back([=](MeshOutputContext &output, IOHelper &io) {
+        io.PopulateMeshOutputVertexData(reg, mask, mesh_vertex_data_index, output.vertex_id, type);
+      });
+      mesh_vertex_output_handlers.push_back([=](MeshOutputContext &output, IOHelper &io) {
         io.PopulateMeshOutputVertexData(reg, mask, mesh_vertex_data_index, output.vertex_id, type);
       });
       break;

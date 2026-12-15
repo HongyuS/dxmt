@@ -1210,6 +1210,34 @@ public:
     if (!pDstResource)
       return;
 
+    if (DstSubresource == 0) {
+      UINT buffer_len = 0;
+      UINT unused_bind_flag = 0;
+      if (auto dynamic = GetDynamicBuffer(pDstResource, &buffer_len, &unused_bind_flag)) {
+        uint32_t copy_offset = 0;
+        uint32_t copy_len = buffer_len;
+        if (pDstBox) {
+          if (pDstBox->right <= pDstBox->left)
+            return;
+          copy_offset = pDstBox->left;
+          copy_len = pDstBox->right - copy_offset;
+        }
+        D3D11_MAPPED_SUBRESOURCE mapped;
+        if ((CopyFlags & D3D11_COPY_DISCARD) || (copy_len == buffer_len && copy_offset == 0)) {
+          Map(pDstResource, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
+          auto [allocation, sub] = GetDynamicBufferAllocation(dynamic);
+          allocation->updateContents(copy_offset, pSrcData, copy_len, sub);
+          return;
+        }
+        if (CopyFlags & D3D11_COPY_NO_OVERWRITE) {
+          Map(pDstResource, 0, D3D11_MAP_WRITE_NO_OVERWRITE, 0, &mapped);
+          auto [allocation, sub] = GetDynamicBufferAllocation(dynamic);
+          allocation->updateContents(copy_offset, pSrcData, copy_len, sub);
+          return;
+        }
+      }
+    }
+
     BlitObject Dst(device, pDstResource);
 
     if (Dst.Dimension == D3D11_RESOURCE_DIMENSION_BUFFER) {
@@ -1596,6 +1624,7 @@ public:
       cmd.threads_per_patch = ThreadsPerPatch;
       cmd.patch_per_group = PatchPerGroup;
       cmd.patch_per_mesh_instance = PatchPerObjectInstance;
+      cmd.mesh_tg_size = enc.tess_mesh_tg_size;
     });
   }
 
@@ -1638,6 +1667,7 @@ public:
       cmd.threads_per_patch = ThreadsPerPatch;
       cmd.patch_per_group = PatchPerGroup;
       cmd.patch_per_mesh_instance = PatchPerObjectInstance;
+      cmd.mesh_tg_size = enc.tess_mesh_tg_size;
       cmd.index_buffer = index_buffer;
       cmd.index_buffer_offset = IndexBufferOffset + index_sub_offset;
     });
@@ -1673,6 +1703,7 @@ public:
       cmd.instance_count = InstanceCount;
       cmd.warp_count = warp_count;
       cmd.vertex_per_warp = vertex_per_warp;
+      cmd.mesh_tg_size = enc.gs_mesh_tg_size;
     });
   }
 
@@ -1709,6 +1740,7 @@ public:
       cmd.instance_count = InstanceCount;
       cmd.warp_count = warp_count;
       cmd.vertex_per_warp = vertex_per_warp;
+      cmd.mesh_tg_size = enc.gs_mesh_tg_size;
       cmd.index_buffer = index_buffer;
       cmd.index_buffer_offset = IndexBufferOffset + index_sub_offset;
     });
@@ -1815,6 +1847,7 @@ public:
         cmd.dispatch_args_buffer = dispatch_arg.gpu_buffer;
         cmd.dispatch_args_offset = dispatch_arg.offset;
         cmd.vertex_per_warp = vertex_per_warp;
+        cmd.mesh_tg_size = enc.gs_mesh_tg_size;
         cmd.indirect_args_buffer = buffer->buffer();
         cmd.indirect_args_offset = buffer_offset + AlignedByteOffsetForArgs;
         cmd.imm_draw_arguments = enc.getFinalArgumentBuffer();
@@ -1850,6 +1883,7 @@ public:
         cmd.dispatch_args_buffer = dispatch_arg.gpu_buffer;
         cmd.dispatch_args_offset = dispatch_arg.offset;
         cmd.vertex_per_warp = vertex_per_warp;
+        cmd.mesh_tg_size = enc.gs_mesh_tg_size;
         cmd.indirect_args_buffer = buffer->buffer();
         cmd.indirect_args_offset = AlignedByteOffsetForArgs + buffer_offset;
         cmd.index_buffer = index_buffer;
@@ -1887,6 +1921,7 @@ public:
         cmd.dispatch_args_offset = dispatch_arg.offset;
         cmd.patch_per_group = PatchPerGroup;
         cmd.threads_per_patch = ThreadsPerPatch;
+        cmd.mesh_tg_size = enc.tess_mesh_tg_size;
         cmd.indirect_args_buffer = buffer->buffer();
         cmd.indirect_args_offset = buffer_offset + AlignedByteOffsetForArgs;
         cmd.imm_draw_arguments = enc.getFinalArgumentBuffer();
@@ -1925,6 +1960,7 @@ public:
         cmd.dispatch_args_offset = dispatch_arg.offset;
         cmd.patch_per_group = PatchPerGroup;
         cmd.threads_per_patch = ThreadsPerPatch;
+        cmd.mesh_tg_size = enc.tess_mesh_tg_size;
         cmd.indirect_args_buffer = buffer->buffer();
         cmd.indirect_args_offset = AlignedByteOffsetForArgs + buffer_offset;
         cmd.index_buffer = index_buffer;
@@ -5249,6 +5285,7 @@ public:
       pso->GetPipeline(&GraphicsPipeline); // may block
       enc.tess_num_output_control_point_element = GraphicsPipeline.NumControlPointOutputElement;
       enc.tess_threads_per_patch = GraphicsPipeline.ThreadsPerPatch;
+      enc.tess_mesh_tg_size = GraphicsPipeline.MeshThreadgroupSize ? GraphicsPipeline.MeshThreadgroupSize : 32;
       if (!GraphicsPipeline.PipelineState) {
         render_encoder->pipeline_invalid = true;
         return;
@@ -5307,6 +5344,7 @@ public:
       render_encoder->use_geometry = 1;
       MTL_COMPILED_GRAPHICS_PIPELINE GraphicsPipeline{};
       pso->GetPipeline(&GraphicsPipeline); // may block
+      enc.gs_mesh_tg_size = GraphicsPipeline.MeshThreadgroupSize ? GraphicsPipeline.MeshThreadgroupSize : 1;
       if (!GraphicsPipeline.PipelineState) {
         render_encoder->pipeline_invalid = true;
         return;

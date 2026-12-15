@@ -49,13 +49,21 @@ public:
       sint_output_reg_mask |=
           (uint32_t(IsSintColorFormat(pDesc->ColorAttachmentFormats[i])) << i);
     }
+    const auto &gs_refl = pDesc->GeometryShader->reflection().GeometryShader;
+    const bool no_rast_so = (pDesc->SOLayout != nullptr && !pDesc->RasterizationEnabled);
+    mesh_tg_size_ = no_rast_so
+        ? (pDesc->GSStripTopology ? gs_refl.MeshThreadsNoRastStrip : gs_refl.MeshThreadsNoRastList)
+        : (pDesc->GSStripTopology ? gs_refl.MeshThreadsStrip : gs_refl.MeshThreadsList);
+    if (mesh_tg_size_ == 0)
+      mesh_tg_size_ = 1;
+
     VertexShader =
         pDesc->VertexShader->get_shader(ShaderVariantGeometryVertex{
             pDesc->InputLayout, pDesc->GeometryShader,
-            pDesc->IndexBufferFormat, pDesc->GSStripTopology});
+            pDesc->IndexBufferFormat, pDesc->GSStripTopology, mesh_tg_size_});
     GeometryShader = pDesc->GeometryShader->get_shader(
       ShaderVariantGeometry{pDesc->VertexShader, pDesc->GSStripTopology,
-                            (uint64_t)pDesc->SOLayout, !pDesc->RasterizationEnabled});
+                            (uint64_t)pDesc->SOLayout, !pDesc->RasterizationEnabled, mesh_tg_size_});
    
     if (pDesc->PixelShader) {
       PixelShader = pDesc->PixelShader->get_shader(ShaderVariantPixel{
@@ -76,7 +84,7 @@ public:
 
   void GetPipeline(MTL_COMPILED_GRAPHICS_PIPELINE *pPipeline) final {
     ready_.wait(false, std::memory_order_acquire);
-    *pPipeline = {state_mesh_};
+    *pPipeline = {state_mesh_, mesh_tg_size_};
   }
 
   ThreadpoolWork *RunThreadpoolWork() {
@@ -142,6 +150,8 @@ public:
     }
 
     info.raster_sample_count = SampleCount;
+    if (mesh_tg_size_ == 32)
+      info.mesh_tgsize_is_multiple_of_sgwidth = true;
 
     state_mesh_ = device_->GetMTLDevice().newRenderPipelineState(info, err);
 
@@ -192,6 +202,7 @@ private:
   WMT::Reference<WMT::RenderPipelineState> state_mesh_;
   bool RasterizationEnabled;
   UINT SampleCount;
+  uint32_t mesh_tg_size_ = 1;
 
   CompiledShader *VertexShader;
   CompiledShader *PixelShader;

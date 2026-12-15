@@ -75,6 +75,13 @@ public:
       );
     }
 
+    uint32_t effective_factor = std::min((uint32_t)std::ceil(expected_tess_factor), max_potential_factor);
+    uint32_t max_edge_point = effective_factor + 1;
+    uint32_t max_mesh_verts = (max_edge_point + 2 - (max_edge_point & 1)) * 2 + 1;
+    // Widen mesh TG to 64 or 128 threads (always a multiple of 32 SIMD width) so
+    // high-tessellation workloads finish vertex evaluation & index generation in 1-2 waves.
+    mesh_tg_size_ = (max_mesh_verts <= 32u) ? 32u : ((max_mesh_verts <= 64u) ? 64u : 128u);
+
     VertexHullShader =
         pDesc->HullShader->get_shader(ShaderVariantTessellationVertexHull{
             pDesc->InputLayout,
@@ -83,7 +90,7 @@ public:
     DomainShader =
         pDesc->DomainShader->get_shader(ShaderVariantTessellationDomain{
             pDesc->HullShader, pDesc->GSPassthrough,
-            max_potential_factor, !pDesc->RasterizationEnabled});
+            max_potential_factor, !pDesc->RasterizationEnabled, mesh_tg_size_});
     if (pDesc->PixelShader) {
       PixelShader = pDesc->PixelShader->get_shader(ShaderVariantPixel{
           pDesc->SampleMask, pDesc->BlendState->IsDualSourceBlending(),
@@ -104,7 +111,7 @@ public:
   void GetPipeline(MTL_COMPILED_TESSELLATION_MESH_PIPELINE *pPipeline) final {
     ready_.wait(false, std::memory_order_acquire);
     *pPipeline = {state_rasterization_, hull_reflection.NumOutputElement,
-                  hull_reflection.ThreadsPerPatch};
+                  hull_reflection.ThreadsPerPatch, mesh_tg_size_};
   }
 
   ThreadpoolWork *RunThreadpoolWork() {
@@ -243,6 +250,7 @@ private:
   WMT::Reference<WMT::RenderPipelineState> state_rasterization_;
   bool RasterizationEnabled;
   UINT SampleCount;
+  uint32_t mesh_tg_size_ = 32;
 
   MTL_SHADER_REFLECTION hull_reflection;
 
