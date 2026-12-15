@@ -467,7 +467,7 @@ AIRBuilder::CreateSampleCmpCommon(
   Ops.push_back(Sampler);
 
   Tys.push_back(getIntTy());
-  Ops.push_back(getInt(1));
+  Ops.push_back(getInt(0));
 
   Tys.push_back(getTextureSampleCoordType(Texture));
   if (options.sampleNaNToZero) {

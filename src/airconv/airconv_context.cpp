@@ -129,6 +129,9 @@ runOptimizationPasses(llvm::Module &M) {
     EarlyFPM.addPass(LowerExpectIntrinsicPass());
     EarlyFPM.addPass(SimplifyCFGPass());
     EarlyFPM.addPass(SROAPass());
+    // Insert implicit simdgroup barriers on TGSM store->load before EarlyCSE/GVN/LICM/DSE
+    // so non-volatile addrspace(3) accesses cannot be folded or hoisted across intra-warp exchanges.
+    EarlyFPM.addPass(air::SimdgroupImplicitMemBarrierPass());
     EarlyFPM.addPass(EarlyCSEPass());
     MPM.addPass(createModuleToFunctionPassAdaptor(std::move(EarlyFPM), true /* ? */));
   }
@@ -148,7 +151,6 @@ runOptimizationPasses(llvm::Module &M) {
     GlobalCleanupPM.addPass(SimplifyCFGPass(SimplifyCFGOptions().convertSwitchRangeToICmp(true)));
 
     GlobalCleanupPM.addPass(air::Lower16BitTexReadPass());
-    GlobalCleanupPM.addPass(air::SimdgroupImplicitMemBarrierPass());
 
     MPM.addPass(createModuleToFunctionPassAdaptor(std::move(GlobalCleanupPM), true /* ? */));
   }

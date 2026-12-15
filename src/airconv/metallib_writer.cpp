@@ -383,8 +383,8 @@ void MetallibWriter::Write(llvm::Module &module, raw_ostream &OS) {
   const bool legacy_air = needsLegacyAIRCompat(module);
   if (legacy_air) {
     lowerModernIntrinsics(module);
-    pruneUnusedFragmentInputs(module);
   }
+  pruneUnusedFragmentInputs(module);
 
   SmallVector<char, 0> bitcode;
   SmallVector<char, 0> public_metadata;

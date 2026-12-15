@@ -718,7 +718,9 @@ StateObjectCache<D3D11_SAMPLER_DESC, D3D11SamplerState>::CreateStateObject(
   } else {
     info.mag_filter = WMTSamplerMinMagFilterNearest;
   }
-  if (D3D11_DECODE_MIP_FILTER(desc.Filter)) { // LINEAR = 1
+  if (desc.MaxLOD <= 0.0f && desc.MinLOD <= 0.0f) {
+    info.mip_filter = WMTSamplerMipFilterNotMipmapped;
+  } else if (D3D11_DECODE_MIP_FILTER(desc.Filter)) { // LINEAR = 1
     info.mip_filter = WMTSamplerMipFilterLinear;
   } else {
     info.mip_filter = WMTSamplerMipFilterNearest;

@@ -103,8 +103,15 @@ public:
 
     info.input_primitive_topology = topology_class;
     info.raster_sample_count = SampleCount;
-    info.immutable_vertex_buffers = (1 << 16) | (1 << 29) | (1 << 30);
-    info.immutable_fragment_buffers = (1 << 29) | (1 << 30);
+    info.immutable_vertex_buffers =
+        (1u << SM50_BINDING_INDEX_CONSTANT_BUFFER) |
+        (1u << SM50_BINDING_INDEX_ARGUMENT_TABLE) |
+        (1u << SM50_BINDING_INDEX_VERTEX_BUFFER) |
+        (1u << SM50_BINDING_INDEX_CONSTANT_BUFFER2) |
+        (1u << SM50_BINDING_INDEX_ARGUMENT_TABLE2);
+    info.immutable_fragment_buffers =
+        (1u << SM50_BINDING_INDEX_CONSTANT_BUFFER) |
+        (1u << SM50_BINDING_INDEX_ARGUMENT_TABLE);
 
     state_ = device_->GetMTLDevice().newRenderPipelineState(info, err);
 
@@ -210,7 +217,9 @@ public:
 
     info.compute_function = cs.Function;
     info.tgsize_is_multiple_of_sgwidth = tgsize_is_multiple_of_sgwidth;
-    info.immutable_buffers = (1 << 29) | (1 << 30);
+    info.immutable_buffers =
+        (1u << SM50_BINDING_INDEX_CONSTANT_BUFFER) |
+        (1u << SM50_BINDING_INDEX_ARGUMENT_TABLE);
 
     state_ = device_->GetMTLDevice().newComputePipelineState(info, err);
 

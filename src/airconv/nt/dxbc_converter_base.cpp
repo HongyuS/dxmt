@@ -2256,14 +2256,13 @@ Converter::operator()(const InstLoadRaw &load) {
     return;
 
   mask_t Mask = GetMask(load.dst);
-  bool Volatile = cast<llvm::PointerType>(Buf->Pointer->getType())->getAddressSpace() == 3;
 
   auto Index = ir.CreateLShr(LoadOperand(load.src_byte_offset, kMaskComponentX), 2);
 
   if (auto Comp = ComponentFromScalarMask(Mask, Buf->Swizzle); Comp >= 0) {
     auto Ptr = CreateGEPInt32WithBoundCheck(Buf.value(), ir.CreateAdd(Index, ir.getInt32(Comp)));
     auto ValueInt = Buf->GlobalCoherent ? (llvm::Value *)air.CreateDeviceCoherentLoad(ir.getInt32Ty(), Ptr)
-                                        : (llvm::Value *)ir.CreateLoad(ir.getInt32Ty(), Ptr, Volatile);
+                                        : (llvm::Value *)ir.CreateLoad(ir.getInt32Ty(), Ptr);
     return StoreOperand(load.dst, MaskSwizzle(ValueInt, Mask));
   }
 
@@ -2271,7 +2270,7 @@ Converter::operator()(const InstLoadRaw &load) {
   for (auto [DstComp, _] : EnumerateComponents(MemoryAccessMask(Mask, Buf->Swizzle))) {
     auto Ptr = CreateGEPInt32WithBoundCheck(Buf.value(), ir.CreateAdd(Index, ir.getInt32(DstComp)));
     auto ValueInt = Buf->GlobalCoherent ? (llvm::Value *)air.CreateDeviceCoherentLoad(ir.getInt32Ty(), Ptr)
-                                        : (llvm::Value *)ir.CreateLoad(ir.getInt32Ty(), Ptr, Volatile);
+                                        : (llvm::Value *)ir.CreateLoad(ir.getInt32Ty(), Ptr);
     ValueVec = ir.CreateInsertElement(ValueVec, ValueInt, DstComp);
   }
   StoreOperand(load.dst, MaskSwizzle(ValueVec, Mask, Buf->Swizzle));
@@ -2286,7 +2285,6 @@ Converter::operator()(const InstLoadStructured &load) {
     return;
 
   mask_t Mask = GetMask(load.dst);
-  bool Volatile = cast<llvm::PointerType>(Buf->Pointer->getType())->getAddressSpace() == 3;
 
   auto IndexStruct =
       ir.CreateMul(ir.getInt32(Buf->StructureStride >> 2), LoadOperand(load.src_address, kMaskComponentX));
@@ -2295,7 +2293,7 @@ Converter::operator()(const InstLoadStructured &load) {
   if (auto Comp = ComponentFromScalarMask(Mask, Buf->Swizzle); Comp >= 0) {
     auto Ptr = CreateGEPInt32WithBoundCheck(Buf.value(), ir.CreateAdd(Index, ir.getInt32(Comp)));
     auto ValueInt = Buf->GlobalCoherent ? (llvm::Value *)air.CreateDeviceCoherentLoad(ir.getInt32Ty(), Ptr)
-                                        : (llvm::Value *)ir.CreateLoad(ir.getInt32Ty(), Ptr, Volatile);
+                                        : (llvm::Value *)ir.CreateLoad(ir.getInt32Ty(), Ptr);
     return StoreOperand(load.dst, MaskSwizzle(ValueInt, Mask));
   }
 
@@ -2303,7 +2301,7 @@ Converter::operator()(const InstLoadStructured &load) {
   for (auto [DstComp, _] : EnumerateComponents(MemoryAccessMask(Mask, Buf->Swizzle))) {
     auto Ptr = CreateGEPInt32WithBoundCheck(Buf.value(), ir.CreateAdd(Index, ir.getInt32(DstComp)));
     auto ValueInt = Buf->GlobalCoherent ? (llvm::Value *)air.CreateDeviceCoherentLoad(ir.getInt32Ty(), Ptr)
-                                        : (llvm::Value *)ir.CreateLoad(ir.getInt32Ty(), Ptr, Volatile);
+                                        : (llvm::Value *)ir.CreateLoad(ir.getInt32Ty(), Ptr);
     ValueVec = ir.CreateInsertElement(ValueVec, ValueInt, DstComp);
   }
   StoreOperand(load.dst, MaskSwizzle(ValueVec, Mask, Buf->Swizzle));
@@ -2326,8 +2324,6 @@ Converter::operator()(const InstStoreRaw &store) {
     return;
   }
 
-  bool Volatile = cast<llvm::PointerType>(Buf->Pointer->getType())->getAddressSpace() == 3;
-
   auto Index = ir.CreateLShr(LoadOperand(store.dst_byte_offset, kMaskComponentX), 2);
 
   auto Value = LoadOperand(store.src, Buf->Mask);
@@ -2337,7 +2333,7 @@ Converter::operator()(const InstStoreRaw &store) {
     if (Buf->GlobalCoherent)
       air.CreateDeviceCoherentStore(ExtractElement(Value, DstComp), Ptr);
     else
-      ir.CreateStore(ExtractElement(Value, DstComp), Ptr, Volatile);
+      ir.CreateStore(ExtractElement(Value, DstComp), Ptr);
   }
 }
 
@@ -2358,8 +2354,6 @@ Converter::operator()(const InstStoreStructured &store) {
     return;
   }
 
-  bool Volatile = cast<llvm::PointerType>(Buf->Pointer->getType())->getAddressSpace() == 3;
-
   auto IndexStruct =
       ir.CreateMul(ir.getInt32(Buf->StructureStride >> 2), LoadOperand(store.dst_address, kMaskComponentX));
   auto Index = ir.CreateAdd(IndexStruct, ir.CreateLShr(LoadOperand(store.dst_byte_offset, kMaskComponentX), 2));
@@ -2371,7 +2365,7 @@ Converter::operator()(const InstStoreStructured &store) {
     if (Buf->GlobalCoherent)
       air.CreateDeviceCoherentStore(ExtractElement(Value, DstComp), Ptr);
     else
-      ir.CreateStore(ExtractElement(Value, DstComp), Ptr, Volatile);
+      ir.CreateStore(ExtractElement(Value, DstComp), Ptr);
   }
 }
 
