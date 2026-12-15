@@ -2,11 +2,15 @@
 
 #include "Metal.hpp"
 #include "rc/util_rc_ptr.hpp"
+#include "thread.hpp"
 #include "wsi_platform.hpp"
+#include <algorithm>
 #include <atomic>
 #include <cassert>
 #include <cstdint>
+#include <cstring>
 #include <memory>
+#include <mutex>
 #include <vector>
 
 namespace dxmt {
@@ -167,31 +171,101 @@ private:
   std::atomic<uint32_t> refcount_ = {0u};
 };
 
+class VisibilityBufferPool {
+public:
+  struct Entry {
+    WMT::Reference<WMT::Buffer> buffer;
+    void *mapped = nullptr;
+    uint64_t capacity_bytes = 0;
+  };
+
+  VisibilityBufferPool(WMT::Device device) : device_(device) {}
+  ~VisibilityBufferPool() {
+#ifdef __i386__
+    for (auto &e : free_list_)
+      wsi::aligned_free(e.mapped);
+#endif
+  }
+
+  VisibilityBufferPool(const VisibilityBufferPool &) = delete;
+  VisibilityBufferPool &operator=(const VisibilityBufferPool &) = delete;
+
+  Entry
+  acquire(uint64_t required_bytes) {
+    uint64_t alloc_bytes = (std::max<uint64_t>(required_bytes, 4096) + 4095) & ~4095ull;
+    Entry entry;
+    bool reused = false;
+    {
+      std::lock_guard<dxmt::mutex> lock(mutex_);
+      for (size_t i = 0; i < free_list_.size(); i++) {
+        if (free_list_[i].capacity_bytes >= required_bytes) {
+          entry = std::move(free_list_[i]);
+          if (i + 1 < free_list_.size())
+            free_list_[i] = std::move(free_list_.back());
+          free_list_.pop_back();
+          reused = true;
+          break;
+        }
+      }
+    }
+    if (!reused) {
+      WMTBufferInfo info{};
+      info.options = WMTResourceHazardTrackingModeUntracked | WMTResourceStorageModeShared;
+      info.memory.set(nullptr);
+#ifdef __i386__
+      info.memory.set(wsi::aligned_malloc(alloc_bytes, DXMT_PAGE_SIZE));
+#endif
+      info.length = alloc_bytes;
+      entry.buffer = device_.newBuffer(info);
+      entry.mapped = info.memory.get();
+      entry.capacity_bytes = alloc_bytes;
+    }
+    if (entry.mapped && required_bytes)
+      std::memset(entry.mapped, 0, required_bytes);
+    return entry;
+  }
+
+  void
+  release(Entry &&entry) {
+    if (!entry.buffer)
+      return;
+    std::lock_guard<dxmt::mutex> lock(mutex_);
+    if (free_list_.size() < 16 && entry.capacity_bytes <= (1ull << 20)) {
+      free_list_.push_back(std::move(entry));
+      return;
+    }
+#ifdef __i386__
+    wsi::aligned_free(entry.mapped);
+#endif
+  }
+
+private:
+  WMT::Device device_;
+  dxmt::mutex mutex_;
+  std::vector<Entry> free_list_;
+};
+
 class VisibilityResultReadback {
 public:
   VisibilityResultReadback(
-      WMT::Device device, uint64_t seq_id, uint64_t num_results, std::vector<Rc<VisibilityResultQuery>> &queries
+      VisibilityBufferPool &pool, uint64_t seq_id, uint64_t num_results, std::vector<Rc<VisibilityResultQuery>> &queries
   ) :
       seq_id(seq_id),
       num_results(num_results),
-      queries(queries) {
-        visibility_result_heap_info.options = WMTResourceHazardTrackingModeUntracked;
-        visibility_result_heap_info.memory.set(nullptr);
-#ifdef __i386__
-        if (num_results)
-          visibility_result_heap_info.memory.set(wsi::aligned_malloc(num_results * sizeof(uint64_t), DXMT_PAGE_SIZE));
-#endif
-        visibility_result_heap_info.length = num_results * sizeof(uint64_t);
-        if (num_results)
-          visibility_result_heap = device.newBuffer(visibility_result_heap_info);
-      }
+      queries(queries),
+      pool_(pool) {
+    if (num_results) {
+      entry_ = pool_.acquire(num_results * sizeof(uint64_t));
+      visibility_result_heap = entry_.buffer;
+    }
+  }
   ~VisibilityResultReadback() {
     for (auto query : queries) {
-      query->issue(seq_id, (uint64_t *)visibility_result_heap_info.memory.get(), num_results);
+      query->issue(seq_id, (uint64_t *)entry_.mapped, num_results);
     }
-#ifdef __i386__
-    wsi::aligned_free(visibility_result_heap_info.memory.get());
-#endif
+    if (entry_.buffer) {
+      pool_.release(std::move(entry_));
+    }
   }
 
   VisibilityResultReadback(const VisibilityResultReadback &) = delete;
@@ -200,8 +274,11 @@ public:
   uint64_t seq_id;
   uint64_t num_results;
   std::vector<Rc<VisibilityResultQuery>> queries;
-  WMTBufferInfo visibility_result_heap_info;
-  WMT::Reference<WMT::Buffer> visibility_result_heap;
+  WMT::Buffer visibility_result_heap;
+
+private:
+  VisibilityBufferPool &pool_;
+  VisibilityBufferPool::Entry entry_;
 };
 
 /**

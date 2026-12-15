@@ -1027,7 +1027,7 @@ public:
       ERR("ResolveSubresource: invalid format ", Format);
       return;
     }
-    InvalidateCurrentPass();
+    InvalidateCurrentPass(true);
     EmitOP([src = static_cast<D3D11ResourceCommon *>(pSrcResource)->texture(),
             dst = static_cast<D3D11ResourceCommon *>(pDstResource)->texture(),
             dst_level = DstSubresource % Dst.Texture2DDesc.MipLevels,
@@ -1275,8 +1275,11 @@ public:
         /* MSDN excludes only IMMUTABLE and DYNAMIC destinations, so a STAGING
          * one is legal; order the write with the rest of the GPU timeline by
          * blitting it into the staging buffer, like a copy into staging */
-        auto [upload, upload_offset] = AllocateStagingBuffer(copy_len, 16);
-        upload.updateContents(upload_offset, pSrcData, copy_len);
+        auto [upload, upload_offset, mapped] = AllocateStagingBuffer(copy_len, 16);
+        if (mapped)
+          memcpy(mapped, pSrcData, copy_len);
+        else
+          upload.updateContents(upload_offset, pSrcData, copy_len);
         SwitchToBlitEncoder(CommandBufferState::UpdateBlitEncoderActive);
         UseCopyDestination(staging);
         EmitOP([upload, upload_offset, dst_ = std::move(staging), copy_offset,
@@ -1292,8 +1295,11 @@ public:
         });
         promote_flush = true;
       } else if (auto bindable = GetResourceCommon(pDstResource)) {
-        auto [staging_buffer, offset] = AllocateStagingBuffer(copy_len, 16);
-        staging_buffer.updateContents(offset, pSrcData, copy_len);
+        auto [staging_buffer, offset, mapped] = AllocateStagingBuffer(copy_len, 16);
+        if (mapped)
+          memcpy(mapped, pSrcData, copy_len);
+        else
+          staging_buffer.updateContents(offset, pSrcData, copy_len);
         SwitchToBlitEncoder(CommandBufferState::UpdateBlitEncoderActive);
         EmitOP([staging_buffer, offset, dst = bindable->buffer(), copy_offset, copy_len](ArgumentEncodingContext &enc) {
           auto [dst_buffer, dst_offset] = enc.access(dst, copy_offset, copy_len, ResourceAccess::Write);
@@ -2069,8 +2075,12 @@ public:
     std::lock_guard<mutex_t> lock(mutex);
 
     if (auto expected = com_cast<IMTLD3D11InputLayout>(pInputLayout)) {
+      if (state_.InputAssembler.InputLayout.ptr() == expected.ptr())
+        return;
       state_.InputAssembler.InputLayout = std::move(expected);
     } else {
+      if (!state_.InputAssembler.InputLayout)
+        return;
       state_.InputAssembler.InputLayout = nullptr;
     }
     InvalidateRenderPipeline();
@@ -2114,14 +2124,17 @@ public:
     std::lock_guard<mutex_t> lock(mutex);
 
     auto pBuffer = GetResourceCommon(pIndexBuffer);
-    if (pBuffer && (pBuffer->bindFlags() & D3D11_BIND_INDEX_BUFFER) && ValidateIAHazard(pBuffer)) {
-      state_.InputAssembler.IndexBuffer = pBuffer;
-      EmitST([buffer = state_.InputAssembler.IndexBuffer->buffer()](ArgumentEncodingContext &enc) mutable {
-        enc.bindIndexBuffer(forward_rc(buffer));
-      });
-    } else {
-      state_.InputAssembler.IndexBuffer = nullptr;
-      EmitST([](ArgumentEncodingContext &enc) { enc.bindIndexBuffer({}); });
+    D3D11ResourceCommon *new_ib =
+        (pBuffer && (pBuffer->bindFlags() & D3D11_BIND_INDEX_BUFFER) && ValidateIAHazard(pBuffer)) ? pBuffer : nullptr;
+    if (state_.InputAssembler.IndexBuffer.ptr() != new_ib) {
+      state_.InputAssembler.IndexBuffer = new_ib;
+      if (new_ib) {
+        EmitST([buffer = state_.InputAssembler.IndexBuffer->buffer()](ArgumentEncodingContext &enc) mutable {
+          enc.bindIndexBuffer(forward_rc(buffer));
+        });
+      } else {
+        EmitST([](ArgumentEncodingContext &enc) { enc.bindIndexBuffer({}); });
+      }
     }
     if (state_.InputAssembler.IndexBufferFormat != Format) {
       state_.InputAssembler.IndexBufferFormat = Format;
@@ -2693,6 +2706,8 @@ public:
         auto &entry = UAVs.bind(Slot, {pUAV}, replaced);
         if (InitialCount != ~0u) {
           UpdateUAVCounter(pUAV, InitialCount);
+          if (pUAV->hasCounter())
+            UAVs.set_dirty(Slot);
         }
         if (!replaced)
           continue;
@@ -3064,6 +3079,8 @@ public:
           auto &entry = UAVs.bind(Slot, {pUAV}, replaced);
           if (InitialCount != ~0u) {
             UpdateUAVCounter(pUAV, InitialCount);
+            if (pUAV->hasCounter())
+              UAVs.set_dirty(Slot);
           }
           if (!replaced)
             continue;
@@ -3153,13 +3170,18 @@ public:
         should_invalidate_pipeline = true;
       }
     }
+    float new_factor[4];
     if (BlendFactor) {
-      memcpy(state_.OutputMerger.BlendFactor, BlendFactor, sizeof(float[4]));
+      memcpy(new_factor, BlendFactor, sizeof(float[4]));
     } else {
-      state_.OutputMerger.BlendFactor[0] = 1.0f;
-      state_.OutputMerger.BlendFactor[1] = 1.0f;
-      state_.OutputMerger.BlendFactor[2] = 1.0f;
-      state_.OutputMerger.BlendFactor[3] = 1.0f;
+      new_factor[0] = 1.0f;
+      new_factor[1] = 1.0f;
+      new_factor[2] = 1.0f;
+      new_factor[3] = 1.0f;
+    }
+    if (memcmp(state_.OutputMerger.BlendFactor, new_factor, sizeof(float[4])) != 0) {
+      memcpy(state_.OutputMerger.BlendFactor, new_factor, sizeof(float[4]));
+      dirty_state.set(DirtyState::BlendFactorAndStencilRef);
     }
     if (state_.OutputMerger.SampleMask != SampleMask) {
       state_.OutputMerger.SampleMask = SampleMask;
@@ -3168,7 +3190,6 @@ public:
     if (should_invalidate_pipeline) {
       InvalidateRenderPipeline();
     }
-    dirty_state.set(DirtyState::BlendFactorAndStencilRef);
   }
   void
   STDMETHODCALLTYPE
@@ -3195,13 +3216,18 @@ public:
   OMSetDepthStencilState(ID3D11DepthStencilState *pDepthStencilState, UINT StencilRef) override {
     std::lock_guard<mutex_t> lock(mutex);
 
+    IMTLD3D11DepthStencilState *new_dss = nullptr;
     if (auto expected = com_cast<IMTLD3D11DepthStencilState>(pDepthStencilState)) {
-      state_.OutputMerger.DepthStencilState = expected.ptr();
-    } else {
-      state_.OutputMerger.DepthStencilState = nullptr;
+      new_dss = expected.ptr();
     }
-    state_.OutputMerger.StencilRef = StencilRef;
-    dirty_state.set(DirtyState::DepthStencilState);
+    if (state_.OutputMerger.DepthStencilState != new_dss) {
+      state_.OutputMerger.DepthStencilState = new_dss;
+      state_.OutputMerger.StencilRef = StencilRef;
+      dirty_state.set(DirtyState::DepthStencilState);
+    } else if (state_.OutputMerger.StencilRef != StencilRef) {
+      state_.OutputMerger.StencilRef = StencilRef;
+      dirty_state.set(DirtyState::StencilRef);
+    }
   }
 
   void
@@ -3245,10 +3271,10 @@ public:
         ERR("RSSetState: invalid ID3D11RasterizerState object.");
       }
     } else {
-      if (state_.Rasterizer.RasterizerState) {
-        if (state_.Rasterizer.RasterizerState->IsScissorEnabled() != default_rasterizer_state->IsScissorEnabled()) {
-          dirty_state.set(DirtyState::Scissors);
-        }
+      if (!state_.Rasterizer.RasterizerState)
+        return;
+      if (state_.Rasterizer.RasterizerState->IsScissorEnabled() != default_rasterizer_state->IsScissorEnabled()) {
+        dirty_state.set(DirtyState::Scissors);
       }
       state_.Rasterizer.RasterizerState = nullptr;
       dirty_state.set(DirtyState::RasterizerState);
@@ -3441,7 +3467,7 @@ public:
 
   template <typename T> moveonly_list<T> AllocateCommandData(size_t n = 1);
 
-  std::tuple<WMT::Buffer, uint64_t> AllocateStagingBuffer(size_t size, size_t alignment);
+  std::tuple<WMT::Buffer, uint64_t, void *> AllocateStagingBuffer(size_t size, size_t alignment);
   void UseCopyDestination(Rc<StagingResource> &);
   void UseCopySource(Rc<StagingResource> &);
 
@@ -3473,8 +3499,9 @@ public:
     bool dirty_cbuffer = ShaderStage.ConstantBuffers.any_dirty_masked(reflection->ConstantBufferSlotMask);
     bool dirty_sampler = ShaderStage.Samplers.any_dirty_masked(reflection->SamplerSlotMask);
     bool dirty_srv = ShaderStage.SRVs.any_dirty_masked(reflection->SRVSlotMaskHi, reflection->SRVSlotMaskLo);
+    bool dirty_uav = UAVBindingSet.any_dirty_masked(reflection->UAVSlotMask);
     bool uav_bound = UAVBindingSet.any_bound_masked(reflection->UAVSlotMask);
-    if (!dirty_cbuffer && !dirty_sampler && !dirty_srv && !uav_bound)
+    if (!dirty_cbuffer && !dirty_sampler && !dirty_srv && !dirty_uav && !uav_bound)
       return;
 
     if (reflection->NumConstantBuffers && dirty_cbuffer) {
@@ -3486,7 +3513,7 @@ public:
       ShaderStage.ConstantBuffers.clear_dirty();
     }
 
-    if (reflection->NumArguments && (dirty_sampler || dirty_srv || uav_bound)) {
+    if (reflection->NumArguments && (dirty_sampler || dirty_srv || dirty_uav)) {
       auto ArgumentTableQwords = reflection->ArgumentTableQwords;
       auto offset = PreAllocateArgumentBuffer(ArgumentTableQwords << 3, 32);
       EmitST([=, arg = managed_shader->arguments_info()](ArgumentEncodingContext &enc) {
@@ -3497,6 +3524,10 @@ public:
       if (stage == PipelineStage::Pixel || stage == PipelineStage::Compute) {
         UAVBindingSet.clear_dirty();
       }
+    } else if (reflection->NumArguments && uav_bound) {
+      EmitST([=, arg = managed_shader->arguments_info()](ArgumentEncodingContext &enc) {
+        enc.trackUAVBarriers<stage>(reflection, arg);
+      });
     }
   }
 
@@ -3908,18 +3939,23 @@ public:
         bool replaced = false;
         auto &entry = VertexBuffers.bind(slot, {pVertexBuffer}, replaced, !pVertexBuffer->hazardsFree());
         if (!replaced) {
+          bool changed = false;
           if (pStrides && pStrides[slot - StartSlot] != entry.Stride) {
             VertexBuffers.set_dirty(slot);
             entry.Stride = pStrides[slot - StartSlot];
+            changed = true;
           }
           if (pOffsets && pOffsets[slot - StartSlot] != entry.Offset) {
             VertexBuffers.set_dirty(slot);
             entry.Offset = pOffsets[slot - StartSlot];
+            changed = true;
           }
-          EmitST([=, offset = entry.Offset,
-                stride = entry.Stride](ArgumentEncodingContext &enc) mutable {
-            enc.bindVertexBufferOffset(slot, offset, stride);
-          });
+          if (changed) {
+            EmitST([=, offset = entry.Offset,
+                  stride = entry.Stride](ArgumentEncodingContext &enc) mutable {
+              enc.bindVertexBufferOffset(slot, offset, stride);
+            });
+          }
           continue;
         }
         if (pStrides) {
@@ -4119,7 +4155,7 @@ public:
       uint32_t bytes_per_row = size.width * texel_size;
       uint32_t bytes_per_image = bytes_per_row * size.height;
       auto [src, src_sub_offset] = enc.access(staging->buffer(), 0, staging->length, ResourceAccess::Read);
-      auto [upload, upload_offset] = enc.queue().AllocateStagingBuffer((uint64_t)bytes_per_image * size.depth, 16);
+      auto [upload, upload_offset, upload_mapped] = enc.queue().AllocateStagingBuffer((uint64_t)bytes_per_image * size.depth, 16);
       const uint8_t *src_cpu = reinterpret_cast<const uint8_t *>(src->mappedMemory(0)) + src_sub_offset;
       auto scratch = std::unique_ptr<uint8_t[]>(new uint8_t[bytes_per_image]);
       for (uint32_t z = 0; z < size.depth; z++) {
@@ -4129,7 +4165,10 @@ public:
             bc_format, slice, staging->bytesPerRow, staging->bytesPerRow - block_x * (size_t)block_bytes,
             scratch.get(), bytes_per_row, size.width, size.height
         );
-        upload.updateContents(upload_offset + z * (uint64_t)bytes_per_image, scratch.get(), bytes_per_image);
+        if (upload_mapped)
+          memcpy((char *)upload_mapped + z * (uint64_t)bytes_per_image, scratch.get(), bytes_per_image);
+        else
+          upload.updateContents(upload_offset + z * (uint64_t)bytes_per_image, scratch.get(), bytes_per_image);
       }
       auto dst_tex = enc.access(dst_, cmd.Dst.MipLevel, cmd.Dst.ArraySlice, ResourceAccess::Write);
       auto &cmd_cptex = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_texture>();
@@ -4643,14 +4682,17 @@ public:
         bool is_float = (cmd.DstFormat.PixelFormat == WMTPixelFormatRGBA32Float);
         size_t src_row_pitch = (cmd.DstSize.height <= 1 && SrcRowPitch == 0) ? (size_t)cmd.DstSize.width * 12 : SrcRowPitch;
         size_t src_depth_pitch = (cmd.DstSize.depth <= 1 && SrcDepthPitch == 0) ? src_row_pitch * cmd.DstSize.height : SrcDepthPitch;
-        auto [staging_buffer, offset] = AllocateStagingBuffer(bytes_per_image * cmd.DstSize.depth, 16);
+        auto [staging_buffer, offset, mapped] = AllocateStagingBuffer(bytes_per_image * cmd.DstSize.depth, 16);
         auto scratch = std::unique_ptr<uint8_t[]>(new uint8_t[bytes_per_image]);
         for (unsigned depthSlice = 0; depthSlice < cmd.DstSize.depth; depthSlice++) {
           ExpandRGB32ToRGBA32(
               scratch.get(), ((const uint8_t *)pSrcData) + depthSlice * src_depth_pitch,
               cmd.DstSize.width, cmd.DstSize.height, src_row_pitch, is_float
           );
-          staging_buffer.updateContents(offset + depthSlice * bytes_per_image, scratch.get(), bytes_per_image);
+          if (mapped)
+            memcpy((char *)mapped + depthSlice * bytes_per_image, scratch.get(), bytes_per_image);
+          else
+            staging_buffer.updateContents(offset + depthSlice * bytes_per_image, scratch.get(), bytes_per_image);
         }
         SwitchToBlitEncoder(CommandBufferState::UpdateBlitEncoderActive);
         EmitOP([staging_buffer, offset, dst = std::move(dst), cmd = std::move(cmd), bytes_per_row,
@@ -4681,7 +4723,7 @@ public:
          * tight block row; never read past it */
         size_t src_bytes_per_row = ((cmd.DstSize.width + 3) / 4) * (size_t)BCBlockSize(cmd.DstFormat.EmulatedBC);
         size_t src_bytes_per_row_valid = std::min<size_t>(SrcRowPitch, src_bytes_per_row);
-        auto [staging_buffer, offset] = AllocateStagingBuffer(bytes_per_image * cmd.DstSize.depth, 16);
+        auto [staging_buffer, offset, mapped] = AllocateStagingBuffer(bytes_per_image * cmd.DstSize.depth, 16);
         /* bcdec fetches 8/16 bytes at a time; on write-combined sources
          * (the dynamic ring) each fetch is an uncached transaction, so pull
          * the compressed bytes into cacheable memory with one streaming
@@ -4700,7 +4742,10 @@ public:
               cmd.DstFormat.EmulatedBC, ((const char *)pSrcData) + depthSlice * SrcDepthPitch, SrcRowPitch,
               src_bytes_per_row_valid, scratch.get(), bytes_per_row, cmd.DstSize.width, cmd.DstSize.height
           );
-          staging_buffer.updateContents(offset + depthSlice * bytes_per_image, scratch.get(), bytes_per_image);
+          if (mapped)
+            memcpy((char *)mapped + depthSlice * bytes_per_image, scratch.get(), bytes_per_image);
+          else
+            staging_buffer.updateContents(offset + depthSlice * bytes_per_image, scratch.get(), bytes_per_image);
         }
         SwitchToBlitEncoder(CommandBufferState::UpdateBlitEncoderActive);
         EmitOP([staging_buffer, offset, dst = std::move(dst), cmd = std::move(cmd), bytes_per_row,
@@ -4721,8 +4766,22 @@ public:
         return;
       }
       auto bytes_per_depth_slice = cmd.EffectiveRows * cmd.EffectiveBytesPerRow;
-      auto [staging_buffer, offset] = AllocateStagingBuffer(bytes_per_depth_slice * cmd.DstSize.depth, 16);
-      if (cmd.EffectiveBytesPerRow == SrcRowPitch) {
+      auto [staging_buffer, offset, mapped] = AllocateStagingBuffer(bytes_per_depth_slice * cmd.DstSize.depth, 16);
+      if (mapped) {
+        if (cmd.EffectiveBytesPerRow == SrcRowPitch) {
+          for (unsigned depthSlice = 0; depthSlice < cmd.DstSize.depth; depthSlice++) {
+            const char *src = ((const char *)pSrcData) + depthSlice * SrcDepthPitch;
+            memcpy((char *)mapped + depthSlice * bytes_per_depth_slice, src, bytes_per_depth_slice);
+          }
+        } else {
+          for (unsigned depthSlice = 0; depthSlice < cmd.DstSize.depth; depthSlice++) {
+            for (unsigned row = 0; row < cmd.EffectiveRows; row++) {
+              const char *src = ((const char *)pSrcData) + row * SrcRowPitch + depthSlice * SrcDepthPitch;
+              memcpy((char *)mapped + row * cmd.EffectiveBytesPerRow + depthSlice * bytes_per_depth_slice, src, cmd.EffectiveBytesPerRow);
+            }
+          }
+        }
+      } else if (cmd.EffectiveBytesPerRow == SrcRowPitch) {
         for (unsigned depthSlice = 0; depthSlice < cmd.DstSize.depth; depthSlice++) {
           auto dst_offset = offset + depthSlice * bytes_per_depth_slice;
           const char *src = ((const char *)pSrcData) + depthSlice * SrcDepthPitch;
@@ -4761,13 +4820,22 @@ public:
       const bool bc = cmd.DstFormat.Flag & MTL_DXGI_FORMAT_BC;
       const uint32_t dst_x = (bc ? cmd.DstOrigin.x >> 2 : cmd.DstOrigin.x) * cmd.DstFormat.BytesPerTexel;
       const uint32_t dst_y = bc ? cmd.DstOrigin.y >> 2 : cmd.DstOrigin.y;
-      auto [upload, upload_offset] = AllocateStagingBuffer(row_bytes * rows * depth, 16);
-      for (uint32_t z = 0; z < depth; z++)
-        for (uint32_t row = 0; row < rows; row++)
-          upload.updateContents(
-              upload_offset + (z * rows + row) * row_bytes,
-              (const char *)pSrcData + z * SrcDepthPitch + row * SrcRowPitch, row_bytes
-          );
+      auto [upload, upload_offset, upload_mapped] = AllocateStagingBuffer(row_bytes * rows * depth, 16);
+      if (upload_mapped) {
+        for (uint32_t z = 0; z < depth; z++)
+          for (uint32_t row = 0; row < rows; row++)
+            memcpy(
+                (char *)upload_mapped + (z * rows + row) * row_bytes,
+                (const char *)pSrcData + z * SrcDepthPitch + row * SrcRowPitch, row_bytes
+            );
+      } else {
+        for (uint32_t z = 0; z < depth; z++)
+          for (uint32_t row = 0; row < rows; row++)
+            upload.updateContents(
+                upload_offset + (z * rows + row) * row_bytes,
+                (const char *)pSrcData + z * SrcDepthPitch + row * SrcRowPitch, row_bytes
+            );
+      }
       SwitchToBlitEncoder(CommandBufferState::UpdateBlitEncoderActive);
       UseCopyDestination(staging_dst);
       EmitOP([upload, upload_offset, dst_ = std::move(staging_dst), row_bytes, rows, depth, dst_x, dst_y,
@@ -5051,15 +5119,16 @@ public:
         }
       }
 
-      auto allocated_encoder_argbuf_size = std::make_unique<uint64_t>(0);
-      allocated_encoder_argbuf_size_ = allocated_encoder_argbuf_size.get();
+      uint64_t *encoder_argbuf_size = AllocateCommandData<uint64_t>(1).data();
+      *encoder_argbuf_size = 0;
+      allocated_encoder_argbuf_size_ = encoder_argbuf_size;
 
       EmitST([rtvs = std::move(rtvs), dsv = std::move(dsv_info), effective_render_target, uav_only,
             render_target_height, render_target_width, sample_count,
-            render_target_array, encoder_argbuf_size = std::move(allocated_encoder_argbuf_size)](ArgumentEncodingContext &ctx) {
+            render_target_array, encoder_argbuf_size](ArgumentEncodingContext &ctx) {
         auto pool = WMT::MakeAutoreleasePool();
         uint32_t dsv_planar_flags = DepthStencilPlanarFlags(dsv.PixelFormat);
-        auto& info = *ctx.startRenderPass(dsv_planar_flags, dsv.ReadOnlyFlags, rtvs.size(), *encoder_argbuf_size.get());
+        auto& info = *ctx.startRenderPass(dsv_planar_flags, dsv.ReadOnlyFlags, rtvs.size(), *encoder_argbuf_size);
 
         for (auto &rtv : rtvs.span()) {
           if (rtv.PixelFormat == WMTPixelFormatInvalid) {
@@ -5143,12 +5212,13 @@ public:
     state_.ShaderStages[PipelineStage::Compute].SRVs.set_dirty();
     state_.ComputeStageUAV.UAVs.set_dirty();
 
-    auto allocated_encoder_argbuf_size = std::make_unique<uint64_t>(0);
-    allocated_encoder_argbuf_size_ = allocated_encoder_argbuf_size.get();
+    uint64_t *encoder_argbuf_size = AllocateCommandData<uint64_t>(1).data();
+    *encoder_argbuf_size = 0;
+    allocated_encoder_argbuf_size_ = encoder_argbuf_size;
 
-    EmitST([encoder_argbuf_size = std::move(allocated_encoder_argbuf_size)](
+    EmitST([encoder_argbuf_size](
                ArgumentEncodingContext &enc) {
-      enc.startComputePass(*encoder_argbuf_size.get());
+      enc.startComputePass(*encoder_argbuf_size);
     });
 
     cmdbuf_state = CommandBufferState::ComputeEncoderActive;
@@ -5467,6 +5537,12 @@ public:
         cmd.dsso = state->GetDepthStencilState(encoder->dsv_planar_flags);
         cmd.stencil_ref = stencil_ref;
       });
+    } else if (dirty_state.any(DirtyState::StencilRef) && !dirty_state.any(DirtyState::BlendFactorAndStencilRef)) {
+      EmitST([stencil_ref = state_.OutputMerger.StencilRef](ArgumentEncodingContext &enc) {
+        auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setstencilref>();
+        cmd.type = WMTRenderCommandSetStencilRef;
+        cmd.stencil_ref = stencil_ref;
+      });
     }
     if (dirty_state.any(DirtyState::RasterizerState)) {
       IMTLD3D11RasterizerState *state =
@@ -5748,6 +5824,7 @@ public:
     DepthStencilState,
     RasterizerState,
     BlendFactorAndStencilRef,
+    StencilRef,
     Viewport,
     Scissors,
   };
@@ -6032,7 +6109,8 @@ public:
       context_flag(context_flag),
       cmdlist_pool(pPool),
       staging_allocator({pDevice->GetMTLDevice(), WMTResourceOptionCPUCacheModeWriteCombined |
-                                       WMTResourceHazardTrackingModeUntracked | WMTResourceStorageModeManaged, false
+                                       WMTResourceHazardTrackingModeUntracked |
+                                       (pDevice->GetMTLDevice().hasUnifiedMemory() ? WMTResourceStorageModeShared : WMTResourceStorageModeManaged), false
       }),
       cpu_command_allocator({}) {};
 
@@ -6105,10 +6183,10 @@ public:
     return moveonly_list<T>((T *)allocate_cpu_heap(sizeof(T) * n, alignof(T)), n);
   }
 
-  std::tuple<WMT::Buffer, uint64_t>
+  std::tuple<WMT::Buffer, uint64_t, void *>
   AllocateStagingBuffer(size_t size, size_t alignment) {
     auto [block, offset] = staging_allocator.allocate(1, 0, size, alignment);
-    return {block.buffer, offset};
+    return {block.buffer, offset, block.mapped_address ? ptr_add(block.mapped_address, offset) : nullptr};
   }
 
   void *

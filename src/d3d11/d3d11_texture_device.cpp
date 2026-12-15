@@ -527,7 +527,12 @@ HRESULT CreateDeviceTextureInternal(MTLD3D11Device *pDevice,
 #endif /* _WIN32 */
 
   Flags<TextureAllocationFlag> flags;
-  flags.set(finalDesc.CPUAccessFlags ? TextureAllocationFlag::GpuManaged : TextureAllocationFlag::GpuPrivate);
+  if (finalDesc.CPUAccessFlags) {
+    if (!pDevice->GetMTLDevice().hasUnifiedMemory())
+      flags.set(TextureAllocationFlag::GpuManaged);
+  } else {
+    flags.set(TextureAllocationFlag::GpuPrivate);
+  }
   if (!(finalDesc.BindFlags & (D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_RENDER_TARGET | D3D11_BIND_DEPTH_STENCIL)))
     flags.set(TextureAllocationFlag::ShaderReadonly);
   if (finalDesc.Usage == D3D11_USAGE_IMMUTABLE)

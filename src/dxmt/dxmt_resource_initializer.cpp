@@ -44,7 +44,8 @@ namespace dxmt {
 #define ALLOC_GPU(buffer, size)                                                                                        \
   WMT::Buffer buffer;                                                                                                  \
   size_t buffer##_offset;                                                                                              \
-  if (!(buffer = allocateGpuHeap(size, buffer##_offset))) {                                                            \
+  void *buffer##_mapped = nullptr;                                                                                     \
+  if (!(buffer = allocateGpuHeap(size, buffer##_offset, buffer##_mapped))) {                                           \
     flushInternal();                                                                                                   \
     continue;                                                                                                          \
   }
@@ -65,7 +66,10 @@ namespace dxmt {
 ResourceInitializer::ResourceInitializer(WMT::Device device) :
     device_(device),
     gpu_command_heap_allocator(StagingBufferBlockAllocator(
-        device, WMTResourceStorageModeManaged | WMTResourceHazardTrackingModeUntracked, false
+        device,
+        (device.hasUnifiedMemory() ? WMTResourceStorageModeShared : WMTResourceStorageModeManaged) |
+            WMTResourceHazardTrackingModeUntracked,
+        false
     )) {
   upload_queue_ = device.newCommandQueue(kResourceInitializerChunks);
   upload_queue_event_ = device.newSharedEvent();
@@ -265,7 +269,10 @@ ResourceInitializer::initWithCompressedData(
     ALLOC_BLIT(wmtcmd_blit_copy_from_buffer_to_texture, copy);
     ALLOC_GPU(temp, total_bytes_needed);
 
-    temp.updateContents(temp_offset, scratch.get(), total_bytes_needed);
+    if (temp_mapped)
+      std::memcpy(temp_mapped, scratch.get(), total_bytes_needed);
+    else
+      temp.updateContents(temp_offset, scratch.get(), total_bytes_needed);
 
     copy->type = WMTBlitCommandCopyFromBufferToTexture;
     copy->src = temp;
@@ -316,7 +323,10 @@ ResourceInitializer::initWithData(
         ExpandRGB32ToRGBA32(
             scratch.get(), ptr_add(data, depth * src_depth_pitch), width_sub, height_sub, src_row_pitch, is_float
         );
-        temp.updateContents(temp_offset + depth * bytes_per_image_needed, scratch.get(), bytes_per_image_needed);
+        if (temp_mapped)
+          std::memcpy(ptr_add(temp_mapped, depth * bytes_per_image_needed), scratch.get(), bytes_per_image_needed);
+        else
+          temp.updateContents(temp_offset + depth * bytes_per_image_needed, scratch.get(), bytes_per_image_needed);
       }
 
       copy->type = WMTBlitCommandCopyFromBufferToTexture;
@@ -380,16 +390,22 @@ ResourceInitializer::initWithData(
     for (auto depth = 0u; depth < depth_sub; depth++) {
       if (bytes_per_row_increment != bytes_per_row_needed) {
         for (auto row = 0u; row < (align(height_sub, block_size) / block_size); row++) {
-          auto offset = temp_offset + depth * bytes_per_image_needed + row * bytes_per_row_needed;
+          auto rel_offset = depth * bytes_per_image_needed + row * bytes_per_row_needed;
           auto length = bytes_per_row_valid;
           auto src_data = ptr_add(data, depth * bytes_per_image_increment + row * bytes_per_row_increment);
-          temp.updateContents(offset, src_data, length);
+          if (temp_mapped)
+            std::memcpy(ptr_add(temp_mapped, rel_offset), src_data, length);
+          else
+            temp.updateContents(temp_offset + rel_offset, src_data, length);
         }
       } else {
-        auto offset = temp_offset + depth * bytes_per_image_needed;
+        auto rel_offset = depth * bytes_per_image_needed;
         auto length = bytes_per_image_valid;
         auto src_data = ptr_add(data, depth * bytes_per_image_increment);
-        temp.updateContents(offset, src_data, length);
+        if (temp_mapped)
+          std::memcpy(ptr_add(temp_mapped, rel_offset), src_data, length);
+        else
+          temp.updateContents(temp_offset + rel_offset, src_data, length);
       }
     }
 
@@ -439,13 +455,23 @@ ResourceInitializer::initDepthStencilWithData(
           uint32_t packed = *(const uint32_t *)((const char *)src_data + x * 4);
           float depth_val = (float)(packed & 0xFFFFFF) / (float)(0xFFFFFF);
           uint8_t stencil_val = (uint8_t)(packed >> 24);
-          depth_buf.updateContents(depth_buf_offset + row * depth_bytes_per_row + x * 4, &depth_val, 4);
-          stencil_buf.updateContents(stencil_buf_offset + row * stencil_bytes_per_row + x, &stencil_val, 1);
+          if (depth_buf_mapped && stencil_buf_mapped) {
+            std::memcpy(ptr_add(depth_buf_mapped, row * depth_bytes_per_row + x * 4), &depth_val, 4);
+            ((uint8_t *)stencil_buf_mapped)[row * stencil_bytes_per_row + x] = stencil_val;
+          } else {
+            depth_buf.updateContents(depth_buf_offset + row * depth_bytes_per_row + x * 4, &depth_val, 4);
+            stencil_buf.updateContents(stencil_buf_offset + row * stencil_bytes_per_row + x, &stencil_val, 1);
+          }
         }
       } else {
         for (auto x = 0u; x < width_sub; x++) {
-          depth_buf.updateContents(depth_buf_offset + row * depth_bytes_per_row + x * 4, (const char *)src_data + x * 8, 4);
-          stencil_buf.updateContents(stencil_buf_offset + row * stencil_bytes_per_row + x, (const uint8_t *)src_data + x * 8 + 4, 1);
+          if (depth_buf_mapped && stencil_buf_mapped) {
+            std::memcpy(ptr_add(depth_buf_mapped, row * depth_bytes_per_row + x * 4), (const char *)src_data + x * 8, 4);
+            ((uint8_t *)stencil_buf_mapped)[row * stencil_bytes_per_row + x] = *((const uint8_t *)src_data + x * 8 + 4);
+          } else {
+            depth_buf.updateContents(depth_buf_offset + row * depth_bytes_per_row + x * 4, (const char *)src_data + x * 8, 4);
+            stencil_buf.updateContents(stencil_buf_offset + row * stencil_bytes_per_row + x, (const uint8_t *)src_data + x * 8 + 4, 1);
+          }
         }
       }
     }
@@ -543,11 +569,12 @@ ResourceInitializer::encode(WMT::CommandBuffer cmdbuf) {
 }
 
 WMT::Buffer
-ResourceInitializer::allocateGpuHeap(size_t size, size_t &offset) {
+ResourceInitializer::allocateGpuHeap(size_t size, size_t &offset, void *&mapped) {
   auto [block, offset_] = gpu_command_heap_allocator.allocate(
       current_seq_id_, cached_coherent_seq_id, size, kResourceInitializerGpuUploadHeapAlignment
   );
   offset = offset_;
+  mapped = block.mapped_address ? ptr_add(block.mapped_address, offset_) : nullptr;
   return block.buffer;
 }
 

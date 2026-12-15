@@ -42,7 +42,7 @@ CommandQueue::CommandQueue(WMT::Device device) :
     event_listener_thread([this]() { SharedEventListener_start(this->shared_event_listener); }),
     staging_allocator({
         device, WMTResourceOptionCPUCacheModeWriteCombined | WMTResourceHazardTrackingModeUntracked |
-                    WMTResourceStorageModeManaged, false
+                    (device.hasUnifiedMemory() ? WMTResourceStorageModeShared : WMTResourceStorageModeManaged), false
     }),
     copy_temp_allocator({device, WMTResourceHazardTrackingModeUntracked | WMTResourceStorageModePrivate}),
     argbuf_allocator({
@@ -54,7 +54,8 @@ CommandQueue::CommandQueue(WMT::Device device) :
     cmd_library(device),
     argument_encoding_ctx(*this, device, cmd_library),
     initializer(device),
-    counter_pool(device) {
+    counter_pool(device),
+    visibility_pool(device) {
   for (unsigned i = 0; i < kCommandChunkCount; i++) {
     auto &chunk = chunks[i];
     chunk.queue = this;

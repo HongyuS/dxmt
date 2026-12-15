@@ -42,6 +42,7 @@ enum class BufferAllocationFlag : uint32_t {
   SuballocateFromOnePage = 5,
   CpuPlaced = 6,
   AllocatedOnHeap = 7,
+  ShaderWritable = 8,
 };
 
 struct BufferViewKey {

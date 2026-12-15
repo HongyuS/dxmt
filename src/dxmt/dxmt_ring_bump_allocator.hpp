@@ -92,11 +92,12 @@ public:
   class Block {
   public:
     WMT::Reference<WMT::Buffer> buffer;
-    uint64_t gpu_address;
-    void *mapped_address;
+    uint64_t gpu_address = 0;
+    void *mapped_address = nullptr;
+    bool owns_mapped_memory = false;
 
     ~Block() {
-      if (mapped_address) {
+      if (owns_mapped_memory && mapped_address) {
         free(mapped_address);
         mapped_address = nullptr;
       }
@@ -109,20 +110,29 @@ public:
       buffer = std::move(move.buffer);
       gpu_address = move.gpu_address;
       mapped_address = move.mapped_address;
+      owns_mapped_memory = move.owns_mapped_memory;
       move.mapped_address = nullptr;
+      move.owns_mapped_memory = false;
     };
   };
 
   Block
   allocate(size_t block_size) {
     Block block{};
-    block.mapped_address = placed_buffer_ ? malloc(block_size) : nullptr;
+    void *placed = placed_buffer_ ? malloc(block_size) : nullptr;
     WMTBufferInfo info;
     info.options = buffer_info_;
-    info.memory.set(block.mapped_address);
+    info.memory.set(placed);
     info.length = block_size;
     block.buffer = device_.newBuffer(info);
     block.gpu_address = info.gpu_address;
+    if (placed) {
+      block.mapped_address = placed;
+      block.owns_mapped_memory = true;
+    } else if ((buffer_info_ & WMTResourceStorageModeManaged) == 0) {
+      block.mapped_address = info.memory.get_accessible_or_null();
+      block.owns_mapped_memory = false;
+    }
     return block;
   };
 

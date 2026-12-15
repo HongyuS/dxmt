@@ -149,7 +149,8 @@ HRESULT CreateDynamicTextureInternal(MTLD3D11Device *pDevice,
 
   auto texture = Rc<Texture>(new Texture(info, pDevice->GetMTLDevice()));
   Flags<TextureAllocationFlag> flags;
-  flags.set(TextureAllocationFlag::GpuManaged);
+  if (!pDevice->GetMTLDevice().hasUnifiedMemory())
+    flags.set(TextureAllocationFlag::GpuManaged);
   flags.set(TextureAllocationFlag::ShaderReadonly);
   if (pInitialData) {
     auto default_allocation = texture->allocate(flags);

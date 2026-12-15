@@ -542,6 +542,10 @@ public:
       const MTL_SHADER_REFLECTION *reflection, const MTL_SM50_SHADER_ARGUMENT *arguments,
       uint64_t argument_buffer_offset
   );
+  template <PipelineStage stage>
+  void trackUAVBarriers(
+      const MTL_SHADER_REFLECTION *reflection, const MTL_SM50_SHADER_ARGUMENT *arguments
+  );
   template <PipelineKind kind> void encodeStreamOutputBuffers(uint64_t offset);
 
   void retainAllocation(Allocation* allocation);

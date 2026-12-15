@@ -48,7 +48,7 @@ ImmediateContextBase::AllocateCommandData(size_t n) {
 }
 
 template <>
-std::tuple<WMT::Buffer, uint64_t>
+std::tuple<WMT::Buffer, uint64_t, void *>
 ImmediateContextBase::AllocateStagingBuffer(size_t size, size_t alignment) {
   return ctx_state.cmd_queue.AllocateStagingBuffer(size, alignment);
 }
@@ -416,10 +416,9 @@ public:
     case D3D11_QUERY_OCCLUSION:
     case D3D11_QUERY_OCCLUSION_PREDICATE: {
       if (auto query = static_cast<MTLD3D11OcclusionQuery *>(pAsync)->End())
-        EmitST([query = Rc(query)](ArgumentEncodingContext &enc) mutable {
+        EmitOP([query = Rc(query)](ArgumentEncodingContext &enc) mutable {
           enc.endVisibilityResultQuery(std::move(query));
         });
-      promote_flush = true;
       break;
     }
     case D3D11_QUERY_PIPELINE_STATISTICS: {
@@ -634,7 +633,7 @@ public:
     std::lock_guard<d3d11_device_mutex> lock(mutex);
     auto fence = static_cast<MTLD3D11Fence *>(pFence);
 
-    InvalidateCurrentPass();
+    InvalidateCurrentPass(true);
     EmitOP([event = fence->event, Value](ArgumentEncodingContext &enc) mutable {
       enc.signalEvent(std::move(event), Value);
     });

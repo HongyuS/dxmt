@@ -70,7 +70,8 @@ CounterPool::CounterPool(WMT::Device device) : device_(device) {
 std::unique_ptr<CounterSet>
 CounterPool::allocateCounterSet() {
   Flags<BufferAllocationFlag> flags;
-  flags.set(BufferAllocationFlag::GpuManaged);
+  if (!device_.hasUnifiedMemory())
+    flags.set(BufferAllocationFlag::GpuManaged);
   flags.set(BufferAllocationFlag::NoTracking);
   return std::make_unique<CounterSet>(device_, buffer_->allocate(flags));
 }

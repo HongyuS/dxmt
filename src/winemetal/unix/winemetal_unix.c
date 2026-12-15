@@ -201,13 +201,15 @@ _MTLCommandBuffer_encodeSignalEvent(void *obj) {
  * visibility, no explicit didModifyRange: flush.
  */
 static MTLResourceOptions
-to_metal_resource_options(uint64_t options) {
+to_metal_resource_options(id<MTLDevice> device, uint64_t options) {
+  if ((options & MTLResourceStorageModeMask) == WMTResourceStorageModeManaged) {
 #if !TARGET_OS_OSX
-  /* Spelled with the WMT constants: MTLResourceStorageModeManaged is itself
-   * API_UNAVAILABLE(ios) and cannot be named here. */
-  if ((options & MTLResourceStorageModeMask) == WMTResourceStorageModeManaged)
     options = (options & ~(uint64_t)MTLResourceStorageModeMask) | WMTResourceStorageModeShared;
+#else
+    if ([device hasUnifiedMemory])
+      options = (options & ~(uint64_t)MTLResourceStorageModeMask) | WMTResourceStorageModeShared;
 #endif
+  }
   return (MTLResourceOptions)options;
 }
 
@@ -220,10 +222,10 @@ _MTLDevice_newBuffer(void *obj) {
   if (info->memory.ptr) {
     buffer = [device newBufferWithBytesNoCopy:info->memory.ptr
                                        length:info->length
-                                      options:to_metal_resource_options(info->options)
+                                      options:to_metal_resource_options(device, info->options)
                                   deallocator:NULL];
   } else {
-    buffer = [device newBufferWithLength:info->length options:to_metal_resource_options(info->options)];
+    buffer = [device newBufferWithLength:info->length options:to_metal_resource_options(device, info->options)];
     info->memory.ptr = [buffer storageMode] == MTLStorageModePrivate ? NULL : [buffer contents];
   }
   params->ret = (obj_handle_t)buffer;
@@ -244,7 +246,7 @@ _MTLDevice_newBufferMapped(void *obj) {
   uint64_t length = info->length;
   id<MTLBuffer> buffer = [device newBufferWithBytesNoCopy:memory
                                                    length:length
-                                                  options:to_metal_resource_options(info->options)
+                                                  options:to_metal_resource_options(device, info->options)
                                               deallocator:^(void *ptr, NSUInteger len) {
                                                 munmap(ptr, len);
                                               }];
@@ -324,7 +326,7 @@ MTLPixelFormat to_metal_pixel_format(enum WMTPixelFormat format) {
 }
 
 void
-fill_texture_descriptor(MTLTextureDescriptor *desc, struct WMTTextureInfo *info) {
+fill_texture_descriptor(id<MTLDevice> device, MTLTextureDescriptor *desc, struct WMTTextureInfo *info) {
   desc.textureType = (MTLTextureType)info->type;
   desc.pixelFormat = to_metal_pixel_format(info->pixel_format);
   desc.width = info->width;
@@ -334,7 +336,7 @@ fill_texture_descriptor(MTLTextureDescriptor *desc, struct WMTTextureInfo *info)
   desc.mipmapLevelCount = info->mipmap_level_count;
   desc.sampleCount = info->sample_count;
   desc.usage = (MTLTextureUsage)info->usage;
-  desc.resourceOptions = to_metal_resource_options(info->options);
+  desc.resourceOptions = to_metal_resource_options(device, info->options);
 };
 
 void
@@ -358,7 +360,7 @@ _MTLDevice_newTexture(void *obj) {
   id<MTLDevice> device = (id<MTLDevice>)params->device;
   struct WMTTextureInfo *info = params->info.ptr;
   MTLTextureDescriptor *desc = [[MTLTextureDescriptor alloc] init];
-  fill_texture_descriptor(desc, info);
+  fill_texture_descriptor(device, desc, info);
 
   id<MTLTexture> ret = [device newTextureWithDescriptor:desc];
   params->ret = (obj_handle_t)ret;
@@ -375,7 +377,7 @@ _MTLBuffer_newTexture(void *obj) {
   id<MTLBuffer> buffer = (id<MTLBuffer>)params->buffer;
   struct WMTTextureInfo *info = params->info.ptr;
   MTLTextureDescriptor *desc = [[MTLTextureDescriptor alloc] init];
-  fill_texture_descriptor(desc, info);
+  fill_texture_descriptor([buffer device], desc, info);
 
   id<MTLTexture> ret = [buffer newTextureWithDescriptor:desc offset:params->offset bytesPerRow:params->bytes_per_row];
   params->ret = (obj_handle_t)ret;
@@ -504,40 +506,47 @@ _MTLCommandBuffer_renderCommandEncoder(void *obj) {
   struct WMTRenderPassInfo *info = (struct WMTRenderPassInfo *)params->arg;
   MTLRenderPassDescriptor *descriptor = [[MTLRenderPassDescriptor alloc] init];
   for (unsigned i = 0; i < 8; i++) {
-    descriptor.colorAttachments[i].clearColor = MTLClearColorMake(
+    if (!info->colors[i].texture)
+      continue;
+    MTLRenderPassColorAttachmentDescriptor *att = descriptor.colorAttachments[i];
+    att.clearColor = MTLClearColorMake(
         info->colors[i].clear_color.r, info->colors[i].clear_color.g, info->colors[i].clear_color.b,
         info->colors[i].clear_color.a
     );
-    descriptor.colorAttachments[i].level = info->colors[i].level;
-    descriptor.colorAttachments[i].slice = info->colors[i].slice;
-    descriptor.colorAttachments[i].depthPlane = info->colors[i].depth_plane;
-    descriptor.colorAttachments[i].texture = (id<MTLTexture>)info->colors[i].texture;
-    descriptor.colorAttachments[i].loadAction = (MTLLoadAction)info->colors[i].load_action;
-    descriptor.colorAttachments[i].storeAction = (MTLStoreAction)info->colors[i].store_action;
-    descriptor.colorAttachments[i].resolveTexture = (id<MTLTexture>)info->colors[i].resolve_texture;
-    descriptor.colorAttachments[i].resolveLevel = info->colors[i].resolve_level;
-    descriptor.colorAttachments[i].resolveSlice = info->colors[i].resolve_slice;
-    descriptor.colorAttachments[i].resolveDepthPlane = info->colors[i].resolve_depth_plane;
+    att.level = info->colors[i].level;
+    att.slice = info->colors[i].slice;
+    att.depthPlane = info->colors[i].depth_plane;
+    att.texture = (id<MTLTexture>)info->colors[i].texture;
+    att.loadAction = (MTLLoadAction)info->colors[i].load_action;
+    att.storeAction = (MTLStoreAction)info->colors[i].store_action;
+    if (info->colors[i].resolve_texture) {
+      att.resolveTexture = (id<MTLTexture>)info->colors[i].resolve_texture;
+      att.resolveLevel = info->colors[i].resolve_level;
+      att.resolveSlice = info->colors[i].resolve_slice;
+      att.resolveDepthPlane = info->colors[i].resolve_depth_plane;
+    }
   }
 
   if (info->depth.texture) {
-    descriptor.depthAttachment.clearDepth = info->depth.clear_depth;
-    descriptor.depthAttachment.depthPlane = info->depth.depth_plane;
-    descriptor.depthAttachment.level = info->depth.level;
-    descriptor.depthAttachment.slice = info->depth.slice;
-    descriptor.depthAttachment.texture = (id<MTLTexture>)info->depth.texture;
-    descriptor.depthAttachment.loadAction = (MTLLoadAction)info->depth.load_action;
-    descriptor.depthAttachment.storeAction = (MTLStoreAction)info->depth.store_action;
+    MTLRenderPassDepthAttachmentDescriptor *depth = descriptor.depthAttachment;
+    depth.clearDepth = info->depth.clear_depth;
+    depth.depthPlane = info->depth.depth_plane;
+    depth.level = info->depth.level;
+    depth.slice = info->depth.slice;
+    depth.texture = (id<MTLTexture>)info->depth.texture;
+    depth.loadAction = (MTLLoadAction)info->depth.load_action;
+    depth.storeAction = (MTLStoreAction)info->depth.store_action;
   }
 
   if (info->stencil.texture) {
-    descriptor.stencilAttachment.clearStencil = info->stencil.clear_stencil;
-    descriptor.stencilAttachment.depthPlane = info->stencil.depth_plane;
-    descriptor.stencilAttachment.level = info->stencil.level;
-    descriptor.stencilAttachment.slice = info->stencil.slice;
-    descriptor.stencilAttachment.texture = (id<MTLTexture>)info->stencil.texture;
-    descriptor.stencilAttachment.loadAction = (MTLLoadAction)info->stencil.load_action;
-    descriptor.stencilAttachment.storeAction = (MTLStoreAction)info->stencil.store_action;
+    MTLRenderPassStencilAttachmentDescriptor *stencil = descriptor.stencilAttachment;
+    stencil.clearStencil = info->stencil.clear_stencil;
+    stencil.depthPlane = info->stencil.depth_plane;
+    stencil.level = info->stencil.level;
+    stencil.slice = info->stencil.slice;
+    stencil.texture = (id<MTLTexture>)info->stencil.texture;
+    stencil.loadAction = (MTLLoadAction)info->stencil.load_action;
+    stencil.storeAction = (MTLStoreAction)info->stencil.store_action;
   }
 
   descriptor.defaultRasterSampleCount = info->default_raster_sample_count;
@@ -2975,7 +2984,7 @@ _MTLDevice_newSharedTexture(void *obj) {
     [handle release];
   } else {
     MTLTextureDescriptor *desc = [[MTLTextureDescriptor alloc] init];
-    fill_texture_descriptor(desc, info);
+    fill_texture_descriptor(device, desc, info);
     id<MTLTexture> ret = [device newSharedTextureWithDescriptor:desc];
     MTLSharedTextureHandle *handle = [ret newSharedTextureHandle];
     params->ret = (obj_handle_t)ret;
@@ -3290,7 +3299,7 @@ _MTLDevice_newHeap(void *obj) {
   id<MTLDevice> device = (id<MTLDevice>)params->device;
   struct WMTHeapInfo const *info = params->info.ptr;
   MTLHeapDescriptor *desc = [[MTLHeapDescriptor alloc] init];
-  desc.resourceOptions = (MTLResourceOptions)info->options;
+  desc.resourceOptions = to_metal_resource_options(device, info->options);
   desc.sparsePageSize = (MTLSparsePageSize)info->sparse_page_size;
   desc.type = (MTLHeapType)info->type;
   desc.size = info->size;
@@ -3306,7 +3315,7 @@ _MTLDevice_heapBufferSizeAndAlign(void *obj) {
   struct unixcall_mtldevice_heapbuffersizeandalign *params = obj;
   id<MTLDevice> device = (id<MTLDevice>)params->device;
   MTLSizeAndAlign ret =
-      [device heapBufferSizeAndAlignWithLength:params->length options:(MTLResourceOptions)params->options];
+      [device heapBufferSizeAndAlignWithLength:params->length options:to_metal_resource_options(device, params->options)];
   params->ret_size = ret.size;
   params->ret_align = ret.align;
   return STATUS_SUCCESS;
@@ -3318,7 +3327,7 @@ _MTLDevice_heapTextureSizeAndAlign(void *obj) {
   id<MTLDevice> device = (id<MTLDevice>)params->device;
   struct WMTTextureInfo *info = params->info.ptr;
   MTLTextureDescriptor *desc = [[MTLTextureDescriptor alloc] init];
-  fill_texture_descriptor(desc, info);
+  fill_texture_descriptor(device, desc, info);
   MTLSizeAndAlign ret = [device heapTextureSizeAndAlignWithDescriptor:desc];
   params->ret_size = ret.size;
   params->ret_align = ret.align;
@@ -3331,12 +3340,13 @@ _MTLHeap_newBuffer(void *obj) {
   struct unixcall_mtlheap_newbuffer *params = obj;
   id<MTLHeap> heap = (id<MTLHeap>)params->heap;
   struct WMTBufferInfo *info = params->info.ptr;
+  MTLResourceOptions options = to_metal_resource_options([heap device], info->options);
   id<MTLBuffer> buffer;
   if (~params->offset == 0)
-    buffer = [heap newBufferWithLength:info->length options:(enum MTLResourceOptions)info->options];
+    buffer = [heap newBufferWithLength:info->length options:options];
   else
     buffer =
-        [heap newBufferWithLength:info->length options:(enum MTLResourceOptions)info->options offset:params->offset];
+        [heap newBufferWithLength:info->length options:options offset:params->offset];
   info->memory.ptr = [heap storageMode] == MTLStorageModePrivate ? NULL : [buffer contents];
 
   params->ret = (obj_handle_t)buffer;
@@ -3350,7 +3360,7 @@ _MTLHeap_newTexture(void *obj) {
   id<MTLHeap> heap = (id<MTLHeap>)params->heap;
   struct WMTTextureInfo *info = params->info.ptr;
   MTLTextureDescriptor *desc = [[MTLTextureDescriptor alloc] init];
-  fill_texture_descriptor(desc, info);
+  fill_texture_descriptor([heap device], desc, info);
 
   id<MTLTexture> ret;
   if (~params->offset == 0)

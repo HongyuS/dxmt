@@ -477,6 +477,55 @@ ArgumentEncodingContext::encodeShaderResources(
   }
 }
 
+template void ArgumentEncodingContext::trackUAVBarriers<PipelineStage::Vertex>(
+    const MTL_SHADER_REFLECTION *reflection, const MTL_SM50_SHADER_ARGUMENT *arguments
+);
+template void ArgumentEncodingContext::trackUAVBarriers<PipelineStage::Pixel>(
+    const MTL_SHADER_REFLECTION *reflection, const MTL_SM50_SHADER_ARGUMENT *arguments
+);
+template void ArgumentEncodingContext::trackUAVBarriers<PipelineStage::Hull>(
+    const MTL_SHADER_REFLECTION *reflection, const MTL_SM50_SHADER_ARGUMENT *arguments
+);
+template void ArgumentEncodingContext::trackUAVBarriers<PipelineStage::Domain>(
+    const MTL_SHADER_REFLECTION *reflection, const MTL_SM50_SHADER_ARGUMENT *arguments
+);
+template void ArgumentEncodingContext::trackUAVBarriers<PipelineStage::Geometry>(
+    const MTL_SHADER_REFLECTION *reflection, const MTL_SM50_SHADER_ARGUMENT *arguments
+);
+template void ArgumentEncodingContext::trackUAVBarriers<PipelineStage::Compute>(
+    const MTL_SHADER_REFLECTION *reflection, const MTL_SM50_SHADER_ARGUMENT *arguments
+);
+
+template <PipelineStage stage>
+void
+ArgumentEncodingContext::trackUAVBarriers(
+    const MTL_SHADER_REFLECTION *reflection, const MTL_SM50_SHADER_ARGUMENT *arguments
+) {
+  auto BindingCount = reflection->NumArguments;
+  auto &UAVBindingSet = stage == PipelineStage::Compute ? cs_uav_ : om_uav_;
+
+  for (unsigned i = 0; i < BindingCount; i++) {
+    auto &arg = arguments[i];
+    if (arg.Type != SM50BindingType::UAV)
+      continue;
+    int access_flags = ((arg.Flags >> 10) & 3) | ResourceAccess::UAV;
+    if (!(access_flags & ResourceAccess::Write))
+      continue;
+    auto &uav = UAVBindingSet[arg.SM50BindingSlot];
+    if (arg.Flags & MTL_SM50_SHADER_ARGUMENT_BUFFER) {
+      if (uav.buffer.ptr()) {
+        access<stage>(uav.buffer, uav.slice.byteOffset, uav.slice.byteLength, access_flags);
+      }
+    } else if (arg.Flags & MTL_SM50_SHADER_ARGUMENT_TEXTURE) {
+      if (uav.buffer.ptr()) {
+        access<stage>(uav.buffer, uav.viewId, access_flags);
+      } else if (uav.texture.ptr()) {
+        access<stage>(uav.texture, uav.viewId, access_flags);
+      }
+    }
+  }
+}
+
 CounterAllocation *
 ArgumentEncodingContext::getCounterAllocation(Rc<Counter> const &counter) {
   return queue_.counter_pool.getCurrentAllocation(counter);
@@ -933,7 +982,7 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
 
   if (visibility_count || has_ending_visibility_query) {
     readbacks.visibility = std::make_unique<VisibilityResultReadback>(
-        device_, seqId, visibility_count, pending_queries_
+        queue_.visibility_pool, seqId, visibility_count, pending_queries_
     );
   }
 

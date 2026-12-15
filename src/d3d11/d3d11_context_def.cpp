@@ -50,7 +50,7 @@ DeferredContextBase::AllocateCommandData(size_t n) {
 }
 
 template <>
-std::tuple<WMT::Buffer, uint64_t>
+std::tuple<WMT::Buffer, uint64_t, void *>
 DeferredContextBase::AllocateStagingBuffer(size_t size, size_t alignment) {
   return ctx_state.current_cmdlist->AllocateStagingBuffer(size, alignment);
 }
@@ -385,7 +385,6 @@ public:
         WARN("DeferredContext: An occclusion query End() is called without corresponding Begin()");
         return;
       }
-      promote_flush = true;
       EmitST([query_id = building_query->second.second](ArgumentEncodingContext &enc) mutable {
         enc.endVisibilityResultQuery(enc.currentDeferredVisibilityQuery(query_id));
       });

@@ -51,9 +51,12 @@ struct TextureViewDescriptor {
 };
 
 struct TextureViewKey {
+  static constexpr uint32_t kArrayTypeMask = 0b0101001010u;
+
   union {
     struct {
-      uint64_t index       : 28;
+      uint64_t index       : 27;
+      uint64_t is_array    : 1;
       uint64_t mip_count   : 4;
       uint64_t mip_start   : 4;
       uint64_t array_start : 12;
@@ -72,6 +75,7 @@ struct TextureViewKey {
     mip_end = descriptor.firstMiplevel + descriptor.miplevelCount;
     array_end = descriptor.firstArraySlice + descriptor.arraySize;
     mip_count = total_mip_count;
+    this->is_array = bool((1u << uint32_t(descriptor.type)) & kArrayTypeMask);
     this->index = index;
   }
   TextureViewKey(uint64_t impl) {
@@ -289,7 +293,13 @@ public:
   TextureView &view(TextureViewKey key);
   TextureView &view(TextureViewKey key, TextureAllocation *allocation);
 
-  TextureViewKey checkViewUseArray(TextureViewKey key, bool isArray);
+  TextureViewKey
+  checkViewUseArray(TextureViewKey key, bool isArray) {
+    if (likely(bool(key.is_array) == isArray))
+      return key;
+    return checkViewUseArraySlow(key, isArray);
+  }
+  TextureViewKey checkViewUseArraySlow(TextureViewKey key, bool isArray);
   TextureViewKey checkViewUseFormat(TextureViewKey key, WMTPixelFormat format);
 
   Rc<TextureAllocation> rename(Rc<TextureAllocation> &&newAllocation);
