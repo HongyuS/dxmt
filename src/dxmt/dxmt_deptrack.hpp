@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstring>
 #include "util_bit.hpp"
+#include "util_likely.hpp"
 
 namespace dxmt {
 
@@ -13,13 +14,14 @@ constexpr int Write = 1 << 1;
 constexpr int ReadWrite = Read | Write;
 constexpr int UAV = 1 << 2;
 constexpr int All = ReadWrite | UAV;
+constexpr int Attachment = 1 << 3;
 }; // namespace ResourceAccess
 
 constexpr auto kLog2Lane = 6ull;
 constexpr auto kLane = 1 << kLog2Lane;
 constexpr auto kLaneMask = kLane - 1;
 constexpr auto kAllLaneMask = ~0ull >> (64 /* uint64_t */ - kLane);
-constexpr auto kParity = 4; // can also use 3, although power of 2 is nice
+constexpr auto kParity = 16; // power of 2, supports 1024 encoder IDs in flight without queue barrier
 constexpr auto kParityLane = kParity * kLane;
 
 static_assert(kLog2Lane <= 6);
@@ -201,57 +203,70 @@ private:
 template <size_t Sz = kLane, size_t Forward = 1> class TrackingSet {
 public:
   TrackingSet() {
-    cursor = 0;
     clear();
   };
 
   bool
   add(EncoderId id) {
-    assert(storage_[cursor] <= id);
-    if (storage_[cursor] == id)
-      return false;
-    {
-      cursor++;
-      cursor = cursor % Sz;
+    if (count_ > 0) {
+      assert(storage_[cursor_] <= id);
+      if (storage_[cursor_] == id)
+        return false;
+      cursor_ = (cursor_ + 1) % Sz;
+      if (count_ == Sz) {
+        if (storage_[cursor_] > overflow_id_)
+          overflow_id_ = storage_[cursor_];
+      } else {
+        count_++;
+      }
+    } else {
+      cursor_ = 0;
+      count_ = 1;
     }
-    storage_[cursor] = id;
+    storage_[cursor_] = id;
     return true;
   };
 
   bool
-  isLastAccess(EncoderId id) {
-    return storage_[cursor] == id;
+  isLastAccess(EncoderId id) const {
+    return count_ > 0 && storage_[cursor_] == id;
   }
 
   void
   clear() {
-    storage_[cursor] = 0;
+    cursor_ = 0;
+    count_ = 0;
+    overflow_id_ = 0;
   };
+
+  EncoderId
+  overflowId() const {
+    return overflow_id_;
+  }
 
   template <typename Fn>
   size_t
-  enumerate(EncoderId id_before, Fn &&fn) {
+  enumerate(EncoderId id_before, EncoderId synced_id, Fn &&fn) const {
     size_t count = 0;
-    assert(id_before > Sz);
-    for (size_t i = 0; i < Sz; i++) {
-      auto c = storage_[(cursor + Sz - i) % Sz];
+    for (uint32_t i = 0; i < count_; i++) {
+      auto c = storage_[(cursor_ + Sz - i) % Sz];
+      if (c <= synced_id)
+        break;
       if (c >= id_before) {
         assert(c - id_before <= Forward);
         continue;
       }
-      if (c > (id_before - Sz)) {
-        fn(c);
-        count++;
-        continue;
-      }
-      break;
+      fn(c);
+      count++;
     }
     return count;
   }
 
 private:
-  EncoderId storage_[Sz + Forward];
-  uint32_t cursor;
+  EncoderId storage_[Sz];
+  uint32_t cursor_ = 0;
+  uint32_t count_ = 0;
+  EncoderId overflow_id_ = 0;
 };
 
 constexpr auto kBarrierTypeRW = 1 << 0;
@@ -267,15 +282,60 @@ struct EncoderBarrierState {
 
 class GenericAccessTracker {
 public:
-  void accessShared(EncoderId id, FenceSet &wait_fences, EncoderBarrierState &barrier_state);
-  void accessExclusive(EncoderId id, FenceSet &wait_fences, EncoderBarrierState &barrier_state, bool uav);
+  void
+  accessShared(
+      EncoderId id, FenceSet &wait_fences, EncoderBarrierState &barrier_state,
+      EncoderId synced_id, bool &needs_barrier
+  ) {
+    if (likely(exclusive_ < id && shared_.isLastAccess(id)))
+      return;
+    accessSharedSlow(id, wait_fences, barrier_state, synced_id, needs_barrier);
+  }
+  void accessExclusive(
+      EncoderId id, FenceSet &wait_fences, EncoderBarrierState &barrier_state, bool uav,
+      EncoderId synced_id, bool &needs_barrier
+  );
 
-  void accessSharedPreRaster(EncoderId id, FenceSet &wait_fences, EncoderBarrierState &barrier_state);
-  void accessExclusivePreRaster(EncoderId id, FenceSet &wait_fences, EncoderBarrierState &barrier_state, bool uav);
-  void accessSharedFragment(EncoderId id, FenceSet &wait_fences, EncoderBarrierState &barrier_state);
-  void accessExclusiveFragment(EncoderId id, FenceSet &wait_fences, EncoderBarrierState &barrier_state, bool uav);
+  void
+  accessSharedPreRaster(
+      EncoderId id, FenceSet &wait_fences, EncoderBarrierState &barrier_state,
+      EncoderId synced_id, bool &needs_barrier
+  ) {
+    if (likely(exclusive_ < id && shared_.isLastAccess(id)))
+      return;
+    accessSharedPreRasterSlow(id, wait_fences, barrier_state, synced_id, needs_barrier);
+  }
+  void accessExclusivePreRaster(
+      EncoderId id, FenceSet &wait_fences, EncoderBarrierState &barrier_state, bool uav,
+      EncoderId synced_id, bool &needs_barrier
+  );
+  void
+  accessSharedFragment(
+      EncoderId id, FenceSet &wait_fences, EncoderBarrierState &barrier_state,
+      EncoderId synced_id, bool &needs_barrier
+  ) {
+    if (likely(exclusive_ < id - 1 && shared_.isLastAccess(id)))
+      return;
+    accessSharedFragmentSlow(id, wait_fences, barrier_state, synced_id, needs_barrier);
+  }
+  void accessExclusiveFragment(
+      EncoderId id, FenceSet &wait_fences, EncoderBarrierState &barrier_state, bool uav,
+      EncoderId synced_id, bool &needs_barrier
+  );
 
 private:
+  void accessSharedSlow(
+      EncoderId id, FenceSet &wait_fences, EncoderBarrierState &barrier_state,
+      EncoderId synced_id, bool &needs_barrier
+  );
+  void accessSharedPreRasterSlow(
+      EncoderId id, FenceSet &wait_fences, EncoderBarrierState &barrier_state,
+      EncoderId synced_id, bool &needs_barrier
+  );
+  void accessSharedFragmentSlow(
+      EncoderId id, FenceSet &wait_fences, EncoderBarrierState &barrier_state,
+      EncoderId synced_id, bool &needs_barrier
+  );
   /**
    * Previous shared access
    */
@@ -291,7 +351,9 @@ private:
 
 class FenceLocalityCheck {
 public:
-  FenceSet collectAndSimplifyWaits(FenceSet strong_fences, EncoderId id, bool implicit_pre_raster_wait = false);
+  FenceSet collectAndSimplifyWaits(
+      FenceSet strong_fences, EncoderId id, EncoderId synced_id, bool implicit_pre_raster_wait = false
+  );
 
 private:
   std::array<FenceSet, kParityLane> summary_;

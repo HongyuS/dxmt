@@ -259,19 +259,6 @@ Texture::import(mach_port_t mach_port) {
   return nullptr;
 }
 
-TextureView &
-Texture::view(TextureViewKey key) {
-  return view(key, current_.ptr());
-}
-
-TextureView &
-Texture::view(TextureViewKey key, TextureAllocation* allocation) {
-  if (unlikely(allocation->version_ != version_)) {
-    prepareAllocationViews(allocation);
-  }
-  return *allocation->cached_view_[key.index];
-}
-
 TextureViewKey Texture::checkViewUseArraySlow(TextureViewKey key, bool isArray) {
   std::shared_lock<dxmt::shared_mutex> shared_lock(mutex_);
   auto view = viewDescriptors_[key.index];
@@ -339,15 +326,6 @@ Texture::rename(Rc<TextureAllocation> &&newAllocation) {
   return old;
 }
 
-void Texture::incRef(){
-  refcount_.fetch_add(1u, std::memory_order_acquire);
-};
-
-void Texture::decRef(){
-  if (refcount_.fetch_sub(1u, std::memory_order_release) == 1u)
-    delete this;
-};
-
 RenamableTexturePool::RenamableTexturePool(
     Texture *texture, size_t capacity, Flags<TextureAllocationFlag> allocation_flags
 ) :
@@ -369,11 +347,11 @@ RenamableTexturePool::decRef() {
 
 Rc<TextureAllocation>
 RenamableTexturePool::getNext(uint64_t frame) {
-  if (frame > last_frame_) {
-    last_frame_ = frame;
-    current_index_ = 0;
-  }
+  (void)frame;
   auto current_index = current_index_++ % capacity_;
+  if (capacity_ > 1 && allocations_[current_index].ptr() == texture_->current()) {
+    current_index = current_index_++ % capacity_;
+  }
   if (!allocations_[current_index].ptr())
     allocations_[current_index] = texture_->allocate(allocation_flags_);
   return allocations_[current_index];

@@ -217,6 +217,9 @@ CommandQueue::WaitForFinishThread() {
     if (chunk.signal_frame_latency_fence_ != ~0ull)
       frame_latency_fence_.signal(chunk.signal_frame_latency_fence_);
 
+    if (chunk.max_encoder_id)
+      completed_encoder_id.store(chunk.max_encoder_id, std::memory_order_release);
+
     chunk.reset();
     cpu_coherent.signal(internal_seq);
     chunk_ongoing.fetch_sub(1, std::memory_order_release);

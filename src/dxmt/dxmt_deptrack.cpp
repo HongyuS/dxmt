@@ -1,10 +1,27 @@
 #include "dxmt_deptrack.hpp"
+#include <algorithm>
 #include <cassert>
 
 namespace dxmt {
 
+static inline void
+addFenceWait(
+    EncoderId prev, EncoderId cur, EncoderId synced_id, FenceSet &wait_fences, bool &needs_barrier
+) {
+  if (prev <= synced_id)
+    return;
+  if (cur - prev < kParityLane) {
+    wait_fences.set(prev);
+  } else {
+    needs_barrier = true;
+  }
+}
+
 void
-GenericAccessTracker::accessShared(EncoderId id, FenceSet &wait_fences, EncoderBarrierState &barrier_state) {
+GenericAccessTracker::accessSharedSlow(
+    EncoderId id, FenceSet &wait_fences, EncoderBarrierState &barrier_state,
+    EncoderId synced_id, bool &needs_barrier
+) {
   if (exclusive_ == id) {
     if (isShared)
       return;
@@ -16,14 +33,13 @@ GenericAccessTracker::accessShared(EncoderId id, FenceSet &wait_fences, EncoderB
   if (shared_.isLastAccess(id))
     return;
   shared_.add(id);
-  if (id - exclusive_ < kLane) {
-    wait_fences.set(exclusive_);
-  }
+  addFenceWait(exclusive_, id, synced_id, wait_fences, needs_barrier);
 }
 
 void
 GenericAccessTracker::accessExclusive(
-    EncoderId id, FenceSet &wait_fences, EncoderBarrierState &barrier_state, bool uav
+    EncoderId id, FenceSet &wait_fences, EncoderBarrierState &barrier_state, bool uav,
+    EncoderId synced_id, bool &needs_barrier
 ) {
   isShared = 0;
   if (exclusive_ == id) {
@@ -33,15 +49,21 @@ GenericAccessTracker::accessExclusive(
   if (shared_.isLastAccess(id)) {
     barrier_state.barrierSet |= kBarrierTypeRW;
   }
-  shared_.enumerate(id, [&](EncoderId id) { wait_fences.set(id); });
+  if (shared_.overflowId() > synced_id)
+    needs_barrier = true;
+  shared_.enumerate(id, synced_id, [&](EncoderId prev) {
+    addFenceWait(prev, id, synced_id, wait_fences, needs_barrier);
+  });
   shared_.clear();
-  if (id - exclusive_ < kLane)
-    wait_fences.set(exclusive_);
+  addFenceWait(exclusive_, id, synced_id, wait_fences, needs_barrier);
   exclusive_ = id;
 }
 
 void
-GenericAccessTracker::accessSharedPreRaster(EncoderId id, FenceSet &wait_fences, EncoderBarrierState &barrier_state) {
+GenericAccessTracker::accessSharedPreRasterSlow(
+    EncoderId id, FenceSet &wait_fences, EncoderBarrierState &barrier_state,
+    EncoderId synced_id, bool &needs_barrier
+) {
   if (exclusive_ == id + 1) {
     if (isSharedPreRaster)
       return;
@@ -64,23 +86,22 @@ GenericAccessTracker::accessSharedPreRaster(EncoderId id, FenceSet &wait_fences,
     if (isSharedPreRaster)
       return;
     isSharedPreRaster = 1;
-    if (id - exclusive_ < kLane)
-      wait_fences.set(exclusive_);
+    addFenceWait(exclusive_, id, synced_id, wait_fences, needs_barrier);
     return;
   } else if (shared_.isLastAccess(id)) {
     // NOP
     return;
   }
   shared_.add(id);
-  if (id - exclusive_ < kLane)
-    wait_fences.set(exclusive_);
+  addFenceWait(exclusive_, id, synced_id, wait_fences, needs_barrier);
   isSharedPreRaster = 1;
   isShared = 0;
 }
 
 void
 GenericAccessTracker::accessExclusivePreRaster(
-    EncoderId id, FenceSet &wait_fences, EncoderBarrierState &barrier_state, bool uav
+    EncoderId id, FenceSet &wait_fences, EncoderBarrierState &barrier_state, bool uav,
+    EncoderId synced_id, bool &needs_barrier
 ) {
   auto last_exclusive = exclusive_;
   exclusive_ = id;
@@ -119,9 +140,12 @@ GenericAccessTracker::accessExclusivePreRaster(
     }
     return;
   }
-  shared_.enumerate(id, [&](EncoderId id) { wait_fences.set(id); });
-  if (last_exclusive)
-    wait_fences.set(last_exclusive);
+  if (shared_.overflowId() > synced_id)
+    needs_barrier = true;
+  shared_.enumerate(id, synced_id, [&](EncoderId prev) {
+    addFenceWait(prev, id, synced_id, wait_fences, needs_barrier);
+  });
+  addFenceWait(last_exclusive, id, synced_id, wait_fences, needs_barrier);
 
   if (shared_.isLastAccess(id + 1) || shared_.isLastAccess(id)) {
     if (isSharedPreRaster) {
@@ -141,7 +165,10 @@ GenericAccessTracker::accessExclusivePreRaster(
 }
 
 void
-GenericAccessTracker::accessSharedFragment(EncoderId id, FenceSet &wait_fences, EncoderBarrierState &barrier_state) {
+GenericAccessTracker::accessSharedFragmentSlow(
+    EncoderId id, FenceSet &wait_fences, EncoderBarrierState &barrier_state,
+    EncoderId synced_id, bool &needs_barrier
+) {
   if (exclusive_ == id) {
     if (isShared)
       return;
@@ -167,8 +194,7 @@ GenericAccessTracker::accessSharedFragment(EncoderId id, FenceSet &wait_fences, 
   if (shared_.isLastAccess(id))
     return;
   bool isVertexLastAccess = shared_.isLastAccess(id - 1);
-  if (id - exclusive_ < kLane)
-    wait_fences.set(exclusive_);
+  addFenceWait(exclusive_, id, synced_id, wait_fences, needs_barrier);
   shared_.add(id);
   isShared = 1;
   if (!isVertexLastAccess)
@@ -177,7 +203,8 @@ GenericAccessTracker::accessSharedFragment(EncoderId id, FenceSet &wait_fences, 
 
 void
 GenericAccessTracker::accessExclusiveFragment(
-    EncoderId id, FenceSet &wait_fences, EncoderBarrierState &barrier_state, bool uav
+    EncoderId id, FenceSet &wait_fences, EncoderBarrierState &barrier_state, bool uav,
+    EncoderId synced_id, bool &needs_barrier
 ) {
   auto last_exclusive = exclusive_;
   exclusive_ = id;
@@ -217,9 +244,12 @@ GenericAccessTracker::accessExclusiveFragment(
     }
     return;
   }
-  shared_.enumerate(id, [&](EncoderId id) { wait_fences.set(id); });
-  if (last_exclusive)
-    wait_fences.set(last_exclusive);
+  if (shared_.overflowId() > synced_id)
+    needs_barrier = true;
+  shared_.enumerate(id, synced_id, [&](EncoderId prev) {
+    addFenceWait(prev, id, synced_id, wait_fences, needs_barrier);
+  });
+  addFenceWait(last_exclusive, id, synced_id, wait_fences, needs_barrier);
   if (shared_.isLastAccess(id) || shared_.isLastAccess(id - 1)) {
     if (isSharedPreRaster) {
       isSharedPreRaster = 0;
@@ -237,53 +267,35 @@ GenericAccessTracker::accessExclusiveFragment(
   isSharedPreRaster = 0;
 }
 
-class WeakFenceMaskLTO {
-public:
-  constexpr WeakFenceMaskLTO() {
-    int i = 0;
-    for (int p = 0; p < kParity; ++p) {
-      for (int l = 0; l < kLane; ++l) {
-        weak_fences_lto[i++].fillGenerationBefore(p, l);
-      }
-    }
-  }
-
-  const FenceSet &
-  operator[](EncoderId i) const {
-    return weak_fences_lto[i % kParityLane];
-  }
-
-private:
-  FenceSet weak_fences_lto[kParityLane];
-};
-
-constexpr auto WEAK_FENCE_MASK = WeakFenceMaskLTO();
-
 FenceSet
-FenceLocalityCheck::collectAndSimplifyWaits(FenceSet strong_fences, EncoderId id, bool implicit_pre_raster_wait) {
-  if (implicit_pre_raster_wait)
+FenceLocalityCheck::collectAndSimplifyWaits(
+    FenceSet strong_fences, EncoderId id, EncoderId synced_id, bool implicit_pre_raster_wait
+) {
+  if (implicit_pre_raster_wait && id > synced_id + 1)
     strong_fences.set(id - 1);
 
-  FenceSet full_fences(strong_fences);
-  full_fences.mergeWithLaneMaskOff(WEAK_FENCE_MASK[id], strong_fences.laneMask());
+  if (strong_fences.empty()) {
+    summary_[id % kParityLane] = {};
+    return {};
+  }
 
   FenceSet minimal_fences;
   FenceSet accessible_fences;
 
-  constexpr auto start_offset = kParityLane == 1 ? 0 : 1;
+  EncoderId max_offset = id > synced_id + 1 ? std::min<EncoderId>(kParityLane - 1, id - synced_id - 1) : 0;
 
-  for (auto offset = start_offset; offset < kParityLane; offset++) {
+  for (EncoderId offset = 1; offset <= max_offset; offset++) {
     EncoderId prev_encoder_id = id - offset;
 
-    if (full_fences.test(prev_encoder_id) && !accessible_fences.testAndSet(prev_encoder_id))
+    if (strong_fences.test(prev_encoder_id) && !accessible_fences.testAndSet(prev_encoder_id))
       minimal_fences.set(prev_encoder_id);
     if (accessible_fences.test(prev_encoder_id))
       accessible_fences.merge(summary_[prev_encoder_id % kParityLane]);
-    if (accessible_fences.contains(full_fences))
+    if (accessible_fences.contains(strong_fences))
       break;
   }
 
-  summary_[id % kParityLane] = full_fences;
+  summary_[id % kParityLane] = strong_fences;
 
   if (implicit_pre_raster_wait)
     minimal_fences.unset(id - 1);

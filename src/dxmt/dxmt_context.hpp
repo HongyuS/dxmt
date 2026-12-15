@@ -121,6 +121,11 @@ enum class EncoderType {
   SampleTimestamp,
 };
 
+struct TrackedTextureNode {
+  TextureAllocation *allocation;
+  TrackedTextureNode *next;
+};
+
 struct EncoderData {
   EncoderType type;
   EncoderData *next = nullptr;
@@ -128,6 +133,9 @@ struct EncoderData {
   FenceSet fence_wait;
   FenceSet fence_update;
   EncoderBarrierState barrier_state;
+  TrackedTextureNode *non_attachment_reads = nullptr;
+  TrackedTextureNode *non_attachment_writes = nullptr;
+  bool needs_queue_barrier = false;
 };
 
 struct GSDispatchArgumentsMarshal {
@@ -250,6 +258,7 @@ struct ClearEncoderData : EncoderData {
 struct ResolveEncoderData : EncoderData {
   TextureViewRef src;
   TextureViewRef dst;
+  enum WMTStoreAction store_action = WMTStoreActionStoreAndMultisampleResolve;
 };
 
 class Presenter;
@@ -378,6 +387,7 @@ public:
   access(Rc<Texture> const &texture, unsigned level, unsigned slice, int flags) {
     auto allocation = texture->current();
     retainAllocation(allocation);
+    recordNonAttachmentTextureAccess(allocation, flags);
     if (!allocation->flags().test(TextureAllocationFlag::GpuReadonly)) {
       if (likely(allocation->flags().test(TextureAllocationFlag::ShaderReadonly))) {
         track<stage>(allocation->fenceTrackers[0], flags);
@@ -395,6 +405,7 @@ public:
     assert(viewId);
     auto allocation = texture->current();
     retainAllocation(allocation);
+    recordNonAttachmentTextureAccess(allocation, flags);
     auto &view = texture->view(viewId, allocation);
     if (!allocation->flags().test(TextureAllocationFlag::GpuReadonly)) {
       if (likely(allocation->flags().test(TextureAllocationFlag::ShaderReadonly))) {
@@ -550,7 +561,13 @@ public:
   );
   template <PipelineKind kind> void encodeStreamOutputBuffers(uint64_t offset);
 
-  void retainAllocation(Allocation* allocation);
+  void
+  retainAllocation(Allocation *allocation) {
+    if (likely(allocation->checkRetained(seq_id_)))
+      return;
+    retainAllocationSlow(allocation);
+  }
+  void retainAllocationSlow(Allocation *allocation);
 
   template <PipelineStage stage, PipelineKind kind>
   void
@@ -734,6 +751,11 @@ public:
     return encoder_id_++;
   };
 
+  EncoderId
+  currentMaxEncoderId() const {
+    return encoder_id_ - 1;
+  };
+
   void clearColor(Rc<Texture> &&texture, uint64_t viewId, unsigned arrayLength, WMTClearColor color);
   void clearDepthStencil(
       Rc<Texture> &&texture, uint64_t viewId, unsigned arrayLength, unsigned flag, float depth, uint8_t stencil
@@ -899,6 +921,24 @@ public:
   TileBarrierContext tile_barrier_cmd;
 
 private:
+  void
+  recordNonAttachmentTextureAccess(TextureAllocation *allocation, int flags) {
+    if (likely((flags & ResourceAccess::Attachment) ||
+               allocation->flags().test(TextureAllocationFlag::ShaderReadonly) ||
+               !encoder_current))
+      return;
+    recordNonAttachmentTextureAccessSlow(allocation, flags);
+  }
+  void recordNonAttachmentTextureAccessSlow(TextureAllocation *allocation, int flags);
+  WMT::Fence
+  getFence(unsigned idx) {
+    auto &f = fence_pool_[idx];
+    if (unlikely(!f))
+      f = device_.newFence();
+    return f;
+  }
+  void checkFenceRingWrap(EncoderData *enc, EncoderId check_id, EncoderId first_id);
+  void optimizeStoreActions(EncoderData **encoders, unsigned encoder_count);
   DXMT_ENCODER_LIST_OP checkEncoderRelation(EncoderData* former, EncoderData* latter);
   bool hasDataDependency(EncoderData* from, EncoderData* to);
   bool isEncoderSignatureMatched(RenderEncoderData* former, RenderEncoderData* latter);
@@ -937,6 +977,7 @@ private:
   unsigned encoder_count_ = 0;
   
   uint64_t encoder_id_ = kParityLane; // actually important to not start from 0
+  EncoderId synced_encoder_id_ = kParityLane - 1;
   std::array<WMT::Reference<WMT::Fence>, kParityLane> fence_pool_;
   FenceLocalityCheck fence_locality_;
 
@@ -1035,39 +1076,56 @@ inline void
 ArgumentEncodingContext::track(GenericAccessTracker &tracker, int flags) {
   auto current_encoder = currentRenderEncoder();
   auto id = current_encoder->encoder_id_vertex;
+  current_encoder->fence_update_vertex.set(id);
   EncoderBarrierState &barrier_state = current_encoder->barrier_state;
   if (flags & ResourceAccess::Write)
     tracker.accessExclusivePreRaster(
-        id, current_encoder->fence_wait_vertex, barrier_state, flags & ResourceAccess::UAV
+        id, current_encoder->fence_wait_vertex, barrier_state, flags & ResourceAccess::UAV,
+        synced_encoder_id_, current_encoder->needs_queue_barrier
     );
   else
-    tracker.accessSharedPreRaster(id, current_encoder->fence_wait_vertex, barrier_state);
+    tracker.accessSharedPreRaster(
+        id, current_encoder->fence_wait_vertex, barrier_state,
+        synced_encoder_id_, current_encoder->needs_queue_barrier
+    );
 }
 
 template <>
 inline void
 ArgumentEncodingContext::track<PipelineStage::Compute>(GenericAccessTracker &tracker, int flags) {
   auto current_encoder = currentEncoder();
+  auto id = currentEncoderId();
+  current_encoder->fence_update.set(id);
   EncoderBarrierState &barrier_state = current_encoder->barrier_state;
   if (flags & ResourceAccess::Write)
     tracker.accessExclusive(
-        currentEncoderId(), current_encoder->fence_wait, barrier_state, flags & ResourceAccess::UAV
+        id, current_encoder->fence_wait, barrier_state, flags & ResourceAccess::UAV,
+        synced_encoder_id_, current_encoder->needs_queue_barrier
     );
   else
-    tracker.accessShared(currentEncoderId(), current_encoder->fence_wait, barrier_state);
+    tracker.accessShared(
+        id, current_encoder->fence_wait, barrier_state,
+        synced_encoder_id_, current_encoder->needs_queue_barrier
+    );
 }
 
 template <>
 inline void
 ArgumentEncodingContext::track<PipelineStage::Pixel>(GenericAccessTracker &tracker, int flags) {
   auto current_encoder = currentRenderEncoder();
+  auto id = currentEncoderId();
+  current_encoder->fence_update.set(id);
   EncoderBarrierState &barrier_state = current_encoder->barrier_state;
   if (flags & ResourceAccess::Write)
     tracker.accessExclusiveFragment(
-        currentEncoderId(), current_encoder->fence_wait, barrier_state, flags & ResourceAccess::UAV
+        id, current_encoder->fence_wait, barrier_state, flags & ResourceAccess::UAV,
+        synced_encoder_id_, current_encoder->needs_queue_barrier
     );
   else
-    tracker.accessSharedFragment(currentEncoderId(), current_encoder->fence_wait, barrier_state);
+    tracker.accessSharedFragment(
+        id, current_encoder->fence_wait, barrier_state,
+        synced_encoder_id_, current_encoder->needs_queue_barrier
+    );
   return;
 }
 

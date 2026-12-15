@@ -117,6 +117,7 @@ public:
     attached_cmdbuf = cmdbuf;
     auto t1 = clock::now();
     readback = enc.flushCommands(cmdbuf, chunk_id, chunk_event_id);
+    max_encoder_id = enc.currentMaxEncoderId();
     auto t2 = clock::now();
     statistics.encode_prepare_interval += (t1 - t0);
     statistics.encode_flush_interval += (t2 - t1);
@@ -128,6 +129,7 @@ public:
   uint64_t signal_frame_latency_fence_;
   QueryReadbacks readback;
   uint64_t resource_initializer_event_id;
+  uint64_t max_encoder_id = 0;
 
 private:
   CommandQueue *queue;
@@ -144,6 +146,7 @@ public:
   void
   reset() noexcept {
     signal_frame_latency_fence_ = ~0ull;
+    max_encoder_id = 0;
     readback = {};
     list_enc.reset();
     ref_tracker.clear();
@@ -163,6 +166,7 @@ private:
   std::atomic_uint64_t ready_for_encode = 1; // we start from 1, so 0 is always coherent
   std::atomic_uint64_t ready_for_commit = 1;
   std::atomic_uint64_t chunk_ongoing = 0;
+  std::atomic_uint64_t completed_encoder_id = 0;
   CpuFence cpu_coherent;
   CpuFence frame_latency_fence_;
   std::atomic_bool stopped;
@@ -217,6 +221,11 @@ public:
   uint64_t
   CoherentSeqId() {
     return cpu_coherent.signaledValue();
+  };
+
+  uint64_t
+  CompletedEncoderId() const {
+    return completed_encoder_id.load(std::memory_order_acquire);
   };
 
   uint64_t

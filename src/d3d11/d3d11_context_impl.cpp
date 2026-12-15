@@ -3785,8 +3785,74 @@ public:
   SetShaderResource(UINT StartSlot, UINT NumViews, ID3D11ShaderResourceView *const *ppShaderResourceViews) {
     std::lock_guard<mutex_t> lock(mutex);
 
-
     auto &ShaderStage = state_.ShaderStages[Stage];
+    if (NumViews > 1) {
+      struct TextureSRVBind {
+        Rc<Texture> texture;
+        uint64_t viewId;
+        uint16_t slot;
+      };
+      TextureSRVBind tex_batch[8];
+      unsigned tex_count = 0;
+      auto flush_tex_batch = [&]() {
+        if (tex_count == 0)
+          return;
+        if (tex_count == 1) {
+          EmitST([slot = tex_batch[0].slot, texture = std::move(tex_batch[0].texture),
+                  viewId = tex_batch[0].viewId](ArgumentEncodingContext &enc) mutable {
+            enc.bindTexture<Stage>(slot, forward_rc(texture), viewId);
+          });
+        } else {
+          auto items = AllocateCommandData<TextureSRVBind>(tex_count);
+          for (unsigned i = 0; i < tex_count; i++) {
+            items[i].texture = std::move(tex_batch[i].texture);
+            items[i].viewId = tex_batch[i].viewId;
+            items[i].slot = tex_batch[i].slot;
+          }
+          EmitST([items = std::move(items)](ArgumentEncodingContext &enc) mutable {
+            for (auto &item : items.span()) {
+              enc.bindTexture<Stage>(item.slot, forward_rc(item.texture), item.viewId);
+            }
+          });
+        }
+        tex_count = 0;
+      };
+
+      for (unsigned slot = StartSlot; slot < StartSlot + NumViews; slot++) {
+        auto pView = static_cast<D3D11ShaderResourceView *>(ppShaderResourceViews[slot - StartSlot]);
+        if (pView && ValidateSRVHazard<Stage>(pView)) {
+          bool replaced = false;
+          auto &entry = ShaderStage.SRVs.bind(slot, {pView}, replaced, !pView->hazardsFree());
+          if (!replaced)
+            continue;
+          entry.SRV = pView;
+          if (auto buffer = entry.SRV->buffer()) {
+            flush_tex_batch();
+            EmitST([=, buffer = std::move(buffer), viewId = pView->viewId(),
+                  slice = pView->bufferSlice()](ArgumentEncodingContext &enc) mutable {
+              enc.bindBuffer<Stage>(slot, forward_rc(buffer), viewId, slice);
+            });
+          } else {
+            tex_batch[tex_count].texture = pView->texture();
+            tex_batch[tex_count].viewId = pView->viewId();
+            tex_batch[tex_count].slot = static_cast<uint16_t>(slot);
+            if (++tex_count == 8)
+              flush_tex_batch();
+          }
+        } else {
+          // BIND NULL
+          if (ShaderStage.SRVs.unbind(slot)) {
+            flush_tex_batch();
+            EmitST([=](ArgumentEncodingContext& enc) {
+              enc.bindBuffer<Stage>(slot, {}, 0, {});
+            });
+          }
+        }
+      }
+      flush_tex_batch();
+      return;
+    }
+
     for (unsigned slot = StartSlot; slot < StartSlot + NumViews; slot++) {
       auto pView = static_cast<D3D11ShaderResourceView *>(ppShaderResourceViews[slot - StartSlot]);
       if (pView && ValidateSRVHazard<Stage>(pView)) {
@@ -5002,7 +5068,8 @@ public:
     EmitOP([texture = pDepthStencilView->texture(), view = pDepthStencilView->viewId(),
           renamable = pDepthStencilView->renamable(), array_length = props.RenderTargetArrayLength,
           ClearFlags = ClearFlags & 0b11, Depth, Stencil](ArgumentEncodingContext &enc) mutable {
-      if (renamable.ptr() && ClearFlags == DepthStencilPlanarFlags(texture->pixelFormat())) {
+      if (renamable.ptr() && ClearFlags == DepthStencilPlanarFlags(texture->pixelFormat()) &&
+          texture->current()->last_srv_read_seq_id > enc.queue().CoherentSeqId()) {
         texture->rename(renamable->getNext(enc.currentSeqId()));
       }
       enc.clearDepthStencil(forward_rc(texture), view, array_length, ClearFlags, Depth, Stencil);
@@ -5135,7 +5202,9 @@ public:
             continue;
           }
           auto &color = info.colors[rtv.RenderTargetIndex];
-          color.attachment = ctx.access<PipelineStage::Pixel>(rtv.Texture, rtv.viewId, ResourceAccess::ReadWrite);
+          color.attachment = ctx.access<PipelineStage::Pixel>(
+              rtv.Texture, rtv.viewId, ResourceAccess::ReadWrite | ResourceAccess::Attachment
+          );
           color.depth_plane = rtv.DepthPlane;
           color.load_action = WMTLoadActionLoad;
           color.store_action = WMTStoreActionStore;
@@ -5143,7 +5212,7 @@ public:
         };
 
         if (dsv.Texture.ptr()) {
-          auto access_flag = ResourceAccess::Read;
+          auto access_flag = ResourceAccess::Read | ResourceAccess::Attachment;
           // TODO: ...should know more about store behavior (e.g. DiscardView)
           if (dsv_planar_flags & 1) {
             auto &depth = info.depth;

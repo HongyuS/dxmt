@@ -24,6 +24,7 @@
 #include "rc/util_rc_ptr.hpp"
 #include "thread.hpp"
 #include "util_flags.hpp"
+#include "util_likely.hpp"
 #include "util_svector.hpp"
 
 namespace dxmt {
@@ -163,6 +164,9 @@ public:
   uint64_t gpuResourceID;
   mach_port_t machPort;
   small_vector<GenericAccessTracker, 1> fenceTrackers;
+  uint64_t last_srv_read_seq_id = 0;
+  uint64_t last_tracked_read_encoder_id = 0;
+  uint64_t last_tracked_write_encoder_id = 0;
 
 private:
   TextureAllocation(
@@ -189,8 +193,17 @@ private:
 class Texture {
 
 public:
-  void incRef();
-  void decRef();
+  void
+  incRef() {
+    refcount_.fetch_add(1u, std::memory_order_relaxed);
+  }
+  void
+  decRef() {
+    if (unlikely(refcount_.fetch_sub(1u, std::memory_order_release) == 1u)) {
+      std::atomic_thread_fence(std::memory_order_acquire);
+      delete this;
+    }
+  }
 
   TextureViewKey createView(TextureViewDescriptor const &descriptor);
 
@@ -299,8 +312,17 @@ public:
       WMT::Reference<WMT::Buffer> &&buffer, void *mapped, unsigned offset, Flags<TextureAllocationFlag> flags
   );
 
-  TextureView &view(TextureViewKey key);
-  TextureView &view(TextureViewKey key, TextureAllocation *allocation);
+  TextureView &
+  view(TextureViewKey key) {
+    return view(key, current_.ptr());
+  }
+  TextureView &
+  view(TextureViewKey key, TextureAllocation *allocation) {
+    if (unlikely(allocation->version_ != version_)) {
+      prepareAllocationViews(allocation);
+    }
+    return *allocation->cached_view_[key.index];
+  }
 
   TextureViewKey
   checkViewUseArray(TextureViewKey key, bool isArray) {
@@ -344,7 +366,6 @@ public:
 private:
   Rc<Texture> texture_;
   std::vector<Rc<TextureAllocation>> allocations_;
-  uint64_t last_frame_ = 0;
   Flags<TextureAllocationFlag> allocation_flags_;
   unsigned capacity_;
   unsigned current_index_ = 0;
