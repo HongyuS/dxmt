@@ -927,9 +927,10 @@ convert_dxbc_geometry_shader(
         auto *sg_totals_ty = llvm::ArrayType::get(types._int, num_sg);
         auto *sg_totals = new llvm::GlobalVariable(
             module, sg_totals_ty, false, llvm::GlobalValue::InternalLinkage,
-            llvm::Constant::getNullValue(sg_totals_ty), "gs_mt_sg_totals", nullptr,
+            llvm::UndefValue::get(sg_totals_ty), "gs_mt_sg_totals", nullptr,
             llvm::GlobalValue::NotThreadLocal, (uint32_t)air::AddressSpace::threadgroup
         );
+        sg_totals->setAlignment(llvm::Align(4));
         auto *local_prefix = air.CreateSIMDOp(llvm::air::AIRBuilder::simd_sum, my_prims, false, true, false);
         auto *sg_sum = air.CreateSIMDOp(llvm::air::AIRBuilder::simd_sum, my_prims, false, false, false);
         auto *sg_id = builder.CreateLShr(tid_in_tg, builder.getInt32(5));
@@ -1541,9 +1542,10 @@ convert_dxbc_vertex_for_geometry_shader(
       auto *vtx_words_ty = llvm::ArrayType::get(types._int, num_sg + 1u);
       auto *vtx_words = new llvm::GlobalVariable(
           module, vtx_words_ty, false, llvm::GlobalValue::InternalLinkage,
-          llvm::Constant::getNullValue(vtx_words_ty), "gs_obj_vtx_words", nullptr,
+          llvm::UndefValue::get(vtx_words_ty), "gs_obj_vtx_words", nullptr,
           llvm::GlobalValue::NotThreadLocal, (uint32_t)air::AddressSpace::threadgroup
       );
+      vtx_words->setAlignment(llvm::Align(4));
       auto *store_vtx_bb = llvm::BasicBlock::Create(context, "gs_obj_vtx_store", function);
       auto *after_vtx_bb = llvm::BasicBlock::Create(context, "gs_obj_vtx_after", function);
       builder.CreateCondBr(builder.CreateICmpEQ(lane_id, zero_const), store_vtx_bb, after_vtx_bb);
@@ -1598,9 +1600,10 @@ convert_dxbc_vertex_for_geometry_shader(
       auto *prim_words_ty = llvm::ArrayType::get(types._int, warp_cfg.num_mask_words);
       auto *prim_words = new llvm::GlobalVariable(
           module, prim_words_ty, false, llvm::GlobalValue::InternalLinkage,
-          llvm::Constant::getNullValue(prim_words_ty), "gs_obj_prim_words", nullptr,
+          llvm::UndefValue::get(prim_words_ty), "gs_obj_prim_words", nullptr,
           llvm::GlobalValue::NotThreadLocal, (uint32_t)air::AddressSpace::threadgroup
       );
+      prim_words->setAlignment(llvm::Align(4));
       auto *should_store = builder.CreateAnd(
           builder.CreateICmpEQ(lane_id, zero_const),
           builder.CreateICmpULT(sg_id, builder.getInt32(warp_cfg.num_mask_words))
