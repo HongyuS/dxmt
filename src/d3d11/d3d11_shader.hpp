@@ -122,11 +122,17 @@ struct ShaderVariantTessellationVertexHull {
   ManagedShader vertex_shader_handle;
   SM50_INDEX_BUFFER_FORMAT index_buffer_format;
   uint32_t max_potential_tess_factor;
+  uint32_t mesh_tg_size = 32;
+  uint32_t patch_per_group = 1;
+  uint32_t ds_pc_reg_count = ~0u;
   bool operator==(const this_type &rhs) const {
     return input_layout_handle == rhs.input_layout_handle &&
            vertex_shader_handle == rhs.vertex_shader_handle &&
            index_buffer_format == rhs.index_buffer_format &&
-           max_potential_tess_factor == rhs.max_potential_tess_factor;
+           max_potential_tess_factor == rhs.max_potential_tess_factor &&
+           mesh_tg_size == rhs.mesh_tg_size &&
+           patch_per_group == rhs.patch_per_group &&
+           ds_pc_reg_count == rhs.ds_pc_reg_count;
   }
 };
 
@@ -137,12 +143,16 @@ struct ShaderVariantTessellationDomain {
   uint32_t max_potential_tess_factor;
   bool rasterization_disabled;
   uint32_t mesh_tg_size = 32;
+  uint32_t patch_per_group = 1;
+  uint32_t ds_pc_reg_count = ~0u;
   bool operator==(const this_type &rhs) const {
     return hull_shader_handle == rhs.hull_shader_handle &&
            gs_passthrough == rhs.gs_passthrough &&
            max_potential_tess_factor == rhs.max_potential_tess_factor &&
            rasterization_disabled == rhs.rasterization_disabled &&
-           mesh_tg_size == rhs.mesh_tg_size;
+           mesh_tg_size == rhs.mesh_tg_size &&
+           patch_per_group == rhs.patch_per_group &&
+           ds_pc_reg_count == rhs.ds_pc_reg_count;
   }
 };
 

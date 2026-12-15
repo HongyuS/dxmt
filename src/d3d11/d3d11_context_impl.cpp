@@ -1609,8 +1609,10 @@ public:
       draw_argument->StartInstance = StartInstanceLocation;
 
       auto PatchCountPerInstance = VertexCountPerInstance / NumControlPoint;
-      auto PatchPerGroup = 32 / enc.tess_threads_per_patch;
-      auto ThreadsPerPatch = enc.tess_threads_per_patch;
+      if (PatchCountPerInstance == 0 || InstanceCount == 0)
+        return;
+      auto ThreadsPerPatch = enc.tess_threads_per_patch & 0xFFFFu;
+      auto PatchPerGroup = (enc.tess_threads_per_patch >> 16) ? (enc.tess_threads_per_patch >> 16) : (32u / ThreadsPerPatch);
       auto PatchPerObjectInstance = (PatchCountPerInstance - 1) / PatchPerGroup + 1;
 
       if (PatchPerObjectInstance * InstanceCount > max_object_threadgroups) {
@@ -1651,8 +1653,10 @@ public:
       draw_argument->StartInstance = BaseInstance;
 
       auto PatchCountPerInstance = IndexCountPerInstance / NumControlPoint;
-      auto PatchPerGroup = 32 / enc.tess_threads_per_patch;
-      auto ThreadsPerPatch = enc.tess_threads_per_patch;
+      if (PatchCountPerInstance == 0 || InstanceCount == 0)
+        return;
+      auto ThreadsPerPatch = enc.tess_threads_per_patch & 0xFFFFu;
+      auto PatchPerGroup = (enc.tess_threads_per_patch >> 16) ? (enc.tess_threads_per_patch >> 16) : (32u / ThreadsPerPatch);
       auto PatchPerObjectInstance = (PatchCountPerInstance - 1) / PatchPerGroup + 1;
 
       if (PatchPerObjectInstance * InstanceCount > max_object_threadgroups) {
@@ -1928,8 +1932,8 @@ public:
         );
         auto dispatch_arg = enc.allocateTempBuffer1(sizeof(DXMT_DISPATCH_ARGUMENTS), 4);
 
-        auto PatchPerGroup = 32 / enc.tess_threads_per_patch;
-        auto ThreadsPerPatch = enc.tess_threads_per_patch;
+        auto ThreadsPerPatch = enc.tess_threads_per_patch & 0xFFFFu;
+        auto PatchPerGroup = (enc.tess_threads_per_patch >> 16) ? (enc.tess_threads_per_patch >> 16) : (32u / ThreadsPerPatch);
   
         enc.bumpVisibilityResultOffset();
         enc.encodeTSDispatchArgumentsMarshal(
@@ -1966,8 +1970,8 @@ public:
         );
         auto dispatch_arg = enc.allocateTempBuffer1(sizeof(DXMT_DISPATCH_ARGUMENTS), 4);
 
-        auto PatchPerGroup = 32 / enc.tess_threads_per_patch;
-        auto ThreadsPerPatch = enc.tess_threads_per_patch;
+        auto ThreadsPerPatch = enc.tess_threads_per_patch & 0xFFFFu;
+        auto PatchPerGroup = (enc.tess_threads_per_patch >> 16) ? (enc.tess_threads_per_patch >> 16) : (32u / ThreadsPerPatch);
         auto [index_buffer, index_sub_offset] = enc.currentIndexBuffer();
   
         enc.bumpVisibilityResultOffset();
@@ -5396,20 +5400,6 @@ public:
     if (!HS) {
       return DrawCallStatus::Invalid;
     }
-    switch (HS->reflection().Tessellator.OutputPrimitive) {
-    case MTL_TESSELLATOR_OUTPUT_LINE:
-      EmitST([](ArgumentEncodingContext &enc) {
-        enc.setCompatibilityFlag(FeatureCompatibility::UnsupportedTessellationOutputPrimitive);
-      });
-      return DrawCallStatus::Invalid;
-    case MTL_TESSELLATOR_OUTPUT_POINT:
-      EmitST([](ArgumentEncodingContext &enc) {
-        enc.setCompatibilityFlag(FeatureCompatibility::UnsupportedTessellationOutputPrimitive);
-      });
-      return DrawCallStatus::Invalid;
-    default:
-      break;
-    }
     if (!state_.ShaderStages[PipelineStage::Domain].Shader) {
       return DrawCallStatus::Invalid;
     }
@@ -5440,7 +5430,8 @@ public:
       MTL_COMPILED_TESSELLATION_MESH_PIPELINE GraphicsPipeline{};
       pso->GetPipeline(&GraphicsPipeline); // may block
       enc.tess_num_output_control_point_element = GraphicsPipeline.NumControlPointOutputElement;
-      enc.tess_threads_per_patch = GraphicsPipeline.ThreadsPerPatch;
+      enc.tess_threads_per_patch =
+          (GraphicsPipeline.PatchPerGroup << 16) | (GraphicsPipeline.ThreadsPerPatch & 0xFFFFu);
       enc.tess_mesh_tg_size = GraphicsPipeline.MeshThreadgroupSize ? GraphicsPipeline.MeshThreadgroupSize : 32;
       if (!GraphicsPipeline.PipelineState) {
         render_encoder->pipeline_invalid = true;

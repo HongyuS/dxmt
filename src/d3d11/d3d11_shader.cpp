@@ -246,6 +246,9 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
   h.update(variant.vertex_shader_handle->sha1());
   h.update(variant.index_buffer_format);
   h.update(variant.max_potential_tess_factor);
+  h.update(variant.mesh_tg_size);
+  h.update(variant.patch_per_group);
+  h.update(variant.ds_pc_reg_count);
   if (variant.input_layout_handle)
     h.update(variant.input_layout_handle->sha1());
   auto variant_digest = h.final();
@@ -268,7 +271,10 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
     pso_tess.type = SM50_SHADER_PSO_TESSELLATOR;
     pso_tess.next = common;
     pso_tess.max_potential_tess_factor = variant.max_potential_tess_factor;
-    pso_tess.mesh_tg_size = 0;
+    pso_tess.mesh_tg_size = variant.mesh_tg_size;
+    pso_tess.patch_per_group = variant.patch_per_group;
+    pso_tess.ds_pc_reg_count_plus_one =
+        (variant.ds_pc_reg_count == ~0u) ? 0u : (variant.ds_pc_reg_count + 1u);
 
     sm50_bitcode_t compile_result = nullptr;
     sm50_error_t sm50_err = nullptr;
@@ -297,6 +303,8 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
   h.update(variant.rasterization_disabled);
   h.update(variant.max_potential_tess_factor);
   h.update(variant.mesh_tg_size);
+  h.update(variant.patch_per_group);
+  h.update(variant.ds_pc_reg_count);
   auto variant_digest = h.final();
   std::string func_name = "ds_" + shader->sha1().string().substr(0, 8) + "_" + variant_digest.string() + "_a" + std::to_string(AIRCONV_VERSION);
   auto proc = [=](const char *func_name, SM50_SHADER_COMMON_DATA *common) -> sm50_bitcode_t  {
@@ -310,6 +318,9 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
     pso_tess.next = common;
     pso_tess.max_potential_tess_factor = variant.max_potential_tess_factor;
     pso_tess.mesh_tg_size = variant.mesh_tg_size;
+    pso_tess.patch_per_group = variant.patch_per_group;
+    pso_tess.ds_pc_reg_count_plus_one =
+        (variant.ds_pc_reg_count == ~0u) ? 0u : (variant.ds_pc_reg_count + 1u);
 
     sm50_bitcode_t compile_result = nullptr;
     sm50_error_t sm50_err = nullptr;

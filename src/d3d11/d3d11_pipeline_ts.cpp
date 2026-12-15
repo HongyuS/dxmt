@@ -56,12 +56,11 @@ public:
 
     hull_reflection = pDesc->HullShader->reflection();
     auto &domain_reflection = pDesc->DomainShader->reflection();
+    auto &vertex_reflection = pDesc->VertexShader->reflection();
     uint32_t max_potential_factor = domain_reflection.PostTessellator.MaxPotentialTessFactor;
+    if (max_potential_factor == 0)
+      max_potential_factor = 64u;
 
-    if (!device_->GetMTLDevice().supportsFamily(WMTGPUFamilyApple9)) {
-      // indeed this value might be too conservative
-      max_potential_factor = std::min(8u, max_potential_factor);
-    }
     auto expected_tess_factor = hull_reflection.Tessellator.MaxFactor;
     if (uint32_t tess_factor_config = Config::getInstance().getOption<int32_t>("d3d11.maxTessFactor", 0u);
         tess_factor_config >= 4 && tess_factor_config <= 64) {
@@ -75,22 +74,114 @@ public:
       );
     }
 
-    uint32_t effective_factor = std::min((uint32_t)std::ceil(expected_tess_factor), max_potential_factor);
-    uint32_t max_edge_point = effective_factor + 1;
-    uint32_t max_mesh_verts = (max_edge_point + 2 - (max_edge_point & 1)) * 2 + 1;
-    // Widen mesh TG to 64 or 128 threads (always a multiple of 32 SIMD width) so
-    // high-tessellation workloads finish vertex evaluation & index generation in 1-2 waves.
-    mesh_tg_size_ = (max_mesh_verts <= 32u) ? 32u : ((max_mesh_verts <= 64u) ? 64u : 128u);
+    uint32_t part = hull_reflection.Tessellator.Partition;
+    auto round_tess_factor = [part](float f) -> uint32_t {
+      uint32_t int_f = 1u;
+      switch (part) {
+      case 1u: { // INTEGER
+        int_f = (uint32_t)std::ceil(std::clamp(f, 1.0f, 64.0f));
+        break;
+      }
+      case 2u: { // POW2
+        uint32_t c = (uint32_t)std::ceil(std::clamp(f, 1.0f, 64.0f));
+        int_f = (c <= 1u) ? 1u : (1u << (32 - __builtin_clz(c - 1u)));
+        break;
+      }
+      case 3u: { // FRACTIONAL_ODD
+        uint32_t c = (uint32_t)std::ceil(std::clamp(f, 1.0f, 63.0f));
+        int_f = (c & 1u) ? c : (c + 1u);
+        break;
+      }
+      case 4u: { // FRACTIONAL_EVEN
+        uint32_t c = (uint32_t)std::ceil(std::clamp(f, 2.0f, 64.0f));
+        int_f = (c & 1u) ? (c + 1u) : c;
+        break;
+      }
+      default:
+        int_f = (uint32_t)std::ceil(std::clamp(f, 1.0f, 64.0f));
+        break;
+      }
+      return std::clamp(int_f, 1u, 64u);
+    };
+    uint32_t effective_factor = round_tess_factor(expected_tess_factor);
+    if (max_potential_factor > 0 && effective_factor > max_potential_factor) {
+      float f = (float)max_potential_factor;
+      while (f > 1.0f) {
+        uint32_t candidate = round_tess_factor(f);
+        if (candidate <= max_potential_factor) {
+          effective_factor = candidate;
+          break;
+        }
+        f -= 1.0f;
+      }
+      if (effective_factor > max_potential_factor)
+        effective_factor = round_tess_factor(1.0f);
+    }
+    bool is_point = (hull_reflection.Tessellator.OutputPrimitive == MTL_TESSELLATOR_OUTPUT_POINT);
+    bool is_line = (hull_reflection.Tessellator.OutputPrimitive == MTL_TESSELLATOR_OUTPUT_LINE);
+    bool has_prim_out =
+        ((pDesc->GSPassthrough & 0xFFu) != 0xFFu) || (((pDesc->GSPassthrough >> 16) & 0xFFu) != 0xFFu);
+
+    // Occupancy-tuned Mesh TG size (Apple 6 KB output target, 16,256 B hard cap, 32-thread SIMD multiple)
+    uint32_t v_bytes = std::max(1u, domain_reflection.NumOutputElement) * 16u +
+                       domain_reflection.PostTessellator.NumClipDistanceScalars * 4u + (is_point ? 4u : 0u);
+    uint32_t vp_bytes = v_bytes + (has_prim_out ? 4u : 0u) + 4u;
+    uint32_t hard_cap = 16256u / vp_bytes;
+    uint32_t target = std::max(32u, 6144u / vp_bytes);
+    mesh_tg_size_ = std::max(32u, std::min({hard_cap, target, 256u}) & ~31u);
+    uint32_t mesh_stride = is_point ? mesh_tg_size_ : (is_line ? (mesh_tg_size_ - 1u) : (mesh_tg_size_ - 2u));
+
+    // Dynamic wide Object TG: pack patches up to 1024-mesh-grid, 16,256 B payload, 16 KB TGSM, and HW thread cap
+    threads_per_patch_ = std::max(1u, hull_reflection.ThreadsPerPatch);
+    uint32_t hs_pc_regs = hull_reflection.Tessellator.MaxPatchConstantOutputReg & 0x7Fu;
+    bool has_cp_tgsm = (hull_reflection.Tessellator.MaxPatchConstantOutputReg & 0x80u) != 0u;
+    uint32_t ds_pc_reg_count = std::min(domain_reflection.PostTessellator.MaxPatchConstantInputReg, hs_pc_regs);
+    uint32_t in_cp = hull_reflection.Tessellator.InputControlPointCount;
+    uint32_t out_cp = hull_reflection.Tessellator.OutputControlPointCount;
+    uint32_t hs_regs = hull_reflection.NumOutputElement;
+    uint32_t vs_regs = vertex_reflection.NumOutputElement;
+    uint32_t domain = hull_reflection.Tessellator.Domain;
+
+    uint32_t desc_u32s = (part == 1u || part == 2u) ? 2u : (domain == 3u ? 7u : (domain == 1u ? 3u : 5u));
+    uint32_t f2 = (effective_factor + 1u) & ~1u;
+    uint32_t max_slots_per_patch = 0;
+    if (domain == 1u) {
+      max_slots_per_patch = effective_factor * (effective_factor + 1u);
+    } else if (domain == 3u) {
+      max_slots_per_patch = is_point ? ((effective_factor + 1u) * (effective_factor + 1u))
+                                     : (4u * f2 * (f2 / 2u + 1u) + 8u);
+    } else {
+      max_slots_per_patch = is_point ? (3u * effective_factor * (effective_factor / 2u) + 3u * effective_factor + 3u)
+                                     : (3u * f2 * (f2 / 2u + 1u) + 6u);
+    }
+
+    uint32_t max_patches_by_grid = std::max(1u, (1024u * mesh_stride) / std::max(1u, max_slots_per_patch));
+    uint32_t per_patch_payload = out_cp * hs_regs * 16u + ds_pc_reg_count * 16u + 4u + desc_u32s * 4u;
+    uint32_t max_patches_by_payload = (16256u - 16u) / std::max(1u, per_patch_payload);
+    uint32_t per_patch_tgsm =
+        in_cp * vs_regs * 16u + (has_cp_tgsm ? out_cp * hs_regs * 16u : 0u) + hs_pc_regs * 16u + (1u + desc_u32s) * 4u;
+    uint32_t max_patches_by_tgsm = std::max(1u, (16384u - 128u) / std::max(1u, per_patch_tgsm));
+    uint32_t max_obj_threads = device_->GetMTLDevice().supportsFamily(WMTGPUFamilyApple9) ? 512u : 256u;
+    uint32_t max_patches_by_threads = std::max(1u, max_obj_threads / threads_per_patch_);
+
+    patch_per_group_ = std::max(
+        1u, std::min({max_patches_by_grid, max_patches_by_payload, max_patches_by_tgsm, max_patches_by_threads, 64u})
+    );
+    uint32_t total_max_slots = patch_per_group_ * max_slots_per_patch;
+    uint32_t raw_grid = is_point ? ((total_max_slots + mesh_stride - 1u) / mesh_stride)
+                      : is_line  ? ((total_max_slots <= 2u) ? 1u : ((total_max_slots - 2u) / mesh_stride + 1u))
+                                 : ((total_max_slots <= 3u) ? 1u : ((total_max_slots - 3u) / mesh_stride + 1u));
+    max_mesh_grid_ = std::clamp(raw_grid, 1u, 1024u);
 
     VertexHullShader =
         pDesc->HullShader->get_shader(ShaderVariantTessellationVertexHull{
             pDesc->InputLayout,
             pDesc->VertexShader, pDesc->IndexBufferFormat,
-            max_potential_factor});
+            max_potential_factor, mesh_tg_size_, patch_per_group_, ds_pc_reg_count});
     DomainShader =
         pDesc->DomainShader->get_shader(ShaderVariantTessellationDomain{
             pDesc->HullShader, pDesc->GSPassthrough,
-            max_potential_factor, !pDesc->RasterizationEnabled, mesh_tg_size_});
+            max_potential_factor, !pDesc->RasterizationEnabled, mesh_tg_size_, patch_per_group_, ds_pc_reg_count});
     if (pDesc->PixelShader) {
       PixelShader = pDesc->PixelShader->get_shader(ShaderVariantPixel{
           pDesc->SampleMask, pDesc->BlendState->IsDualSourceBlending(),
@@ -111,7 +202,7 @@ public:
   void GetPipeline(MTL_COMPILED_TESSELLATION_MESH_PIPELINE *pPipeline) final {
     ready_.wait(false, std::memory_order_acquire);
     *pPipeline = {state_rasterization_, hull_reflection.NumOutputElement,
-                  hull_reflection.ThreadsPerPatch, mesh_tg_size_};
+                  threads_per_patch_, patch_per_group_, mesh_tg_size_};
   }
 
   ThreadpoolWork *RunThreadpoolWork() {
@@ -154,10 +245,20 @@ public:
     if (!device_->GetMTLDevice().supportsFamily(WMTGPUFamilyApple7))
       info.payload_memory_length = 16384;
 
+    // Mark only DXMT's bump-allocated write-once argument slots immutable (0,1,2,6,7);
+    // keep slots 3 (IB), 4 (draw/indirect args), and 5 (SO) Mutable.
     info.immutable_object_buffers =
-        (1 << 16) | (1 << 21) | (1 << 27) | (1 << 28) | (1 << 29) | (1 << 30);
-    info.immutable_mesh_buffers = (1 << 29) | (1 << 30);
-    info.immutable_fragment_buffers = (1 << 29) | (1 << 30);
+        (1u << SM50_BINDING_INDEX_CONSTANT_BUFFER) |
+        (1u << SM50_BINDING_INDEX_ARGUMENT_TABLE) |
+        (1u << SM50_BINDING_INDEX_VERTEX_BUFFER) |
+        (1u << SM50_BINDING_INDEX_CONSTANT_BUFFER2) |
+        (1u << SM50_BINDING_INDEX_ARGUMENT_TABLE2);
+    info.immutable_mesh_buffers =
+        (1u << SM50_BINDING_INDEX_CONSTANT_BUFFER) |
+        (1u << SM50_BINDING_INDEX_ARGUMENT_TABLE);
+    info.immutable_fragment_buffers =
+        (1u << SM50_BINDING_INDEX_CONSTANT_BUFFER) |
+        (1u << SM50_BINDING_INDEX_ARGUMENT_TABLE);
 
     if (PixelShader) {
       info.fragment_function = ps.Function;
@@ -183,11 +284,12 @@ public:
     }
 
     info.raster_sample_count = SampleCount;
-    // so far it's a fixed constant
-    info.mesh_tgsize_is_multiple_of_sgwidth = true;
-    // total threads is 32
-    // FIXME: might be different on AMD GPU, if it's ever supported
-    info.object_tgsize_is_multiple_of_sgwidth = true;
+    uint32_t obj_tg_size = threads_per_patch_ * patch_per_group_;
+    info.mesh_tgsize_is_multiple_of_sgwidth = ((mesh_tg_size_ % 32u) == 0u);
+    info.object_tgsize_is_multiple_of_sgwidth = ((obj_tg_size % 32u) == 0u);
+    info.max_total_threads_per_object_threadgroup = obj_tg_size;
+    info.max_total_threads_per_mesh_threadgroup = mesh_tg_size_;
+    info.max_total_threadgroups_per_mesh_grid = max_mesh_grid_;
 
     {
       std::lock_guard<dxmt::mutex> lock(ts_global_mutex);
@@ -250,7 +352,10 @@ private:
   WMT::Reference<WMT::RenderPipelineState> state_rasterization_;
   bool RasterizationEnabled;
   UINT SampleCount;
+  uint32_t threads_per_patch_ = 1;
+  uint32_t patch_per_group_ = 1;
   uint32_t mesh_tg_size_ = 32;
+  uint32_t max_mesh_grid_ = 1024;
 
   MTL_SHADER_REFLECTION hull_reflection;
 

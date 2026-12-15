@@ -45,6 +45,7 @@ struct MTL_COMPILED_TESSELLATION_MESH_PIPELINE {
   WMT::RenderPipelineState PipelineState;
   uint32_t NumControlPointOutputElement;
   uint32_t ThreadsPerPatch;
+  uint32_t PatchPerGroup = 1;
   uint32_t MeshThreadgroupSize = 32;
 };
 
