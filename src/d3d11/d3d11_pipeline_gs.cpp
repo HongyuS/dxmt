@@ -21,6 +21,7 @@
 #include "d3d11_device.hpp"
 #include "d3d11_pipeline.hpp"
 #include "log/log.hpp"
+#include <algorithm>
 
 namespace dxmt {
 
@@ -63,6 +64,9 @@ public:
     mesh_tg_size_ = warp_cfg.mesh_tg_size ? warp_cfg.mesh_tg_size : 1u;
     object_tg_size_ = warp_cfg.vertex_per_warp;
     payload_memory_length_ = warp_cfg.payload_bytes ? warp_cfg.payload_bytes : 16256u;
+    const uint32_t inst_count = std::max(1u, (uint32_t)gs_refl.InstanceCount);
+    const uint32_t total_invoc = warp_cfg.warp_primitive_count * inst_count;
+    max_mesh_grid_ = total_invoc ? std::clamp((total_invoc + mesh_tg_size_ - 1u) / mesh_tg_size_, 1u, 1024u) : 1024u;
 
     VertexShader =
         pDesc->VertexShader->get_shader(ShaderVariantGeometryVertex{
@@ -167,6 +171,9 @@ public:
       info.mesh_tgsize_is_multiple_of_sgwidth = true;
     if (object_tg_size_ > 0 && (object_tg_size_ % 32u) == 0)
       info.object_tgsize_is_multiple_of_sgwidth = true;
+    info.max_total_threads_per_object_threadgroup = object_tg_size_;
+    info.max_total_threads_per_mesh_threadgroup = mesh_tg_size_;
+    info.max_total_threadgroups_per_mesh_grid = max_mesh_grid_;
 
     state_mesh_ = device_->GetMTLDevice().newRenderPipelineState(info, err);
 
@@ -220,6 +227,7 @@ private:
   uint32_t mesh_tg_size_ = 1;
   uint32_t object_tg_size_ = 32;
   uint32_t payload_memory_length_ = 16256;
+  uint32_t max_mesh_grid_ = 1024;
 
   CompiledShader *VertexShader;
   CompiledShader *PixelShader;
