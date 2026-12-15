@@ -90,8 +90,9 @@ public:
 
   llvm::Value *PullVec4(MTLVertexFormat Format, llvm::Value *BaseAddress, llvm::Value *ByteOffset);
 
-private:
   llvm::Value *PullVec4Checked(MTLVertexFormat Format, llvm::Value *BaseAddress, llvm::Value *ByteOffset);
+
+private:
 
   llvm::Value *UnpackFVec4(MTLVertexFormat Format, llvm::Value *BaseAddress, llvm::Value *AlignedOffset);
 

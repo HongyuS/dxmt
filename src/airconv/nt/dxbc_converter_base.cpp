@@ -1555,7 +1555,9 @@ Converter::operator()(const InstSample &sample) {
 
   auto SamplerHandle = Sampler->Handle;
 
-  auto MinLODClamp = DecodeTextureMinLODClamp(Tex->Metadata);
+  auto MinLODClamp = ctx.binding.HasConstantZeroMinLODClamp()
+      ? air.getFloat(0.0f)
+      : DecodeTextureMinLODClamp(Tex->Metadata);
   if (sample.min_lod_clamp) {
     auto ShaderClamp = LoadOperand(sample.min_lod_clamp.value(), kMaskComponentX);
     MinLODClamp = air.CreateFPBinOp(AIRBuilder::fmax, MinLODClamp, ShaderClamp);
@@ -1691,7 +1693,9 @@ Converter::operator()(const InstSampleBias &sample) {
 
   auto SamplerHandle = Sampler->Handle;
 
-  auto MinLODClamp = DecodeTextureMinLODClamp(Tex->Metadata);
+  auto MinLODClamp = ctx.binding.HasConstantZeroMinLODClamp()
+      ? air.getFloat(0.0f)
+      : DecodeTextureMinLODClamp(Tex->Metadata);
   if (sample.min_lod_clamp) {
     auto ShaderClamp = LoadOperand(sample.min_lod_clamp.value(), kMaskComponentX);
     MinLODClamp = air.CreateFPBinOp(AIRBuilder::fmax, MinLODClamp, ShaderClamp);
@@ -1764,7 +1768,9 @@ Converter::operator()(const InstSampleDerivative &sample) {
 
   auto SamplerHandle = Sampler->Handle;
 
-  auto MinLODClamp = DecodeTextureMinLODClamp(Tex->Metadata);
+  auto MinLODClamp = ctx.binding.HasConstantZeroMinLODClamp()
+      ? air.getFloat(0.0f)
+      : DecodeTextureMinLODClamp(Tex->Metadata);
   if (sample.min_lod_clamp) {
     auto ShaderClamp = LoadOperand(sample.min_lod_clamp.value(), kMaskComponentX);
     MinLODClamp = air.CreateFPBinOp(AIRBuilder::fmax, MinLODClamp, ShaderClamp);
@@ -1854,7 +1860,9 @@ Converter::operator()(const InstSampleCompare &sample) {
 
   auto SamplerHandle = Sampler->Handle;
 
-  auto MinLODClamp = DecodeTextureMinLODClamp(Tex->Metadata);
+  auto MinLODClamp = ctx.binding.HasConstantZeroMinLODClamp()
+      ? air.getFloat(0.0f)
+      : DecodeTextureMinLODClamp(Tex->Metadata);
   if (sample.min_lod_clamp) {
     auto ShaderClamp = LoadOperand(sample.min_lod_clamp.value(), kMaskComponentX);
     MinLODClamp = air.CreateFPBinOp(AIRBuilder::fmax, MinLODClamp, ShaderClamp);
@@ -2029,7 +2037,9 @@ Converter::operator()(const InstCalcLOD &lod) {
 
   auto SamplerHandle = Sampler->Handle;
 
-  auto MinLODClamp = DecodeTextureMinLODClamp(Tex->Metadata);
+  auto MinLODClamp = ctx.binding.HasConstantZeroMinLODClamp()
+      ? air.getFloat(0.0f)
+      : DecodeTextureMinLODClamp(Tex->Metadata);
 
   llvm::Value *Coord = nullptr;
 
@@ -2942,16 +2952,13 @@ Converter::UseFastMath(bool OptOut) {
 
   /**
   TODO(airconv): provides option to allow NaN/INF
-  TODO(invariance-analysis): for now fp contraction&refactoring is simply disabled for pre-raster stage to reduce the
-  chance of depth prepass z-fighting. However if the game (e.g. SotTR) uses two versions of expression (mul+add vs. fma)
-  this is not handled yet (need further investigation, probably need a pass for un-fuse/re-fuse)
+  Note: pre-raster SV_Position / SV_ClipDistance backward slice has AllowContract/Reassoc/Reciprocal
+  stripped by StrictPositionFPPass right after SROA to preserve depth-prepass invariance while
+  keeping full FMA contraction and fast reciprocal on non-position VS/HS/DS/GS math.
   */
-  if (ctx.shader_type == microsoft::D3D11_SB_COMPUTE_SHADER || ctx.shader_type == microsoft::D3D10_SB_PIXEL_SHADER) {
-    FMF.setAllowContract();
-    FMF.setAllowReassoc();
-    FMF.setAllowReciprocal();
-  }
-
+  FMF.setAllowContract();
+  FMF.setAllowReassoc();
+  FMF.setAllowReciprocal();
   FMF.setApproxFunc();
   FMF.setNoSignedZeros();
   ir.setFastMathFlags(FMF);

@@ -11,6 +11,8 @@ using namespace llvm::air;
 
 class SM50BindingMap : public BindingMap {
 public:
+  virtual bool HasConstantZeroMinLODClamp() const { return true; }
+
   llvm::Value *
   GetArgument(llvm::air::AIRBuilder &AIR, uint32_t TableIndex, uint32_t Index) {
     auto Fn = AIR.builder.GetInsertBlock()->getParent();

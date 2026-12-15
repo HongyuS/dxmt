@@ -57,6 +57,8 @@ public:
   GetUAVBuffer(llvm::air::AIRBuilder &Builder, RangeId Range, llvm::Value *Index) = 0;
   virtual llvm::Optional<CounterDescriptor>
   GetUAVCounter(llvm::air::AIRBuilder &Builder, RangeId Range, llvm::Value *Index) = 0;
+  // True when texture SRV metadata never carries a non-zero ResourceMinLODClamp (e.g. D3D11 SM50 table).
+  virtual bool HasConstantZeroMinLODClamp() const { return false; }
 };
 
 } // namespace dxmt::dxbc

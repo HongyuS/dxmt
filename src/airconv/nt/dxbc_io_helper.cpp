@@ -162,6 +162,13 @@ IOHelper::InitializeInput(uint32_t with_fnarg_at, uint32_t to_reg, uint32_t mask
         cast<llvm::FixedVectorType>(arg->getType())->getNumElements() == 4) {
       auto w_component = ir.CreateExtractElement(arg, 3);
       auto rcp_w = ir.CreateFDiv(air.getFloat(1.0f), w_component);
+      if (auto *rcp_inst = llvm::dyn_cast<llvm::Instruction>(rcp_w)) {
+        llvm::FastMathFlags fmf;
+        fmf.setAllowReciprocal();
+        fmf.setNoSignedZeros();
+        fmf.setApproxFunc();
+        rcp_inst->copyFastMathFlags(fmf);
+      }
       arg = ir.CreateInsertElement(arg, rcp_w, 3);
     }
     return StoreAtVec4ArrayMasked(io.input.ptr_float4, air.getInt(to_reg), arg, mask);
@@ -215,49 +222,151 @@ IOHelper::PullVertexInput(
     uint32_t vbuf_table_arg_index, uint32_t to_reg_unused, uint32_t mask, SM50_IA_INPUT_ELEMENT element_info,
     uint32_t slot_mask
 ) {
+  pending_vertex_pulls.push_back({vbuf_table_arg_index, mask, element_info, slot_mask});
+  return llvm::Error::success();
+}
+
+llvm::Error
+IOHelper::FlushVertexPulls() {
+  if (pending_vertex_pulls.empty())
+    return llvm::Error::success();
+
   auto &builder = ir;
-  llvm::Value *index;             // uint
-  if (element_info.step_function) // per_instance
-  {
-    if (element_info.step_rate) {
-      index = builder.CreateAdd(
-          io.base_instance_id, builder.CreateUDiv(io.instance_id, builder.getInt32(element_info.step_rate))
-      );
-    } else {
-      // 0 takes special meaning, that the instance data should never be
-      // stepped at all
-      index = io.base_instance_id;
+  auto pulls = std::move(pending_vertex_pulls);
+  pending_vertex_pulls.clear();
+
+  // Group vertex attribute pulls by (vbuf_table_arg_index, VB slot) so each VB slot
+  // emits a single descriptor load and a single uniform `if (base != null)` branch.
+  struct SlotKey {
+    uint32_t table_arg;
+    uint32_t slot;
+    uint32_t slot_mask;
+  };
+  llvm::SmallVector<SlotKey, 8> slot_order;
+  llvm::SmallVector<llvm::SmallVector<size_t, 8>, 8> slot_groups;
+
+  for (size_t i = 0; i < pulls.size(); i++) {
+    const auto &p = pulls[i];
+    size_t group_idx = slot_order.size();
+    for (size_t g = 0; g < slot_order.size(); g++) {
+      if (slot_order[g].table_arg == p.vbuf_table_arg_index && slot_order[g].slot == p.element_info.slot) {
+        group_idx = g;
+        break;
+      }
     }
-  } else {
-    index = io.vertex_id_with_base;
+    if (group_idx == slot_order.size()) {
+      slot_order.push_back({p.vbuf_table_arg_index, p.element_info.slot, p.slot_mask});
+      slot_groups.emplace_back();
+    }
+    slot_groups[group_idx].push_back(i);
   }
-  if (!io.vertex_buffer_table) {
-    io.vertex_buffer_table = builder.CreateBitCast(
-        function->getArg(vbuf_table_arg_index),
-        types._dxmt_vertex_buffer_entry->getPointerTo((uint32_t)air::AddressSpace::constant)
-    );
-  }
-  unsigned int shift = 32u - element_info.slot;
-  unsigned int vertex_buffer_entry_index = element_info.slot ? __builtin_popcount((slot_mask << shift) >> shift) : 0;
-  auto vertex_buffer_table = io.vertex_buffer_table;
-  auto vertex_buffer_entry = builder.CreateLoad(
-      types._dxmt_vertex_buffer_entry,
-      builder.CreateConstGEP1_32(types._dxmt_vertex_buffer_entry, vertex_buffer_table, vertex_buffer_entry_index)
-  );
-  auto base_addr = builder.CreateExtractValue(vertex_buffer_entry, {0});
-  auto stride = builder.CreateExtractValue(vertex_buffer_entry, {1});
-  auto byte_offset =
-      builder.CreateAdd(builder.CreateMul(stride, index), builder.getInt32(element_info.aligned_byte_offset));
+
   air::VertexPuller puller(air, *function->getParent());
-  auto vec4 = puller.PullVec4((air::MTLVertexFormat)element_info.format, base_addr, byte_offset);
-  if (vec4->getType() == types._float4) {
-    return StoreAtVec4ArrayMasked(io.input.ptr_float4, builder.getInt32(element_info.reg), vec4, mask);
-  } else if (vec4->getType() == types._int4) {
-    return StoreAtVec4ArrayMasked(io.input.ptr_int4, builder.getInt32(element_info.reg), vec4, mask);
-  } else {
-    return llvm::make_error<UnsupportedFeature>("unexpected value type from vertex puller");
+
+  for (size_t g = 0; g < slot_order.size(); g++) {
+    const auto &key = slot_order[g];
+    const auto &indices = slot_groups[g];
+
+    if (!io.vertex_buffer_table) {
+      io.vertex_buffer_table = builder.CreateBitCast(
+          function->getArg(key.table_arg),
+          types._dxmt_vertex_buffer_entry->getPointerTo((uint32_t)air::AddressSpace::constant)
+      );
+    }
+
+    unsigned int shift = 32u - key.slot;
+    unsigned int vertex_buffer_entry_index = key.slot ? __builtin_popcount((key.slot_mask << shift) >> shift) : 0;
+    auto vertex_buffer_entry = builder.CreateLoad(
+        types._dxmt_vertex_buffer_entry,
+        builder.CreateConstGEP1_32(types._dxmt_vertex_buffer_entry, io.vertex_buffer_table, vertex_buffer_entry_index)
+    );
+    auto base_addr = builder.CreateExtractValue(vertex_buffer_entry, {0});
+    auto stride = builder.CreateExtractValue(vertex_buffer_entry, {1});
+
+    auto *entry_bb = builder.GetInsertBlock();
+    auto *pull_bb = llvm::BasicBlock::Create(
+        builder.getContext(), "vertex_pull_slot" + std::to_string(key.slot) + "_start", entry_bb->getParent()
+    );
+    auto *done_bb = llvm::BasicBlock::Create(
+        builder.getContext(), "vertex_pull_slot" + std::to_string(key.slot) + "_done", entry_bb->getParent()
+    );
+
+    builder.CreateCondBr(builder.CreateIsNull(base_addr), done_bb, pull_bb);
+    builder.SetInsertPoint(pull_bb);
+
+    // Cache `stride * index` per (step_function, step_rate) within this VB slot.
+    struct StepOffset {
+      uint32_t step_function;
+      uint32_t step_rate;
+      llvm::Value *base_offset;
+    };
+    llvm::SmallVector<StepOffset, 2> step_offsets;
+    auto get_base_offset = [&](const SM50_IA_INPUT_ELEMENT &elem) -> llvm::Value * {
+      uint32_t sf = elem.step_function;
+      uint32_t sr = sf ? elem.step_rate : 0u;
+      for (const auto &so : step_offsets) {
+        if (so.step_function == sf && so.step_rate == sr)
+          return so.base_offset;
+      }
+      llvm::Value *index;
+      if (sf) {
+        if (sr) {
+          index = builder.CreateAdd(
+              io.base_instance_id, builder.CreateUDiv(io.instance_id, builder.getInt32(sr))
+          );
+        } else {
+          // 0 takes special meaning: instance data should never be stepped at all
+          index = io.base_instance_id;
+        }
+      } else {
+        index = io.vertex_id_with_base;
+      }
+      llvm::Value *base_off = builder.CreateMul(stride, index);
+      step_offsets.push_back({sf, sr, base_off});
+      return base_off;
+    };
+
+    llvm::SmallVector<llvm::Value *, 8> pulled_values;
+    pulled_values.reserve(indices.size());
+    for (size_t idx : indices) {
+      const auto &elem = pulls[idx].element_info;
+      auto *base_off = get_base_offset(elem);
+      auto *byte_offset =
+          elem.aligned_byte_offset ? builder.CreateAdd(base_off, builder.getInt32(elem.aligned_byte_offset)) : base_off;
+      pulled_values.push_back(puller.PullVec4Checked((air::MTLVertexFormat)elem.format, base_addr, byte_offset));
+    }
+
+    auto *pull_end_bb = builder.GetInsertBlock();
+    builder.CreateBr(done_bb);
+    builder.SetInsertPoint(done_bb);
+
+    llvm::SmallVector<llvm::PHINode *, 8> phis;
+    phis.reserve(indices.size());
+    for (size_t j = 0; j < indices.size(); j++) {
+      auto *val = pulled_values[j];
+      auto *phi = builder.CreatePHI(val->getType(), 2);
+      phi->addIncoming(llvm::ConstantAggregateZero::get(val->getType()), entry_bb);
+      phi->addIncoming(val, pull_end_bb);
+      phis.push_back(phi);
+    }
+
+    for (size_t j = 0; j < indices.size(); j++) {
+      const auto &p = pulls[indices[j]];
+      auto *phi = phis[j];
+      if (phi->getType() == types._float4) {
+        if (auto err = StoreAtVec4ArrayMasked(io.input.ptr_float4, builder.getInt32(p.element_info.reg), phi, p.mask))
+          return err;
+      } else if (phi->getType() == types._int4) {
+        if (auto err = StoreAtVec4ArrayMasked(io.input.ptr_int4, builder.getInt32(p.element_info.reg), phi, p.mask))
+          return err;
+      } else {
+        return llvm::make_error<UnsupportedFeature>("unexpected value type from vertex puller");
+      }
+    }
   }
-};
+
+  return llvm::Error::success();
+}
 
 llvm::Error
 IOHelper::InitializeVertexIDInput(uint32_t to_reg, uint32_t mask) {
@@ -480,7 +589,7 @@ Prologues::Run(IOHelper &IO) {
     if (auto err = fn(IO))
       return err;
   }
-  return llvm::Error::success();
+  return IO.FlushVertexPulls();
 }
 
 llvm::Expected<llvm::Value *>

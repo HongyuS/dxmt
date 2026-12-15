@@ -33,6 +33,8 @@ public:
       SM50_IA_INPUT_ELEMENT ElementInfo, uint32_t SlotMask
   );
 
+  llvm::Error FlushVertexPulls();
+
   llvm::Error InitializeVertexIDInput(uint32_t ToRegister, uint32_t Mask);
 
   llvm::Error InitializeInstanceIDInput(uint32_t ToRegister, uint32_t Mask);
@@ -102,6 +104,14 @@ private:
 
   /* Legacy */
   io_binding_map &io;
+
+  struct PendingVertexPull {
+    uint32_t vbuf_table_arg_index;
+    uint32_t mask;
+    SM50_IA_INPUT_ELEMENT element_info;
+    uint32_t slot_mask;
+  };
+  std::vector<PendingVertexPull> pending_vertex_pulls;
 };
 
 using PrologueFn = std::function<llvm::Error(IOHelper &)>;

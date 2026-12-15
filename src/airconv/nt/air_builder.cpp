@@ -2141,11 +2141,11 @@ AIRBuilder::CreateAtomicRMW(AtomicRMWInst::BinOp Op, Value *Ptr, Value *Val) {
   switch (TyPtr->getAddressSpace()) {
   case 1:
     FnName += "global.";
-    MemFlags = getInt(3);
+    MemFlags = getInt(2); // memory_scope_device
     break;
   case 3:
     FnName += "local.";
-    MemFlags = getInt(1);
+    MemFlags = getInt(1); // memory_scope_threadgroup
     break;
   default:
     debug << "invalid operation: atomicrmw: not a valid address space.\n";
