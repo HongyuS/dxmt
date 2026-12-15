@@ -1237,47 +1237,41 @@ initialize(
       dxmt::dxbc::fill_gs_reflection(shader.get(), pRefl->GeometryShader);
       break;
     case microsoft::D3D11_SB_HULL_SHADER: {
-      auto threads_per_patch = next_pow2(shader->hull_maximum_threads_per_patch);
-      if (threads_per_patch > 32) {
+      uint32_t threads_per_patch = std::max(1u, shader->hull_maximum_threads_per_patch);
+      if (threads_per_patch > 256) {
         errorOut << "Threadgroup size of tessellation pipeline is too large.";
         SM50_RETURN_ERROR(errorObj, ppError, 1);
       }
-      auto patch_per_group = 32 / threads_per_patch;
-      float max_tesselation_factor = shader->max_tesselation_factor;
-
-      while (estimate_payload_size(shader.get(), max_tesselation_factor, patch_per_group) > 16384) {
-        if (patch_per_group == 1) {
-          if (max_tesselation_factor > 1.0f) {
-            max_tesselation_factor = std::max(max_tesselation_factor - 2.0f, 1.0f);
-          } else {
-            errorOut << "Payload size of tessellation pipeline is too large.";
-            SM50_RETURN_ERROR(errorObj, ppError, 1);
-          }
-        } else {
-          patch_per_group = patch_per_group >> 1;
-        }
+      if (estimate_payload_size(shader.get(), shader->max_tesselation_factor, 1) > 16256) {
+        errorOut << "Payload size of tessellation pipeline is too large.";
+        SM50_RETURN_ERROR(errorObj, ppError, 1);
       }
-      shader->hull_maximum_threads_per_patch = 32 / patch_per_group;
-      shader->max_tesselation_factor = max_tesselation_factor;
-      pRefl->ThreadsPerPatch = shader->hull_maximum_threads_per_patch;
+      shader->hull_maximum_threads_per_patch = threads_per_patch;
+      bool has_cp_tgsm = shader->shader_info.no_control_point_phase_passthrough &&
+                         shader->shader_info.output_control_point_read;
+      pRefl->ThreadsPerPatch = threads_per_patch;
       pRefl->Tessellator = {
           .Partition = shader->tessellation_partition,
           .MaxFactor = shader->max_tesselation_factor,
           .OutputPrimitive = (MTL_TESSELLATOR_OUTPUT_PRIMITIVE)shader->tessellator_output_primitive,
+          .Domain = (uint8_t)shader->tessellation_domain,
+          .InputControlPointCount = (uint8_t)std::min(shader->input_control_point_count, 32u),
+          .OutputControlPointCount = (uint8_t)std::min(shader->output_control_point_count, 32u),
+          .MaxPatchConstantOutputReg = (uint8_t)((shader->max_patch_constant_output_register & 0x7Fu) |
+                                                 (has_cp_tgsm ? 0x80u : 0u)),
       };
       break;
     }
     case microsoft::D3D11_SB_DOMAIN_SHADER: {
-      uint32_t max_potential_tess_factor = 1;
-
-      for (int tess_factor = 1; tess_factor <= 64; tess_factor++) {
-        auto x = estimate_mesh_size(shader.get(), tess_factor);
-        if (x > 32768)
-          break;
-        max_potential_tess_factor = tess_factor;
-      }
-
-      pRefl->PostTessellator = {.MaxPotentialTessFactor = max_potential_tess_factor};
+      uint32_t default_mesh_tg = dxmt::dxbc::compute_ts_mesh_tg_size(
+          shader->max_output_register, (uint32_t)shader->clip_distance_scalars.size(), false, false
+      );
+      pRefl->PostTessellator = {
+          .MaxPotentialTessFactor = 64u,
+          .MaxPatchConstantInputReg = shader->max_input_register,
+          .NumClipDistanceScalars = (uint32_t)shader->clip_distance_scalars.size(),
+          .DefaultMeshThreadgroupSize = default_mesh_tg,
+      };
       break;
     }
     default:

@@ -1253,48 +1253,41 @@ AIRCONV_API int SM50Initialize(
       pRefl->ThreadgroupSize[2] = sm50_shader->threadgroup_size[2];
     }
     if (sm50_shader->shader_type == microsoft::D3D11_SB_HULL_SHADER) {
-      auto threads_per_patch = next_pow2(sm50_shader->hull_maximum_threads_per_patch);
-      if (threads_per_patch > 32) {
+      uint32_t threads_per_patch = std::max(1u, sm50_shader->hull_maximum_threads_per_patch);
+      if (threads_per_patch > 256) {
         errorOut << "Threadgroup size of tessellation pipeline is too large.";
         SM50_RETURN_ERROR(errorObj, ppError, 1);
       }
-      auto patch_per_group = 32 / threads_per_patch;
-      float max_tesselation_factor = sm50_shader->max_tesselation_factor;
-
-      while (estimate_payload_size(sm50_shader.get(), max_tesselation_factor, patch_per_group) > 16384) {
-        if (patch_per_group == 1) {
-          if (max_tesselation_factor > 1.0f) {
-            max_tesselation_factor = std::max(max_tesselation_factor - 2.0f, 1.0f);
-          } else {
-            errorOut << "Payload size of tessellation pipeline is too large.";
-            SM50_RETURN_ERROR(errorObj, ppError, 1);
-          }
-        } else {
-          patch_per_group = patch_per_group >> 1;
-        }
+      if (estimate_payload_size(sm50_shader.get(), sm50_shader->max_tesselation_factor, 1) > 16256) {
+        errorOut << "Payload size of tessellation pipeline is too large.";
+        SM50_RETURN_ERROR(errorObj, ppError, 1);
       }
-      sm50_shader->hull_maximum_threads_per_patch = 32 / patch_per_group;
-      sm50_shader->max_tesselation_factor = max_tesselation_factor;
+      sm50_shader->hull_maximum_threads_per_patch = threads_per_patch;
 
-      pRefl->ThreadsPerPatch = sm50_shader->hull_maximum_threads_per_patch;
+      bool has_cp_tgsm = sm50_shader->shader_info.no_control_point_phase_passthrough &&
+                         sm50_shader->shader_info.output_control_point_read;
+      pRefl->ThreadsPerPatch = threads_per_patch;
       pRefl->Tessellator = {
         .Partition = sm50_shader->tessellation_partition,
         .MaxFactor = sm50_shader->max_tesselation_factor,
-        .OutputPrimitive = (MTL_TESSELLATOR_OUTPUT_PRIMITIVE
-        )sm50_shader->tessellator_output_primitive,
+        .OutputPrimitive = (MTL_TESSELLATOR_OUTPUT_PRIMITIVE)sm50_shader->tessellator_output_primitive,
+        .Domain = (uint8_t)sm50_shader->tessellation_domain,
+        .InputControlPointCount = (uint8_t)std::min(sm50_shader->input_control_point_count, 32u),
+        .OutputControlPointCount = (uint8_t)std::min(sm50_shader->output_control_point_count, 32u),
+        .MaxPatchConstantOutputReg = (uint8_t)((sm50_shader->max_patch_constant_output_register & 0x7Fu) |
+                                               (has_cp_tgsm ? 0x80u : 0u)),
       };
     }
     if (sm50_shader->shader_type == microsoft::D3D11_SB_DOMAIN_SHADER) {
-      uint32_t max_potential_tess_factor = 1;
-
-      for (int tess_factor = 1; tess_factor <= 64; tess_factor++) {
-        auto x = estimate_mesh_size(sm50_shader.get(), tess_factor);
-        if (x > 32768)
-          break;
-        max_potential_tess_factor = tess_factor;
-      }
-
-      pRefl->PostTessellator = {.MaxPotentialTessFactor = max_potential_tess_factor};
+      uint32_t default_mesh_tg = compute_ts_mesh_tg_size(
+          sm50_shader->max_output_register, (uint32_t)sm50_shader->clip_distance_scalars.size(), false, false
+      );
+      pRefl->PostTessellator = {
+        .MaxPotentialTessFactor = 64u,
+        .MaxPatchConstantInputReg = sm50_shader->max_input_register,
+        .NumClipDistanceScalars = (uint32_t)sm50_shader->clip_distance_scalars.size(),
+        .DefaultMeshThreadgroupSize = default_mesh_tg,
+      };
     }
     if (sm50_shader->shader_type == microsoft::D3D10_SB_GEOMETRY_SHADER) {
       if (binding_cbuffer_mask || binding_sampler_mask || binding_uav_mask || binding_srv_hi_mask ||

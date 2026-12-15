@@ -73,6 +73,10 @@ struct MTL_TESSELLATOR_REFLECTION {
   uint32_t Partition;
   float MaxFactor;
   enum MTL_TESSELLATOR_OUTPUT_PRIMITIVE OutputPrimitive;
+  uint8_t Domain;
+  uint8_t InputControlPointCount;
+  uint8_t OutputControlPointCount;
+  uint8_t MaxPatchConstantOutputReg; /* bits 0..6: reg count, bit 7: has_cp_tgsm */
 };
 
 struct MTL_GEOMETRY_SHADER_PASS_THROUGH {
@@ -103,6 +107,9 @@ struct MTL_GEOMETRY_SHADER_REFLECTION {
 
 struct MTL_POST_TESSELLATOR_REFLECTION {
   uint32_t MaxPotentialTessFactor;
+  uint32_t MaxPatchConstantInputReg;
+  uint32_t NumClipDistanceScalars;
+  uint32_t DefaultMeshThreadgroupSize;
 };
 
 struct MTL_PIXEL_SHADER_REFLECTION {
@@ -333,6 +340,8 @@ struct SM50_SHADER_PSO_TESSELLATOR_DATA {
   enum SM50_SHADER_COMPILATION_ARGUMENT_TYPE type;
   uint32_t max_potential_tess_factor;
   uint32_t mesh_tg_size;
+  uint32_t patch_per_group;
+  uint32_t ds_pc_reg_count_plus_one; /* 0 = use HS max_patch_constant_output_register, k+1 = k regs */
 };
 
 struct SM50_SHADER_ROOT_SIGNATURE_DATA {

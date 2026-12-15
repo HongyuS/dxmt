@@ -464,6 +464,14 @@ size_t estimate_payload_size(SM50ShaderInternal *pHullStage, float factor, uint3
 
 size_t estimate_mesh_size(SM50ShaderInternal *pDomainStage, uint32_t max_potential_factor_int);
 
+uint32_t compute_ts_mesh_tg_size(
+    uint32_t ds_max_output_register, uint32_t clip_distance_scalars, bool has_prim_out, bool is_point
+);
+
+uint32_t compute_ts_max_slots_per_patch(
+    uint32_t domain, uint32_t output_primitive, uint32_t max_tess_factor_int
+);
+
 std::unique_ptr<BindingMap> setup_binding_table2(
     const ShaderInfo *shader_info, air::FunctionSignatureBuilder &func_signature, llvm::Module &module,
     uint32_t argbuffer_constant_slot = SM50_BINDING_INDEX_CONSTANT_BUFFER, uint32_t argbuffer_slot = SM50_BINDING_INDEX_ARGUMENT_TABLE

@@ -9,69 +9,74 @@
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Value.h"
 #include "llvm/Support/AtomicOrdering.h"
+#include <algorithm>
 
 namespace dxmt::dxbc {
 
-struct TessMeshWorkload {
-  short inner0[2];
-  short inner1[2];
-  short outer0[2];
-  short outer1[2];
-  int inner_factor;
-  int outer_factor;
-  char inner_factor_i;
-  char outer_factor_i;
-  bool has_complement;
-  bool padding;
-  short inner2[2];
-  short inner3[2];
-  short outer2[2];
-  short outer3[2];
-  int inner_factor_23;
-  int outer_factor_23;
-  char inner_factor_23_i;
-  char outer_factor_23_i;
-  short patch_index;
+namespace {
+
+enum class TsTopoKind : uint32_t {
+  TriangleCW = 0,
+  TriangleCCW = 1,
+  Line = 2,
+  Point = 3,
 };
 
 TessellatorPartitioning
 get_partitioning(SM50ShaderInternal *pHullStage) {
-  TessellatorPartitioning partitioning;
   switch (pHullStage->tessellation_partition) {
   case microsoft::D3D11_SB_TESSELLATOR_PARTITIONING_POW2:
-    partitioning = TessellatorPartitioning::pow2;
-    break;
+    return TessellatorPartitioning::pow2;
   case microsoft::D3D11_SB_TESSELLATOR_PARTITIONING_FRACTIONAL_ODD:
-    partitioning = TessellatorPartitioning::fractional_odd;
-    break;
+    return TessellatorPartitioning::fractional_odd;
   case microsoft::D3D11_SB_TESSELLATOR_PARTITIONING_FRACTIONAL_EVEN:
-    partitioning = TessellatorPartitioning::fractional_even;
-    break;
+    return TessellatorPartitioning::fractional_even;
   default:
-    partitioning = TessellatorPartitioning::integer;
-    break;
+    return TessellatorPartitioning::integer;
   }
-  return partitioning;
 }
 
-TessellatorOutputPrimitive
-get_output_primitive(SM50ShaderInternal *pHullStage) {
-  TessellatorOutputPrimitive primitive;
+TsTopoKind
+get_topo_kind(SM50ShaderInternal *pHullStage) {
   switch (pHullStage->tessellator_output_primitive) {
   case microsoft::D3D11_SB_TESSELLATOR_OUTPUT_LINE:
-    primitive = TessellatorOutputPrimitive::line;
-    break;
+    return TsTopoKind::Line;
   case microsoft::D3D11_SB_TESSELLATOR_OUTPUT_TRIANGLE_CW:
-    primitive = TessellatorOutputPrimitive::triangle;
-    break;
+    return TsTopoKind::TriangleCW;
   case microsoft::D3D11_SB_TESSELLATOR_OUTPUT_TRIANGLE_CCW:
-    primitive = TessellatorOutputPrimitive::triangle_ccw;
-    break;
+    return TsTopoKind::TriangleCCW;
   default:
-    primitive = TessellatorOutputPrimitive::point;
-    break;
+    return TsTopoKind::Point;
   }
-  return primitive;
+}
+
+const char *
+get_partition_suffix(TessellatorPartitioning p) {
+  switch (p) {
+  case TessellatorPartitioning::integer:
+    return "integer";
+  case TessellatorPartitioning::pow2:
+    return "pow2";
+  case TessellatorPartitioning::fractional_odd:
+    return "odd";
+  case TessellatorPartitioning::fractional_even:
+    return "even";
+  }
+  return "integer";
+}
+
+uint32_t
+get_desc_u32s(uint32_t domain, TessellatorPartitioning part) {
+  if (part == TessellatorPartitioning::integer || part == TessellatorPartitioning::pow2)
+    return 2u;
+  switch (domain) {
+  case microsoft::D3D11_SB_TESSELLATOR_DOMAIN_QUAD:
+    return 7u;
+  case microsoft::D3D11_SB_TESSELLATOR_DOMAIN_ISOLINE:
+    return 3u;
+  default:
+    return 5u;
+  }
 }
 
 uint32_t
@@ -79,89 +84,41 @@ get_integer_factor(float factor, SM50ShaderInternal *pHullStage) {
   uint32_t integer_factor = 0;
   switch (pHullStage->tessellation_partition) {
   case microsoft::D3D11_SB_TESSELLATOR_PARTITIONING_UNDEFINED:
-    return 0;
+    return 1;
   case microsoft::D3D11_SB_TESSELLATOR_PARTITIONING_INTEGER: {
-    factor = std::clamp<float>(factor, 1.0, 64.0);
-    integer_factor = std::ceil(factor);
+    factor = std::clamp<float>(factor, 1.0f, 64.0f);
+    integer_factor = (uint32_t)std::ceil(factor);
     break;
   }
   case microsoft::D3D11_SB_TESSELLATOR_PARTITIONING_POW2: {
-    integer_factor = std::clamp<float>(factor, 1.0, 64.0);
-    integer_factor = integer_factor == 1 ? 1 : 1 << (32 - __builtin_clz(integer_factor - 1));
+    uint32_t c = (uint32_t)std::ceil(std::clamp<float>(factor, 1.0f, 64.0f));
+    integer_factor = c <= 1u ? 1u : (1u << (32 - __builtin_clz(c - 1u)));
     break;
   }
   case microsoft::D3D11_SB_TESSELLATOR_PARTITIONING_FRACTIONAL_ODD: {
-    factor = std::clamp<float>(factor, 1.0, 63.0);
-    integer_factor = std::ceil(factor);
-    integer_factor = integer_factor & 1 ? integer_factor : integer_factor + 1;
+    factor = std::clamp<float>(factor, 1.0f, 63.0f);
+    integer_factor = (uint32_t)std::ceil(factor);
+    integer_factor = (integer_factor & 1u) ? integer_factor : integer_factor + 1u;
     break;
   }
   case microsoft::D3D11_SB_TESSELLATOR_PARTITIONING_FRACTIONAL_EVEN: {
-    factor = std::clamp<float>(factor, 2.0, 64.0);
-    integer_factor = std::ceil(factor);
-    integer_factor = integer_factor & 1 ? integer_factor + 1 : integer_factor;
+    factor = std::clamp<float>(factor, 2.0f, 64.0f);
+    integer_factor = (uint32_t)std::ceil(factor);
+    integer_factor = (integer_factor & 1u) ? integer_factor + 1u : integer_factor;
     break;
   }
   }
-  return integer_factor;
-}
-
-uint32_t
-get_max_potential_workload_count(uint32_t max_tess_factor, SM50ShaderInternal *pHullStage) {
-
-  switch (pHullStage->tessellation_domain) {
-  case microsoft::D3D11_SB_TESSELLATOR_DOMAIN_UNDEFINED:
-  case microsoft::D3D11_SB_TESSELLATOR_DOMAIN_ISOLINE:
-    return 0;
-  case microsoft::D3D11_SB_TESSELLATOR_DOMAIN_TRI:
-    return std::ceil((max_tess_factor - 1) / 4.0) * 3 + (max_tess_factor & 1);
-  case microsoft::D3D11_SB_TESSELLATOR_DOMAIN_QUAD:
-    return max_tess_factor + ((max_tess_factor & 1) == 0);
-  }
-}
-
-size_t
-estimate_payload_size(SM50ShaderInternal *pHullStage, float factor, uint32_t patch_per_group) {
-  auto max_hs_output_register = pHullStage->max_output_register;
-  auto cp_size_per_point = sizeof(uint32_t) * 4 * max_hs_output_register;
-  auto cp_size_per_patch = cp_size_per_point * pHullStage->output_control_point_count;
-  auto cp_size_per_group = cp_size_per_patch * patch_per_group;
-  auto pc_size_per_patch = sizeof(uint32_t) * pHullStage->patch_constant_scalars.size();
-  auto pc_size_per_group = pc_size_per_patch * patch_per_group;
-
-  auto factor_int = get_integer_factor(factor, pHullStage);
-  uint32_t max_workload_count = get_max_potential_workload_count(factor_int, pHullStage);
-  constexpr uint32_t size_workload_info = sizeof(TessMeshWorkload);
-
-  return cp_size_per_group + pc_size_per_group + sizeof(uint32_t) +
-         max_workload_count * patch_per_group * size_workload_info;
-};
-
-size_t estimate_mesh_size(SM50ShaderInternal *pDomainStage, uint32_t max_potential_factor_int) {
-  /*
-  to calculate mesh size:
-  max_vertex_count * size_per_vertex
-  = calc_max_vertex_count(tess_factor) * ds_output_register_count * sizeof(vec4)
-
-  NOTE: it assumes 1.all output registers are vec4 2.primitive count <= vertex count
-  */
-  size_t size_per_vertex = pDomainStage->max_output_register * 16;
-  size_t max_edge_point = max_potential_factor_int + 1;
-  return ((max_edge_point + 2 - (max_edge_point & 1)) * 2 + 1) * size_per_vertex;
+  return std::clamp(integer_factor, 1u, 64u);
 }
 
 std::pair<float, uint32_t>
 get_final_maxtessfactor(SM50ShaderInternal *pHullStage, SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs) {
-  /*
-  the factor received by domain (mesh) shader will be strictly less or equal to returned value
-  so we can reserve enough spaces for output mesh
-  */
   float maxtessfactor = pHullStage->max_tesselation_factor;
   uint32_t maxtessfactor_int = get_integer_factor(maxtessfactor, pHullStage);
   SM50_SHADER_PSO_TESSELLATOR_DATA *pso_tess = nullptr;
   if (args_get_data<SM50_SHADER_PSO_TESSELLATOR, SM50_SHADER_PSO_TESSELLATOR_DATA>(pArgs, &pso_tess) &&
-      maxtessfactor_int > pso_tess->max_potential_tess_factor) {
-    maxtessfactor = pso_tess->max_potential_tess_factor;
+      pso_tess->max_potential_tess_factor > 0 && maxtessfactor_int > pso_tess->max_potential_tess_factor) {
+    maxtessfactor = (float)pso_tess->max_potential_tess_factor;
     do {
       maxtessfactor_int = get_integer_factor(maxtessfactor, pHullStage);
       if (maxtessfactor_int <= pso_tess->max_potential_tess_factor)
@@ -169,9 +126,413 @@ get_final_maxtessfactor(SM50ShaderInternal *pHullStage, SM50_SHADER_COMPILATION_
       maxtessfactor = maxtessfactor - 1.0f;
     } while (maxtessfactor > 1.0f);
     auto minimal_factor = get_integer_factor(1.0f, pHullStage);
-    return {minimal_factor, minimal_factor};
+    return {(float)minimal_factor, minimal_factor};
   }
   return {maxtessfactor, maxtessfactor_int};
+}
+
+struct TsResolvedConfig {
+  float final_max_tess_factor;
+  uint32_t max_tess_factor_int;
+  uint32_t threads_per_patch;
+  uint32_t patch_per_group;
+  uint32_t mesh_tg_size;
+  uint32_t max_verts;
+  uint32_t mesh_stride;
+  uint32_t pc_reg_count;
+  uint32_t desc_u32s;
+  uint32_t max_slots_per_patch;
+  uint32_t max_mesh_grid;
+  TessellatorPartitioning partition;
+  TsTopoKind topo;
+};
+
+TsResolvedConfig
+resolve_ts_config(
+    SM50ShaderInternal *pHullStage, SM50ShaderInternal *pDomainStage, SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs,
+    bool has_prim_out
+) {
+  TsResolvedConfig cfg{};
+  auto [max_f, max_f_int] = get_final_maxtessfactor(pHullStage, pArgs);
+  cfg.final_max_tess_factor = max_f;
+  cfg.max_tess_factor_int = max_f_int;
+  cfg.partition = get_partitioning(pHullStage);
+  cfg.topo = get_topo_kind(pHullStage);
+  cfg.desc_u32s = get_desc_u32s(pHullStage->tessellation_domain, cfg.partition);
+  cfg.threads_per_patch = std::max(1u, pHullStage->hull_maximum_threads_per_patch);
+  cfg.max_slots_per_patch = compute_ts_max_slots_per_patch(
+      pHullStage->tessellation_domain, pHullStage->tessellator_output_primitive, max_f_int
+  );
+
+  SM50_SHADER_PSO_TESSELLATOR_DATA *pso_tess = nullptr;
+  args_get_data<SM50_SHADER_PSO_TESSELLATOR, SM50_SHADER_PSO_TESSELLATOR_DATA>(pArgs, &pso_tess);
+
+  bool is_point = (cfg.topo == TsTopoKind::Point);
+  if (pso_tess && pso_tess->mesh_tg_size >= 32u) {
+    cfg.mesh_tg_size = pso_tess->mesh_tg_size;
+  } else if (pDomainStage) {
+    cfg.mesh_tg_size = compute_ts_mesh_tg_size(
+        pDomainStage->max_output_register, (uint32_t)pDomainStage->clip_distance_scalars.size(), has_prim_out, is_point
+    );
+  } else {
+    cfg.mesh_tg_size = 64u;
+  }
+
+  cfg.max_verts = cfg.mesh_tg_size;
+
+  if (cfg.topo == TsTopoKind::Point) {
+    cfg.mesh_stride = cfg.max_verts;
+  } else if (cfg.topo == TsTopoKind::Line) {
+    cfg.mesh_stride = std::max(1u, cfg.max_verts - 1u);
+  } else {
+    cfg.mesh_stride = std::max(1u, cfg.max_verts - 2u);
+  }
+
+  if (pso_tess && pso_tess->ds_pc_reg_count_plus_one > 0u) {
+    cfg.pc_reg_count = std::min(pso_tess->ds_pc_reg_count_plus_one - 1u, pHullStage->max_patch_constant_output_register);
+  } else {
+    cfg.pc_reg_count = pHullStage->max_patch_constant_output_register;
+  }
+
+  if (pso_tess && pso_tess->patch_per_group >= 1u) {
+    cfg.patch_per_group = std::min(pso_tess->patch_per_group, 64u);
+  } else {
+    // Deterministic fallback for callers that do not pass patch_per_group (e.g. D3D12 / CLI)
+    uint32_t cp_bytes = pHullStage->output_control_point_count * pHullStage->max_output_register * 16u;
+    uint32_t pc_bytes = cfg.pc_reg_count * 16u;
+    uint32_t per_patch_payload = cp_bytes + pc_bytes + 4u + cfg.desc_u32s * 4u;
+    uint32_t max_by_payload = (16256u - 16u) / std::max(1u, per_patch_payload);
+    uint32_t max_by_grid = std::max(1u, (1024u * cfg.mesh_stride) / std::max(1u, cfg.max_slots_per_patch));
+    uint32_t max_by_threads = std::max(1u, 32u / cfg.threads_per_patch);
+    cfg.patch_per_group = std::max(1u, std::min({max_by_payload, max_by_grid, max_by_threads, 64u}));
+  }
+
+  uint32_t total_max_slots = cfg.patch_per_group * cfg.max_slots_per_patch;
+  uint32_t raw_grid;
+  if (cfg.topo == TsTopoKind::Point) {
+    raw_grid = (total_max_slots + cfg.mesh_stride - 1u) / cfg.mesh_stride;
+  } else if (cfg.topo == TsTopoKind::Line) {
+    raw_grid = (total_max_slots <= 2u) ? 1u : ((total_max_slots - 2u) / cfg.mesh_stride + 1u);
+  } else {
+    raw_grid = (total_max_slots <= 3u) ? 1u : ((total_max_slots - 3u) / cfg.mesh_stride + 1u);
+  }
+  cfg.max_mesh_grid = std::clamp(raw_grid, 1u, 1024u);
+
+  return cfg;
+}
+
+struct TsPayloadLayout {
+  llvm::StructType *struct_type = nullptr;
+  llvm::ArrayType *hs_cp_point_type = nullptr;
+  llvm::ArrayType *hs_cp_patch_type_float = nullptr;
+  llvm::ArrayType *pc_patch_type = nullptr;
+  llvm::ArrayType *pc_patch_type_float = nullptr;
+  uint32_t struct_size = 0;
+  int hdr_idx = 0;
+  int cp_idx = -1;
+  int pc_idx = -1;
+  int prefix_idx = -1;
+  int desc_idx = -1;
+};
+
+TsPayloadLayout
+build_ts_payload_layout(
+    llvm::LLVMContext &context, llvm::Module &module, air::AirType &types, SM50ShaderInternal *pHullStage,
+    const TsResolvedConfig &cfg
+) {
+  TsPayloadLayout layout{};
+  std::vector<llvm::Type *> fields;
+
+  // Field 0: header [4 x i32] (16 B, 16-byte aligned)
+  layout.hdr_idx = (int)fields.size();
+  fields.push_back(llvm::ArrayType::get(types._int, 4));
+
+  // Optional CP field: [P x [out_cp x [max_hs_out_reg x <4 x i32>]]]
+  if (pHullStage->output_control_point_count > 0 && pHullStage->max_output_register > 0) {
+    layout.hs_cp_point_type = llvm::ArrayType::get(types._int4, pHullStage->max_output_register);
+    auto cp_patch_type = llvm::ArrayType::get(layout.hs_cp_point_type, pHullStage->output_control_point_count);
+    auto cp_group_type = llvm::ArrayType::get(cp_patch_type, cfg.patch_per_group);
+    auto cp_point_float = llvm::ArrayType::get(types._float4, pHullStage->max_output_register);
+    layout.hs_cp_patch_type_float = llvm::ArrayType::get(cp_point_float, pHullStage->output_control_point_count);
+    layout.cp_idx = (int)fields.size();
+    fields.push_back(cp_group_type);
+  }
+
+  // Optional PC field: [P x [pc_reg_count x <4 x i32>]]
+  if (cfg.pc_reg_count > 0) {
+    layout.pc_patch_type = llvm::ArrayType::get(types._int4, cfg.pc_reg_count);
+    layout.pc_patch_type_float = llvm::ArrayType::get(types._float4, cfg.pc_reg_count);
+    auto pc_group_type = llvm::ArrayType::get(layout.pc_patch_type, cfg.patch_per_group);
+    layout.pc_idx = (int)fields.size();
+    fields.push_back(pc_group_type);
+  }
+
+  // Prefix sum table: [P x i32]
+  layout.prefix_idx = (int)fields.size();
+  fields.push_back(llvm::ArrayType::get(types._int, cfg.patch_per_group));
+
+  // Compact patch tessellation descriptors: [P * desc_u32s x i32]
+  layout.desc_idx = (int)fields.size();
+  fields.push_back(llvm::ArrayType::get(types._int, cfg.patch_per_group * cfg.desc_u32s));
+
+  layout.struct_type = llvm::StructType::create(context, fields, "ts_payload", true);
+  uint32_t raw_size = (uint32_t)module.getDataLayout().getTypeAllocSize(layout.struct_type);
+  layout.struct_size = (raw_size + 15u) & ~15u;
+  return layout;
+}
+
+llvm::StructType *
+get_decode_result_struct_type(llvm::LLVMContext &context, llvm::air::AIRBuilder &air) {
+  auto *ty = llvm::StructType::getTypeByName(context, "struct.ts_decode_result");
+  if (!ty) {
+    ty = llvm::StructType::create(
+        context, {air.getFloatTy(), air.getFloatTy(), air.getFloatTy(), air.getIntTy(), air.getIntTy()},
+        "struct.ts_decode_result"
+    );
+  }
+  return ty;
+}
+
+llvm::Value *
+emit_eval_patch_call(
+    llvm::IRBuilder<> &builder, llvm::air::AIRBuilder &air, llvm::Module &module, SM50ShaderInternal *pHullStage,
+    const TsResolvedConfig &cfg, llvm::Value *orig_p, llvm::Value *max_f, const std::array<llvm::Value *, 6> &tf,
+    llvm::Value *tg_desc_ptr
+) {
+  using namespace llvm;
+  auto &ctx = air.getContext();
+  auto attrs = AttributeList::get(
+      ctx, {{~0U, Attribute::get(ctx, Attribute::AttrKind::NoUnwind)},
+            {~0U, Attribute::get(ctx, Attribute::AttrKind::WillReturn)}}
+  );
+
+  std::string fn_name = "dxmt.ts.eval.";
+  SmallVector<Value *, 10> ops;
+  SmallVector<Type *, 10> tys;
+  const char *part_str = get_partition_suffix(cfg.partition);
+  const char *prim_str = (cfg.topo == TsTopoKind::Point) ? ".point" : ".tri";
+
+  ops.push_back(orig_p);
+  ops.push_back(max_f);
+  switch (pHullStage->tessellation_domain) {
+  case microsoft::D3D11_SB_TESSELLATOR_DOMAIN_ISOLINE:
+    fn_name += "iso.";
+    fn_name += part_str;
+    ops.push_back(tf[0]); // detail
+    ops.push_back(tf[1]); // density
+    break;
+  case microsoft::D3D11_SB_TESSELLATOR_DOMAIN_QUAD:
+    fn_name += "quad.";
+    fn_name += part_str;
+    fn_name += prim_str;
+    ops.push_back(tf[4]); // in0
+    ops.push_back(tf[5]); // in1
+    ops.push_back(tf[0]); // out0
+    ops.push_back(tf[1]); // out1
+    ops.push_back(tf[2]); // out2
+    ops.push_back(tf[3]); // out3
+    break;
+  default:
+    fn_name += "tri.";
+    fn_name += part_str;
+    fn_name += prim_str;
+    ops.push_back(tf[3]); // in0
+    ops.push_back(tf[0]); // out0
+    ops.push_back(tf[1]); // out1
+    ops.push_back(tf[2]); // out2
+    break;
+  }
+  ops.push_back(tg_desc_ptr);
+
+  for (auto *v : ops)
+    tys.push_back(v->getType());
+
+  auto fn = module.getOrInsertFunction(fn_name, FunctionType::get(air.getIntTy(), tys, false), attrs);
+  return builder.CreateCall(fn, ops);
+}
+
+llvm::Value *
+emit_prefix_sum_compact_call(
+    llvm::IRBuilder<> &builder, llvm::air::AIRBuilder &air, llvm::Module &module, llvm::Value *flat_tid,
+    const TsResolvedConfig &cfg, llvm::Value *batched_patch_start, llvm::Value *tg_slots_ptr,
+    llvm::Value *tg_desc_ptr, llvm::Value *tg_sg_scratch_ptr, llvm::Value *payload_hdr_ptr,
+    llvm::Value *payload_prefix_ptr, llvm::Value *payload_desc_ptr
+) {
+  using namespace llvm;
+  auto &ctx = air.getContext();
+  auto attrs = AttributeList::get(
+      ctx, {{~0U, Attribute::get(ctx, Attribute::AttrKind::NoUnwind)},
+            {~0U, Attribute::get(ctx, Attribute::AttrKind::Convergent)}}
+  );
+
+  SmallVector<Value *, 12> ops = {
+      flat_tid,
+      air.getInt(cfg.patch_per_group),
+      air.getInt(cfg.desc_u32s),
+      air.getInt(cfg.mesh_stride),
+      air.getInt((uint32_t)cfg.topo),
+      batched_patch_start,
+      tg_slots_ptr,
+      tg_desc_ptr,
+      tg_sg_scratch_ptr,
+      payload_hdr_ptr,
+      payload_prefix_ptr,
+      payload_desc_ptr,
+  };
+  SmallVector<Type *, 12> tys;
+  for (auto *v : ops)
+    tys.push_back(v->getType());
+
+  auto fn = module.getOrInsertFunction(
+      "dxmt.ts.prefix_sum_compact", FunctionType::get(air.getIntTy(), tys, false), attrs
+  );
+  return builder.CreateCall(fn, ops);
+}
+
+llvm::Value *
+emit_decode_slot_call(
+    llvm::IRBuilder<> &builder, llvm::air::AIRBuilder &air, llvm::Module &module, SM50ShaderInternal *pHullStage,
+    const TsResolvedConfig &cfg, llvm::Value *global_slot, llvm::Value *tid, llvm::Value *payload_hdr_ptr,
+    llvm::Value *payload_prefix_ptr, llvm::Value *payload_desc_ptr
+) {
+  using namespace llvm;
+  auto &ctx = air.getContext();
+  auto attrs = AttributeList::get(
+      ctx, {{~0U, Attribute::get(ctx, Attribute::AttrKind::NoUnwind)},
+            {~0U, Attribute::get(ctx, Attribute::AttrKind::WillReturn)},
+            {~0U, Attribute::get(ctx, Attribute::AttrKind::ReadOnly)}}
+  );
+
+  std::string fn_name = "dxmt.ts.decode.";
+  switch (pHullStage->tessellation_domain) {
+  case microsoft::D3D11_SB_TESSELLATOR_DOMAIN_ISOLINE:
+    fn_name += "iso.";
+    break;
+  case microsoft::D3D11_SB_TESSELLATOR_DOMAIN_QUAD:
+    fn_name += "quad.";
+    break;
+  default:
+    fn_name += "tri.";
+    break;
+  }
+  fn_name += get_partition_suffix(cfg.partition);
+  switch (cfg.topo) {
+  case TsTopoKind::TriangleCW:
+    fn_name += ".cw";
+    break;
+  case TsTopoKind::TriangleCCW:
+    fn_name += ".ccw";
+    break;
+  case TsTopoKind::Line:
+    fn_name += ".line";
+    break;
+  case TsTopoKind::Point:
+    fn_name += ".point";
+    break;
+  }
+
+  SmallVector<Value *, 6> ops = {
+      global_slot, tid, air.getInt(cfg.mesh_stride), payload_hdr_ptr, payload_prefix_ptr, payload_desc_ptr,
+  };
+  SmallVector<Type *, 6> tys;
+  for (auto *v : ops)
+    tys.push_back(v->getType());
+
+  auto *ret_ty = get_decode_result_struct_type(ctx, air);
+  auto fn = module.getOrInsertFunction(fn_name, FunctionType::get(ret_ty, tys, false), attrs);
+  return builder.CreateCall(fn, ops);
+}
+
+llvm::Value *
+emit_prims_call(
+    llvm::IRBuilder<> &builder, llvm::air::AIRBuilder &air, llvm::Module &module, const TsResolvedConfig &cfg,
+    llvm::Value *flags, llvm::Value *tid, llvm::Value *tg_x, llvm::Value *sg_sums_ptr, llvm::Value *payload_hdr_ptr
+) {
+  using namespace llvm;
+  auto &ctx = air.getContext();
+  if (cfg.topo == TsTopoKind::Point) {
+    auto attrs = AttributeList::get(
+        ctx, {{~0U, Attribute::get(ctx, Attribute::AttrKind::NoUnwind)},
+              {~0U, Attribute::get(ctx, Attribute::AttrKind::WillReturn)}}
+    );
+    SmallVector<Value *, 6> ops = {flags, tid, air.getInt(cfg.mesh_tg_size), tg_x, payload_hdr_ptr, air.getMeshHandle()};
+    SmallVector<Type *, 6> tys;
+    for (auto *v : ops)
+      tys.push_back(v->getType());
+    auto fn = module.getOrInsertFunction(
+        "dxmt.ts.emit_prims.point", FunctionType::get(air.getIntTy(), tys, false), attrs
+    );
+    return builder.CreateCall(fn, ops);
+  }
+
+  auto attrs = AttributeList::get(
+      ctx, {{~0U, Attribute::get(ctx, Attribute::AttrKind::NoUnwind)},
+            {~0U, Attribute::get(ctx, Attribute::AttrKind::Convergent)}}
+  );
+  const char *fn_name = (cfg.topo == TsTopoKind::Line) ? "dxmt.ts.emit_prims.line" : "dxmt.ts.emit_prims.tri";
+  SmallVector<Value *, 5> ops = {flags, tid, air.getInt(cfg.mesh_tg_size), sg_sums_ptr, air.getMeshHandle()};
+  SmallVector<Type *, 5> tys;
+  for (auto *v : ops)
+    tys.push_back(v->getType());
+  auto fn = module.getOrInsertFunction(fn_name, FunctionType::get(air.getIntTy(), tys, false), attrs);
+  return builder.CreateCall(fn, ops);
+}
+
+} // namespace
+
+uint32_t
+compute_ts_mesh_tg_size(
+    uint32_t ds_max_output_register, uint32_t clip_distance_scalars, bool has_prim_out, bool is_point
+) {
+  uint32_t v_bytes = std::max(1u, ds_max_output_register) * 16u + clip_distance_scalars * 4u + (is_point ? 4u : 0u);
+  uint32_t p_bytes = has_prim_out ? 4u : 0u;
+  uint32_t vp_bytes = v_bytes + p_bytes + 4u; // +4B index overhead per vert/prim
+  // Match Apple 6 KB target mesh output per TG (16,256 B hard cap), rounded down to 32-thread SIMD width
+  uint32_t hard_cap = 16256u / vp_bytes;
+  uint32_t target = std::max(32u, 6144u / vp_bytes);
+  uint32_t n = std::min({hard_cap, target, 256u}) & ~31u;
+  return std::max(32u, n);
+}
+
+uint32_t
+compute_ts_max_slots_per_patch(uint32_t domain, uint32_t output_primitive, uint32_t max_tess_factor_int) {
+  uint32_t f = std::clamp(max_tess_factor_int, 1u, 64u);
+  uint32_t f2 = (f + 1u) & ~1u;
+  bool is_point = (output_primitive == microsoft::D3D11_SB_TESSELLATOR_OUTPUT_POINT);
+
+  switch (domain) {
+  case microsoft::D3D11_SB_TESSELLATOR_DOMAIN_ISOLINE:
+    return f * (f + 1u);
+  case microsoft::D3D11_SB_TESSELLATOR_DOMAIN_QUAD:
+    if (is_point)
+      return (f + 1u) * (f + 1u);
+    return 4u * f2 * (f2 / 2u + 1u) + 8u;
+  default: // TRI
+    if (is_point)
+      return 3u * f * (f / 2u) + 3u * f + 3u;
+    return 3u * f2 * (f2 / 2u + 1u) + 6u;
+  }
+}
+
+size_t
+estimate_payload_size(SM50ShaderInternal *pHullStage, float factor, uint32_t patch_per_group) {
+  (void)factor;
+  auto cp_size_per_patch =
+      sizeof(uint32_t) * 4u * pHullStage->max_output_register * pHullStage->output_control_point_count;
+  auto pc_size_per_patch = sizeof(uint32_t) * 4u * pHullStage->max_patch_constant_output_register;
+  auto desc_u32s = get_desc_u32s(pHullStage->tessellation_domain, get_partitioning(pHullStage));
+  size_t per_patch = cp_size_per_patch + pc_size_per_patch + sizeof(uint32_t) + desc_u32s * sizeof(uint32_t);
+  return 16u + per_patch * patch_per_group;
+}
+
+size_t
+estimate_mesh_size(SM50ShaderInternal *pDomainStage, uint32_t max_potential_factor_int) {
+  (void)max_potential_factor_int;
+  uint32_t tg = compute_ts_mesh_tg_size(
+      pDomainStage->max_output_register, (uint32_t)pDomainStage->clip_distance_scalars.size(), false, false
+  );
+  size_t size_per_vertex = std::max(1u, pDomainStage->max_output_register) * 16u;
+  return (size_t)tg * size_per_vertex;
 }
 
 llvm::Error
@@ -181,25 +542,19 @@ convert_dxbc_vertex_hull_shader(
 ) {
   using namespace microsoft;
 
-  // NOTE: func_signature of vertex stage only defines some outputs
-  // that we don't need them in vertex-hull object shader.
-  // And func_signature of hull stage simply has nothing defined yet
-  // TODO: should get rid of func_signature in SM50ShaderInternal and
-  // always create a new fresh instance + use signature handlers
   auto func_signature = pHullStage->func_signature;
   auto &vertex_shader_info = pVertexStage->shader_info;
   auto &hull_shader_info = pHullStage->shader_info;
 
   uint32_t max_vs_input_register = pVertexStage->max_input_register;
   uint32_t max_vs_output_register = pVertexStage->max_output_register;
-  // TODO: below is for DXBC D3D11 quirks, should get rid of it
   for (auto &out : pVertexStage->output_signature) {
     max_vs_output_register = std::max(max_vs_output_register, out.reg() + 1);
   }
   uint32_t max_hs_output_register = pHullStage->max_output_register;
   uint32_t max_patch_constant_output_register = pHullStage->max_patch_constant_output_register;
 
-  auto [final_maxtessfactor, factor_int] = get_final_maxtessfactor(pHullStage, pArgs);
+  auto cfg = resolve_ts_config(pHullStage, nullptr, pArgs, false);
 
   SM50_SHADER_METAL_VERSION metal_version = SM50_SHADER_METAL_310;
   SM50_SHADER_FLAG shader_flags = {};
@@ -241,54 +596,31 @@ convert_dxbc_vertex_hull_shader(
   }
 
   auto binding_map = rootsig_vs ? setup_binding_rootsig(
-                                   &vertex_shader_info, func_signature, module, D3D10_SB_VERTEX_SHADER,
-                                   rootsig_vs->bytecode, rootsig_vs->bytecode_length
-                               )
-                             : setup_binding_table2(
-                                   &vertex_shader_info, func_signature, module, SM50_BINDING_INDEX_CONSTANT_BUFFER2,
-                                   SM50_BINDING_INDEX_ARGUMENT_TABLE2
-                               );
+                                      &vertex_shader_info, func_signature, module, D3D10_SB_VERTEX_SHADER,
+                                      rootsig_vs->bytecode, rootsig_vs->bytecode_length
+                                  )
+                                : setup_binding_table2(
+                                      &vertex_shader_info, func_signature, module, SM50_BINDING_INDEX_CONSTANT_BUFFER2,
+                                      SM50_BINDING_INDEX_ARGUMENT_TABLE2
+                                  );
   auto binding_map_hs = rootsig ? setup_binding_rootsig(
                                       &hull_shader_info, func_signature, module, D3D11_SB_HULL_SHADER,
                                       rootsig->bytecode, rootsig->bytecode_length
                                   )
                                 : setup_binding_table2(&hull_shader_info, func_signature, module);
 
-  uint32_t threads_per_patch = next_pow2(pHullStage->hull_maximum_threads_per_patch);
-  uint32_t patch_per_group = next_pow2(32 / threads_per_patch);
+  uint32_t threads_per_patch = cfg.threads_per_patch;
+  uint32_t patch_per_group = cfg.patch_per_group;
+  uint32_t obj_tg_size = threads_per_patch * patch_per_group;
+  bool patch_fits_single_simd = (threads_per_patch <= 32u) && ((32u % threads_per_patch) == 0u);
 
-  auto hs_output_per_point_type = llvm::ArrayType::get(types._int4, max_hs_output_register);
-  auto hs_output_per_patch_type =
-      llvm::ArrayType::get(hs_output_per_point_type, pHullStage->output_control_point_count);
-  auto hs_output_per_group_type = llvm::ArrayType::get(hs_output_per_patch_type, patch_per_group);
-  auto hs_output_per_point_type_float = llvm::ArrayType::get(types._float4, max_hs_output_register);
-  auto hs_output_per_patch_type_float =
-      llvm::ArrayType::get(hs_output_per_point_type_float, pHullStage->output_control_point_count);
+  auto layout = build_ts_payload_layout(context, module, types, pHullStage, cfg);
 
-  auto hs_pcout_per_patch_type = llvm::ArrayType::get(types._int4, max_patch_constant_output_register);
-  auto hs_pcout_per_group_type = llvm::ArrayType::get(hs_pcout_per_patch_type, patch_per_group);
-  auto hs_pcout_per_patch_type_float = llvm::ArrayType::get(types._float4, max_patch_constant_output_register);
+  func_signature.UseMaxWorkgroupSize(obj_tg_size);
+  func_signature.UseMaxMeshWorkgroupSize(cfg.max_mesh_grid);
 
-  auto hs_pcout_per_patch_scaler_type = llvm::ArrayType::get(types._int, pHullStage->patch_constant_scalars.size());
-  auto hs_pcout_per_group_scaler_type = llvm::ArrayType::get(hs_pcout_per_patch_scaler_type, patch_per_group);
-
-  uint32_t max_workload_count = get_max_potential_workload_count(factor_int, pHullStage);
-
-  func_signature.UseMaxMeshWorkgroupSize(max_workload_count * patch_per_group);
-
-  constexpr uint32_t size_workload_info = sizeof(TessMeshWorkload);
-
-  auto payload_struct_type = llvm::StructType::create(
-      context,
-      {hs_output_per_group_type, hs_pcout_per_group_scaler_type, types._int,
-       llvm::ArrayType::get(types._int, max_workload_count * patch_per_group * size_workload_info / 4)},
-      "payload", true
-  );
-  uint32_t payload_struct_size = module.getDataLayout().getTypeAllocSize(payload_struct_type);
-
-  uint32_t payload_idx = func_signature.DefineInput(air::InputPayload{.size = payload_struct_size});
+  uint32_t payload_idx = func_signature.DefineInput(air::InputPayload{.size = layout.struct_size});
   uint32_t thread_id_idx = func_signature.DefineInput(air::InputThreadPositionInThreadgroup{});
-  // (batched_patch_id_start, instance_id, 0)
   uint32_t tg_id_idx = func_signature.DefineInput(air::InputThreadgroupPositionInGrid{});
   func_signature.DefineInput(air::InputMeshGridProperties{});
   uint32_t draw_argument_idx = func_signature.DefineInput(air::ArgumentBindingBuffer{
@@ -297,7 +629,7 @@ convert_dxbc_vertex_hull_shader(
       .array_size = 0,
       .memory_access = air::MemoryAccess::read,
       .address_space = air::AddressSpace::constant,
-      .type = is_indexed_draw //
+      .type = is_indexed_draw
           ? is_dynamic_ib
               ? air::MSLWhateverStruct{"draw_indexed_dynamic_arguments", types._dxmt_draw_dyn_ib_arguments}
               : air::MSLWhateverStruct{"draw_indexed_arguments", types._dxmt_draw_indexed_arguments}
@@ -334,11 +666,11 @@ convert_dxbc_vertex_hull_shader(
       builder, nulldbg
   );
 
-  // these values are initialized by vertex stage and accessed by hull stage
   llvm::Value *instance_id = nullptr;
   llvm::Value *batched_patch_start = nullptr;
   llvm::Value *patch_id = nullptr;
   llvm::Value *patch_count = nullptr;
+  llvm::Value *patch_valid = nullptr;
 
   setup_temp_register(&vertex_shader_info, resource_map_vs, types, module, builder);
   setup_temp_register(&hull_shader_info, resource_map_hs, types, module, builder);
@@ -360,9 +692,46 @@ convert_dxbc_vertex_hull_shader(
   );
   vertex_out->setAlignment(llvm::Align(4));
 
+  auto hs_output_per_point_type = llvm::ArrayType::get(types._int4, max_hs_output_register);
+  auto hs_output_per_patch_type =
+      llvm::ArrayType::get(hs_output_per_point_type, pHullStage->output_control_point_count);
+  auto hs_output_per_group_type = llvm::ArrayType::get(hs_output_per_patch_type, patch_per_group);
+  auto hs_output_per_point_type_float = llvm::ArrayType::get(types._float4, max_hs_output_register);
+  auto hs_output_per_patch_type_float =
+      llvm::ArrayType::get(hs_output_per_point_type_float, pHullStage->output_control_point_count);
+
+  auto hs_pcout_per_patch_type = llvm::ArrayType::get(types._int4, max_patch_constant_output_register);
+  auto hs_pcout_per_group_type = llvm::ArrayType::get(hs_pcout_per_patch_type, patch_per_group);
+  auto hs_pcout_per_patch_type_float = llvm::ArrayType::get(types._float4, max_patch_constant_output_register);
+
+  // Threadgroup scratch for slot counts, compact descriptors, and 2-SIMD prefix sums
+  auto tg_slots_ty = llvm::ArrayType::get(types._int, patch_per_group);
+  auto *tg_slots = new llvm::GlobalVariable(
+      module, tg_slots_ty, false, llvm::GlobalValue::InternalLinkage, llvm::UndefValue::get(tg_slots_ty),
+      "ts_tg_slots", nullptr, llvm::GlobalValue::NotThreadLocal, (uint32_t)air::AddressSpace::threadgroup
+  );
+  tg_slots->setAlignment(llvm::Align(4));
+
+  auto tg_desc_ty = llvm::ArrayType::get(types._int, patch_per_group * cfg.desc_u32s);
+  auto *tg_desc = new llvm::GlobalVariable(
+      module, tg_desc_ty, false, llvm::GlobalValue::InternalLinkage, llvm::UndefValue::get(tg_desc_ty), "ts_tg_desc",
+      nullptr, llvm::GlobalValue::NotThreadLocal, (uint32_t)air::AddressSpace::threadgroup
+  );
+  tg_desc->setAlignment(llvm::Align(4));
+
+  auto tg_sg_scratch_ty = llvm::ArrayType::get(types._int, 4);
+  auto *tg_sg_scratch = new llvm::GlobalVariable(
+      module, tg_sg_scratch_ty, false, llvm::GlobalValue::InternalLinkage, llvm::UndefValue::get(tg_sg_scratch_ty),
+      "ts_tg_sg_scratch", nullptr, llvm::GlobalValue::NotThreadLocal, (uint32_t)air::AddressSpace::threadgroup
+  );
+  tg_sg_scratch->setAlignment(llvm::Align(4));
+
   auto thread_position_in_group = function->getArg(thread_id_idx);
   auto control_point_id_in_patch = builder.CreateExtractElement(thread_position_in_group, (uint32_t)0);
   auto patch_offset_in_group = builder.CreateExtractElement(thread_position_in_group, 1);
+  auto flat_tid = builder.CreateAdd(
+      builder.CreateMul(patch_offset_in_group, builder.getInt32(threads_per_patch)), control_point_id_in_patch
+  );
 
   {
     /* Vertex Shader Zone */
@@ -378,8 +747,7 @@ convert_dxbc_vertex_hull_shader(
 
     auto threadgroup_position_in_grid = function->getArg(tg_id_idx);
     batched_patch_start = builder.CreateMul(
-        builder.CreateExtractElement(threadgroup_position_in_grid, (uint32_t)0),
-        builder.getInt32(32 / threads_per_patch)
+        builder.CreateExtractElement(threadgroup_position_in_grid, (uint32_t)0), builder.getInt32(patch_per_group)
     );
     patch_id = builder.CreateAdd(batched_patch_start, patch_offset_in_group);
     instance_id = builder.CreateExtractElement(threadgroup_position_in_grid, (uint32_t)1);
@@ -396,6 +764,7 @@ convert_dxbc_vertex_hull_shader(
     patch_count = builder.CreateUDiv(
         builder.CreateExtractValue(draw_arguments, 0), builder.getInt32(pHullStage->input_control_point_count)
     );
+    patch_valid = builder.CreateICmp(llvm::CmpInst::ICMP_ULT, patch_id, patch_count);
 
     resource_map.input.ptr_int4 = builder.CreateAlloca(llvm::ArrayType::get(types._int4, max_vs_input_register));
     resource_map.input.ptr_float4 = builder.CreateBitCast(
@@ -403,14 +772,12 @@ convert_dxbc_vertex_hull_shader(
     );
     resource_map.input_element_count = max_vs_input_register;
 
-    // of type "output_reg_per_point_type"
     resource_map.output.ptr_int4 = builder.CreateGEP(
         output_reg_per_group_type, vertex_out, {builder.getInt32(0), patch_offset_in_group, control_point_id_in_patch}
     );
     resource_map.output.ptr_float4 = builder.CreateBitCast(
         resource_map.output.ptr_int4, output_reg_per_point_type_float->getPointerTo(vertex_out->getAddressSpace())
     );
-
     resource_map.output_element_count = max_vs_output_register;
 
     struct context ctx {
@@ -433,7 +800,7 @@ convert_dxbc_vertex_hull_shader(
                 llvm::CmpInst::ICMP_ULT, control_point_id_in_patch,
                 builder.getInt32(pHullStage->input_control_point_count)
             ),
-            builder.CreateICmp(llvm::CmpInst::ICMP_ULT, patch_id, patch_count)
+            patch_valid
         ),
         index_check, vertex_stage_end
     );
@@ -497,7 +864,6 @@ convert_dxbc_vertex_hull_shader(
         );
         builder.CreateBr(finalize_index);
       }
-
     } else if (index_buffer_idx != ~0u) {
       auto start_index = builder.CreateExtractValue(draw_arguments, 2);
       auto index_buffer = function->getArg(index_buffer_idx);
@@ -524,7 +890,6 @@ convert_dxbc_vertex_hull_shader(
     resource_map.instance_id_with_base = builder.CreateAdd(resource_map.instance_id, resource_map.base_instance_id);
 
     IOHelper io(air, function, types, resource_map);
-
     if (auto err = prologue.Run(io)) {
       return err;
     }
@@ -545,19 +910,18 @@ convert_dxbc_vertex_hull_shader(
     builder.CreateBr(vertex_stage_end);
     builder.SetInsertPoint(vertex_stage_end);
 
-    air.CreateBarrier(llvm::air::MemFlags::Threadgroup);
+    // Simdgroup barrier when every patch sits strictly inside 1 32-lane SIMDgroup
+    air.CreateBarrier(llvm::air::MemFlags::Threadgroup, patch_fits_single_simd);
   }
 
   {
-
     /* Hull Shader Zone */
     auto &resource_map = resource_map_hs;
     auto &prologue = prologue_hs;
     auto &epilogue = epilogue_hs;
 
     auto epilogue_bb = llvm::BasicBlock::Create(context, "epilogue_hull", function);
-
-    auto payload = builder.CreateBitCast(function->getArg(payload_idx), payload_struct_type->getPointerTo(6));
+    auto payload = builder.CreateBitCast(function->getArg(payload_idx), layout.struct_type->getPointerTo(6));
 
     assert(pHullStage->input_control_point_count != ~0u);
 
@@ -567,20 +931,16 @@ convert_dxbc_vertex_hull_shader(
         resource_map.input.ptr_int4, output_reg_per_patch_type_float->getPointerTo(vertex_out->getAddressSpace())
     );
     resource_map.input_element_count = max_vs_output_register;
-
     resource_map.instance_id = instance_id;
-
     resource_map.patch_id = patch_id;
 
     resource_map.thread_id_in_patch = builder.CreateSelect(
-        builder.CreateICmp(llvm::CmpInst::ICMP_ULT, resource_map.patch_id, patch_count), control_point_id_in_patch,
-        builder.getInt32(32) // so all phases are effectively skipped
+        patch_valid, control_point_id_in_patch, builder.getInt32(0x7fffffff)
     );
 
+    bool needs_cp_copy = false;
     if (hull_shader_info.no_control_point_phase_passthrough) {
-      // TODO: check this out carefully......
       assert(pHullStage->output_control_point_count != ~0u);
-
       if (hull_shader_info.output_control_point_read) {
         llvm::GlobalVariable *control_point_phase_out = new llvm::GlobalVariable(
             module, hs_output_per_group_type, false, llvm::GlobalValue::InternalLinkage,
@@ -591,31 +951,35 @@ convert_dxbc_vertex_hull_shader(
         resource_map.output.ptr_int4 = builder.CreateGEP(
             hs_output_per_group_type, control_point_phase_out, {builder.getInt32(0), patch_offset_in_group}
         );
-
-        resource_map.hull_cp_passthrough_dst = builder.CreateGEP(
-            payload_struct_type, payload,
-            {builder.getInt32(0), builder.getInt32(0), patch_offset_in_group, resource_map.thread_id_in_patch}
-        );
-        resource_map.hull_cp_passthrough_src = builder.CreateGEP(
-            hs_output_per_group_type, control_point_phase_out,
-            {builder.getInt32(0), patch_offset_in_group, resource_map.thread_id_in_patch}
-        );
-        resource_map.hull_cp_passthrough_type = hs_output_per_point_type;
-      } else {
+        if (layout.cp_idx >= 0) {
+          resource_map.hull_cp_passthrough_dst = builder.CreateGEP(
+              layout.struct_type, payload,
+              {builder.getInt32(0), builder.getInt32(layout.cp_idx), patch_offset_in_group,
+               resource_map.thread_id_in_patch}
+          );
+          resource_map.hull_cp_passthrough_src = builder.CreateGEP(
+              hs_output_per_group_type, control_point_phase_out,
+              {builder.getInt32(0), patch_offset_in_group, resource_map.thread_id_in_patch}
+          );
+          resource_map.hull_cp_passthrough_type = hs_output_per_point_type;
+          needs_cp_copy = true;
+        }
+      } else if (layout.cp_idx >= 0) {
         resource_map.output.ptr_int4 = builder.CreateGEP(
-            payload_struct_type, payload,
-            {builder.getInt32(0), builder.getInt32(0) /* field: control points*/, patch_offset_in_group}
+            layout.struct_type, payload,
+            {builder.getInt32(0), builder.getInt32(layout.cp_idx), patch_offset_in_group}
         );
       }
-      resource_map.output.ptr_float4 = builder.CreateBitCast(
-          resource_map.output.ptr_int4,
-          hs_output_per_patch_type_float->getPointerTo(
-              cast<llvm::PointerType>(resource_map.output.ptr_int4->getType())->getPointerAddressSpace()
-          )
-      );
+      if (resource_map.output.ptr_int4) {
+        resource_map.output.ptr_float4 = builder.CreateBitCast(
+            resource_map.output.ptr_int4,
+            hs_output_per_patch_type_float->getPointerTo(
+                cast<llvm::PointerType>(resource_map.output.ptr_int4->getType())->getPointerAddressSpace()
+            )
+        );
+      }
       resource_map.output_element_count = max_hs_output_register;
     } else {
-      /* since no control point phase */
       if (max_vs_output_register < max_hs_output_register) {
         return llvm::make_error<UnsupportedFeature>(
             "Hull shader has control point phase pass-through, but vertex shader "
@@ -626,19 +990,22 @@ convert_dxbc_vertex_hull_shader(
       resource_map.output.ptr_int4 = resource_map.input.ptr_int4;
       resource_map.output_element_count = resource_map.input_element_count;
 
-      resource_map.hull_cp_passthrough_dst = builder.CreateGEP(
-          payload_struct_type, payload,
-          {builder.getInt32(0), builder.getInt32(0), patch_offset_in_group, resource_map.thread_id_in_patch}
-      );
-      resource_map.hull_cp_passthrough_src = builder.CreateGEP(
-          output_reg_per_group_type, vertex_out,
-          {builder.getInt32(0), patch_offset_in_group, resource_map.thread_id_in_patch}
-      );
-      resource_map.hull_cp_passthrough_type = hs_output_per_point_type;
+      if (layout.cp_idx >= 0) {
+        resource_map.hull_cp_passthrough_dst = builder.CreateGEP(
+            layout.struct_type, payload,
+            {builder.getInt32(0), builder.getInt32(layout.cp_idx), patch_offset_in_group,
+             resource_map.thread_id_in_patch}
+        );
+        resource_map.hull_cp_passthrough_src = builder.CreateGEP(
+            output_reg_per_group_type, vertex_out,
+            {builder.getInt32(0), patch_offset_in_group, resource_map.thread_id_in_patch}
+        );
+        resource_map.hull_cp_passthrough_type = hs_output_per_point_type;
+        needs_cp_copy = true;
+      }
     }
 
     if (max_patch_constant_output_register) {
-      /* all instances write to the same output (threadgroup memory) */
       llvm::GlobalVariable *patch_constant_out = new llvm::GlobalVariable(
           module, hs_pcout_per_group_type, false, llvm::GlobalValue::InternalLinkage,
           llvm::UndefValue::get(hs_pcout_per_group_type), "hull_patch_constant_out", nullptr,
@@ -666,10 +1033,8 @@ convert_dxbc_vertex_hull_shader(
         .shader_type = pHullStage->shader_type,
         .metal_version = metal_version,
     };
-    dxbc::Converter dxbc(ctx.air, ctx, ctx.resource);
 
     IOHelper io(air, function, types, resource_map);
-
     if (auto err = prologue.Run(io)) {
       return err;
     }
@@ -683,138 +1048,160 @@ convert_dxbc_vertex_hull_shader(
 
     builder.SetInsertPoint(epilogue_bb);
 
-    if (hull_shader_info.output_control_point_read || !hull_shader_info.no_control_point_phase_passthrough) {
-      // if fork/join phase reads control point phase output, or control point phase is absent
-      // then we need to perform a memcpy from threadgroup memory to payload memory
-      // otherwise output is written to payload memory directly
-      auto active = llvm::BasicBlock::Create(context, "write_control_point", function);
-      auto sync = llvm::BasicBlock::Create(context, "write_control_point_end", function);
-
-      builder.CreateCondBr(
-          ctx.builder.CreateICmp(
-              llvm::CmpInst::ICMP_ULT, ctx.resource.thread_id_in_patch,
-              ctx.builder.getInt32(pHullStage->output_control_point_count)
-          ),
-          active, sync
-      );
-      builder.SetInsertPoint(active);
-
-      auto src = ctx.resource.hull_cp_passthrough_src;
-      if (src->getType()->getNonOpaquePointerElementType() != ctx.resource.hull_cp_passthrough_type) {
-        src = builder.CreateBitCast(
-            src, ctx.resource.hull_cp_passthrough_type->getPointerTo(src->getType()->getPointerAddressSpace())
-        );
-      }
-      assert(src->getType()->getNonOpaquePointerElementType() == ctx.resource.hull_cp_passthrough_type);
-      builder.CreateStore(
-          builder.CreateLoad(ctx.resource.hull_cp_passthrough_type, src), ctx.resource.hull_cp_passthrough_dst
-      );
-
-      builder.CreateBr(sync);
-      builder.SetInsertPoint(sync);
-      ctx.air.CreateBarrier(llvm::air::MemFlags::Threadgroup);
-    }
-
-    /* populate patch constant output */
-
-    auto write_patch_constant = llvm::BasicBlock::Create(context, "write_patch_constant", function);
-    auto dispatch_mesh = llvm::BasicBlock::Create(context, "dispatch_mesh", function);
-    auto real_return = llvm::BasicBlock::Create(context, "real_return", function);
+    // Phase 3A: Lane 0 of each patch evaluates tess factors & O(1) slot count (0 if culled!)
+    auto eval_patch_bb = llvm::BasicBlock::Create(context, "eval_patch", function);
+    auto eval_valid_bb = llvm::BasicBlock::Create(context, "eval_valid_patch", function);
+    auto eval_invalid_bb = llvm::BasicBlock::Create(context, "eval_invalid_patch", function);
+    auto after_eval_bb = llvm::BasicBlock::Create(context, "after_eval", function);
 
     builder.CreateCondBr(
-        builder.CreateICmp(llvm::CmpInst::ICMP_EQ, resource_map.thread_id_in_patch, builder.getInt32(0)),
-        write_patch_constant, real_return
+        builder.CreateICmp(llvm::CmpInst::ICMP_EQ, control_point_id_in_patch, builder.getInt32(0)), eval_patch_bb,
+        after_eval_bb
     );
 
-    builder.SetInsertPoint(write_patch_constant);
+    builder.SetInsertPoint(eval_patch_bb);
+    builder.CreateCondBr(patch_valid, eval_valid_bb, eval_invalid_bb);
+
+    builder.SetInsertPoint(eval_invalid_bb);
+    builder.CreateStore(
+        builder.getInt32(0), builder.CreateGEP(tg_slots_ty, tg_slots, {builder.getInt32(0), patch_offset_in_group})
+    );
+    builder.CreateBr(after_eval_bb);
+
+    builder.SetInsertPoint(eval_valid_bb);
     auto epilogue_result = epilogue.Run(function->getReturnType(), io);
     if (auto err = epilogue_result.takeError()) {
       return err;
     }
 
-    std::array<llvm::Value *, 6> tess_factors;
-    tess_factors.fill(air.getFloat(0));
-
-    auto max_tess_factor_value = air.getFloat(final_maxtessfactor);
-
+    std::array<llvm::Value *, 6> raw_tess_factors;
+    raw_tess_factors.fill(air.getFloat(0.0f));
     for (unsigned i = 0; i < pHullStage->patch_constant_scalars.size(); i++) {
       auto pc_scalar = pHullStage->patch_constant_scalars[i];
-      auto dst_ptr = builder.CreateGEP(
-          payload_struct_type, payload,
-          {builder.getInt32(0),   // struct
-           builder.getInt32(1),   // pcout
-           patch_offset_in_group, // patch_id,
-           builder.getInt32(i)}
-      );
-      auto src_ptr = builder.CreateGEP(
-          hs_pcout_per_patch_type, resource_map.patch_constant_output.ptr_int4,
-          {builder.getInt32(0), builder.getInt32(pc_scalar.reg), builder.getInt32(pc_scalar.component)}
-      );
       if (pc_scalar.tess_factor_index >= 0 && pc_scalar.tess_factor_index < 6) {
-        auto value = builder.CreateBitCast(builder.CreateLoad(types._int, src_ptr), types._float);
-        auto value_clamp = air.CreateFPBinOp(llvm::air::AIRBuilder::fmin, value, max_tess_factor_value);
-        tess_factors[pc_scalar.tess_factor_index] = value_clamp;
-        builder.CreateStore(builder.CreateBitCast(value_clamp, types._int), dst_ptr);
-      } else {
-        builder.CreateStore(builder.CreateLoad(types._int, src_ptr), dst_ptr);
+        auto src_ptr = builder.CreateGEP(
+            hs_pcout_per_patch_type, resource_map.patch_constant_output.ptr_int4,
+            {builder.getInt32(0), builder.getInt32(pc_scalar.reg), builder.getInt32(pc_scalar.component)}
+        );
+        raw_tess_factors[pc_scalar.tess_factor_index] =
+            builder.CreateBitCast(builder.CreateLoad(types._int, src_ptr), types._float);
       }
-    };
-
-    llvm::GlobalVariable *workload_count = new llvm::GlobalVariable(
-        module, types._int, false, llvm::GlobalValue::InternalLinkage, llvm::UndefValue::get(types._int),
-        "workload_count", nullptr, llvm::GlobalValue::NotThreadLocal, (uint32_t)air::AddressSpace::threadgroup
-    );
-    workload_count->setAlignment(llvm::Align(4));
-
-    // clear value
-    air.CreateAtomicRMW(llvm::AtomicRMWInst::And, workload_count, builder.getInt32(0));
-
-    switch (pHullStage->tessellation_domain) {
-    case microsoft::D3D11_SB_TESSELLATOR_DOMAIN_ISOLINE:
-      // TESS TODO
-      break;
-    case microsoft::D3D11_SB_TESSELLATOR_DOMAIN_QUAD:
-      dxbc.HullGenerateWorkloadForQuad(
-          patch_offset_in_group, workload_count,
-          builder.CreateGEP(
-              payload_struct_type, payload, {builder.getInt32(0), builder.getInt32(3), builder.getInt32(0)}
-          ),
-          get_partitioning(pHullStage), tess_factors[4], tess_factors[5], tess_factors[0], tess_factors[1],
-          tess_factors[2], tess_factors[3]
-      );
-      break;
-    default: {
-      dxbc.HullGenerateWorkloadForTriangle(
-          patch_offset_in_group, workload_count,
-          builder.CreateGEP(
-              payload_struct_type, payload, {builder.getInt32(0), builder.getInt32(3), builder.getInt32(0)}
-          ),
-          get_partitioning(pHullStage), tess_factors[3], tess_factors[0], tess_factors[1], tess_factors[2]
-      );
-    }
     }
 
-    builder.CreateCondBr(
-        builder.CreateICmp(llvm::CmpInst::ICMP_EQ, patch_offset_in_group, builder.getInt32(0)), dispatch_mesh,
-        real_return
+    auto tg_desc_patch_ptr = builder.CreateGEP(
+        tg_desc_ty, tg_desc,
+        {builder.getInt32(0), builder.CreateMul(patch_offset_in_group, builder.getInt32(cfg.desc_u32s))}
     );
-
-    builder.SetInsertPoint(dispatch_mesh);
-
-    llvm::Value *meshgroup_to_dispatch = air.getInt3(1, 1, 1);
-    meshgroup_to_dispatch = builder.CreateInsertElement(
-        meshgroup_to_dispatch, builder.CreateLoad(types._int, workload_count), (uint64_t)0
+    auto slots = emit_eval_patch_call(
+        builder, air, module, pHullStage, cfg, patch_offset_in_group, air.getFloat(cfg.final_max_tess_factor),
+        raw_tess_factors, tg_desc_patch_ptr
     );
-
-    air.CreateSetMeshProperties(meshgroup_to_dispatch);
-
     builder.CreateStore(
-        batched_patch_start,
-        builder.CreateGEP(payload_struct_type, payload, {builder.getInt32(0), builder.getInt32(2)})
+        slots, builder.CreateGEP(tg_slots_ty, tg_slots, {builder.getInt32(0), patch_offset_in_group})
     );
 
-    builder.CreateBr(real_return);
-    builder.SetInsertPoint(real_return);
+    if (layout.pc_idx >= 0) {
+      // Skip ALL PC payload writes for culled patches (slots == 0)!
+      auto write_pc_bb = llvm::BasicBlock::Create(context, "write_pc", function);
+      builder.CreateCondBr(builder.CreateICmpNE(slots, builder.getInt32(0)), write_pc_bb, after_eval_bb);
+
+      builder.SetInsertPoint(write_pc_bb);
+      auto max_tess_val = air.getFloat(cfg.final_max_tess_factor);
+      // Copy only registers [0 .. cfg.pc_reg_count - 1] needed by DS directly into object_data!
+      for (uint32_t r = 0; r < cfg.pc_reg_count; r++) {
+        auto src_ptr = builder.CreateGEP(
+            hs_pcout_per_patch_type, resource_map.patch_constant_output.ptr_int4,
+            {builder.getInt32(0), builder.getInt32(r)}
+        );
+        auto dst_ptr = builder.CreateGEP(
+            layout.struct_type, payload,
+            {builder.getInt32(0), builder.getInt32(layout.pc_idx), patch_offset_in_group, builder.getInt32(r)}
+        );
+        builder.CreateStore(builder.CreateLoad(types._int4, src_ptr), dst_ptr);
+      }
+      // Clamp any SV_TessFactor components that DS reads
+      for (auto &pc_scalar : pHullStage->patch_constant_scalars) {
+        if (pc_scalar.tess_factor_index >= 0 && pc_scalar.tess_factor_index < 6 && pc_scalar.reg < cfg.pc_reg_count) {
+          auto clamped = air.CreateFPBinOp(
+              llvm::air::AIRBuilder::fmin, raw_tess_factors[pc_scalar.tess_factor_index], max_tess_val
+          );
+          auto dst_comp_ptr = builder.CreateGEP(
+              layout.struct_type, payload,
+              {builder.getInt32(0), builder.getInt32(layout.pc_idx), patch_offset_in_group,
+               builder.getInt32(pc_scalar.reg), builder.getInt32(pc_scalar.component)}
+          );
+          builder.CreateStore(builder.CreateBitCast(clamped, types._int), dst_comp_ptr);
+        }
+      }
+      builder.CreateBr(after_eval_bb);
+    } else {
+      builder.CreateBr(after_eval_bb);
+    }
+
+    builder.SetInsertPoint(after_eval_bb);
+    // Synchronize tg_slots & tg_desc across all patches in the Object TG
+    air.CreateBarrier(llvm::air::MemFlags::Threadgroup);
+
+    // Phase 3B: Copy active CPs from TGSM -> payload (SKIPPING culled patches!)
+    if (needs_cp_copy) {
+      auto copy_cp_bb = llvm::BasicBlock::Create(context, "copy_active_cp", function);
+      auto copy_cp_end = llvm::BasicBlock::Create(context, "copy_active_cp_end", function);
+      auto patch_slots_val = builder.CreateLoad(
+          types._int, builder.CreateGEP(tg_slots_ty, tg_slots, {builder.getInt32(0), patch_offset_in_group})
+      );
+      auto should_copy = builder.CreateLogicalAnd(
+          builder.CreateICmp(
+              llvm::CmpInst::ICMP_ULT, resource_map.thread_id_in_patch,
+              builder.getInt32(pHullStage->output_control_point_count)
+          ),
+          builder.CreateICmpNE(patch_slots_val, builder.getInt32(0))
+      );
+      builder.CreateCondBr(should_copy, copy_cp_bb, copy_cp_end);
+
+      builder.SetInsertPoint(copy_cp_bb);
+      auto src = resource_map.hull_cp_passthrough_src;
+      if (src->getType()->getNonOpaquePointerElementType() != resource_map.hull_cp_passthrough_type) {
+        src = builder.CreateBitCast(
+            src, resource_map.hull_cp_passthrough_type->getPointerTo(src->getType()->getPointerAddressSpace())
+        );
+      }
+      builder.CreateStore(
+          builder.CreateLoad(resource_map.hull_cp_passthrough_type, src), resource_map.hull_cp_passthrough_dst
+      );
+      builder.CreateBr(copy_cp_end);
+      builder.SetInsertPoint(copy_cp_end);
+    }
+
+    // Phase 3C: Zero-atomic parallel SIMD/TG prefix sum + active compaction + mesh grid dispatch
+    auto tg_slots_base = builder.CreateGEP(tg_slots_ty, tg_slots, {builder.getInt32(0), builder.getInt32(0)});
+    auto tg_desc_base = builder.CreateGEP(tg_desc_ty, tg_desc, {builder.getInt32(0), builder.getInt32(0)});
+    auto tg_sg_base = builder.CreateGEP(tg_sg_scratch_ty, tg_sg_scratch, {builder.getInt32(0), builder.getInt32(0)});
+    auto payload_hdr_base = builder.CreateGEP(
+        layout.struct_type, payload, {builder.getInt32(0), builder.getInt32(layout.hdr_idx), builder.getInt32(0)}
+    );
+    auto payload_prefix_base = builder.CreateGEP(
+        layout.struct_type, payload, {builder.getInt32(0), builder.getInt32(layout.prefix_idx), builder.getInt32(0)}
+    );
+    auto payload_desc_base = builder.CreateGEP(
+        layout.struct_type, payload, {builder.getInt32(0), builder.getInt32(layout.desc_idx), builder.getInt32(0)}
+    );
+
+    auto grid_x = emit_prefix_sum_compact_call(
+        builder, air, module, flat_tid, cfg, batched_patch_start, tg_slots_base, tg_desc_base, tg_sg_base,
+        payload_hdr_base, payload_prefix_base, payload_desc_base
+    );
+
+    auto dispatch_mesh_bb = llvm::BasicBlock::Create(context, "dispatch_mesh", function);
+    auto real_return_bb = llvm::BasicBlock::Create(context, "real_return", function);
+    builder.CreateCondBr(builder.CreateICmpEQ(flat_tid, builder.getInt32(0)), dispatch_mesh_bb, real_return_bb);
+
+    builder.SetInsertPoint(dispatch_mesh_bb);
+    llvm::Value *mesh_grid = air.getInt3(0, 1, 1);
+    mesh_grid = builder.CreateInsertElement(mesh_grid, grid_x, (uint64_t)0);
+    air.CreateSetMeshProperties(mesh_grid);
+    builder.CreateBr(real_return_bb);
+
+    builder.SetInsertPoint(real_return_bb);
   }
 
   air.CreateBarrier(llvm::air::MemFlags::Threadgroup);
@@ -831,7 +1218,7 @@ convert_dxbc_tesselator_domain_shader(
 ) {
   using namespace microsoft;
 
-  auto func_signature = pShaderInternal->func_signature; // copy
+  auto func_signature = pShaderInternal->func_signature;
   auto shader_info = &(pShaderInternal->shader_info);
 
   uint32_t max_input_register = pShaderInternal->max_input_register;
@@ -840,6 +1227,9 @@ convert_dxbc_tesselator_domain_shader(
   bool rasterization_disabled =
       (args_get_data<SM50_SHADER_GS_PASS_THROUGH, SM50_SHADER_GS_PASS_THROUGH_DATA>(pArgs, &gs_passthrough) &&
        gs_passthrough->RasterizationDisabled);
+  bool has_rta = gs_passthrough && gs_passthrough->Data.RenderTargetArrayIndexReg != 255;
+  bool has_va = gs_passthrough && gs_passthrough->Data.ViewportArrayIndexReg != 255;
+
   SM50_SHADER_METAL_VERSION metal_version = SM50_SHADER_METAL_310;
   SM50_SHADER_FLAG shader_flags = {};
   SM50_SHADER_COMMON_DATA *sm50_common = nullptr;
@@ -850,17 +1240,10 @@ convert_dxbc_tesselator_domain_shader(
   SM50_SHADER_ROOT_SIGNATURE_DATA *rootsig = nullptr;
   args_get_data<SM50_SHADER_ROOT_SIGNATURE, SM50_SHADER_ROOT_SIGNATURE_DATA>(pArgs, &rootsig);
 
-  auto [final_maxtessfactor, factor_int] = get_final_maxtessfactor(pHullStage, pArgs);
-  uint32_t mesh_tg_size = 32;
-  SM50_SHADER_PSO_TESSELLATOR_DATA *pso_tess = nullptr;
-  if (args_get_data<SM50_SHADER_PSO_TESSELLATOR, SM50_SHADER_PSO_TESSELLATOR_DATA>(pArgs, &pso_tess) &&
-      pso_tess->mesh_tg_size >= 32) {
-    mesh_tg_size = pso_tess->mesh_tg_size;
-  }
+  auto cfg = resolve_ts_config(pHullStage, pShaderInternal, pArgs, has_rta || has_va);
 
   Prologues prologue;
   Epilogues epilogue;
-
   io_binding_map resource_map;
   air::AirType types(context);
 
@@ -871,8 +1254,6 @@ convert_dxbc_tesselator_domain_shader(
     }
   }
 
-  // TESS TODO: 17e30e0855effcaa4da9a05c018a3ba7189d7653 changes
-
   auto &ds_output_handlers = pShaderInternal->mesh_output_handlers;
 
   auto binding_map = rootsig ? setup_binding_rootsig(
@@ -882,91 +1263,52 @@ convert_dxbc_tesselator_domain_shader(
                              : setup_binding_table2(shader_info, func_signature, module);
 
   uint32_t rta_idx_out = ~0u;
-  if (gs_passthrough && gs_passthrough->Data.RenderTargetArrayIndexReg != 255) {
+  if (has_rta) {
     rta_idx_out = func_signature.DefineMeshPrimitiveOutput(air::OutputRenderTargetArrayIndex{});
   }
   uint32_t va_idx_out = ~0u;
-  if (gs_passthrough && gs_passthrough->Data.ViewportArrayIndexReg != 255) {
+  if (has_va) {
     va_idx_out = func_signature.DefineMeshPrimitiveOutput(air::OutputViewportArrayIndex{});
   }
 
   uint32_t thread_id_idx = func_signature.DefineInput(air::InputThreadPositionInThreadgroup{});
   uint32_t tg_id_idx = func_signature.DefineInput(air::InputThreadgroupPositionInGrid{});
 
-  uint32_t threads_per_patch = next_pow2(pHullStage->hull_maximum_threads_per_patch);
-  uint32_t patch_per_group = next_pow2(32 / threads_per_patch);
-
-  auto hs_output_per_point_type = llvm::ArrayType::get(types._int4, pHullStage->max_output_register);
-  auto hs_output_per_patch_type =
-      llvm::ArrayType::get(hs_output_per_point_type, pHullStage->output_control_point_count);
-  auto hs_output_per_group_type = llvm::ArrayType::get(hs_output_per_patch_type, patch_per_group);
-  auto hs_output_per_point_type_float = llvm::ArrayType::get(types._float4, pHullStage->max_output_register);
-  auto hs_output_per_patch_type_float =
-      llvm::ArrayType::get(hs_output_per_point_type_float, pHullStage->output_control_point_count);
-
-  auto hs_pcout_per_patch_scaler_type = llvm::ArrayType::get(types._int, pHullStage->patch_constant_scalars.size());
-  auto hs_pcout_per_group_scaler_type = llvm::ArrayType::get(hs_pcout_per_patch_scaler_type, patch_per_group);
-
-  // n segments has n + 1 points
-  uint32_t max_edge_point = factor_int + 1;
-  uint32_t max_workload_count = get_max_potential_workload_count(factor_int, pHullStage);
-  constexpr uint32_t size_workload_info = sizeof(TessMeshWorkload);
-  auto payload_struct_type = llvm::StructType::create(
-      context,
-      {hs_output_per_group_type, hs_pcout_per_group_scaler_type, types._int,
-       llvm::ArrayType::get(types._int, max_workload_count * patch_per_group * size_workload_info / 4)},
-      "payload", true
-  );
-  uint32_t payload_struct_size = module.getDataLayout().getTypeAllocSize(payload_struct_type);
-
-  uint32_t payload_idx = func_signature.DefineInput(air::InputPayload{.size = payload_struct_size});
+  auto layout = build_ts_payload_layout(context, module, types, pHullStage, cfg);
+  uint32_t payload_idx = func_signature.DefineInput(air::InputPayload{.size = layout.struct_size});
 
   bool point_rasterization = false;
-
-  switch (pHullStage->tessellator_output_primitive) {
-  case microsoft::D3D11_SB_TESSELLATOR_OUTPUT_POINT: {
-    func_signature.DefineInput(
-        air::InputMesh{(uint32_t)max_edge_point * 2, (uint32_t)max_edge_point * 2, air::MeshOutputTopology::Point}
-    );
-    point_rasterization = true; // TESS TODO: not necessary... if combined with GS/SO
+  switch (cfg.topo) {
+  case TsTopoKind::Point:
+    func_signature.DefineInput(air::InputMesh{cfg.max_verts, cfg.max_verts, air::MeshOutputTopology::Point});
+    point_rasterization = true;
     break;
-  }
-  case microsoft::D3D11_SB_TESSELLATOR_OUTPUT_LINE: {
-    // TESS TODO
-    func_signature.DefineInput(
-        air::InputMesh{(uint32_t)max_edge_point, (uint32_t)max_edge_point - 1, air::MeshOutputTopology::Line}
-    );
+  case TsTopoKind::Line:
+    func_signature.DefineInput(air::InputMesh{cfg.max_verts, cfg.mesh_stride, air::MeshOutputTopology::Line});
     break;
-  }
-  default: {
-    func_signature.DefineInput(air::InputMesh{
-        (uint32_t)(max_edge_point + 2 - (max_edge_point & 1)) * 2 + 1,
-        (uint32_t)(max_edge_point + 2 - (max_edge_point & 1)) * 2 + 1,
-        air::MeshOutputTopology::Triangle
-    });
+  default:
+    func_signature.DefineInput(air::InputMesh{cfg.max_verts, cfg.mesh_stride, air::MeshOutputTopology::Triangle});
     break;
-  }
   }
 
   if (point_rasterization) {
-    func_signature.DefineMeshVertexOutput(air::OutputPointSize {});
+    func_signature.DefineMeshVertexOutput(air::OutputPointSize{});
   }
-
   if (pShaderInternal->clip_distance_scalars.size() > 0) {
     func_signature.DefineMeshVertexOutput(
         air::OutputClipDistance{.count = pShaderInternal->clip_distance_scalars.size()}
     );
   }
 
+  func_signature.UseMaxWorkgroupSize(cfg.mesh_tg_size);
+
   auto [function, function_metadata] = func_signature.CreateFunction(name, context, module, 0, rasterization_disabled);
 
   auto entry_bb = llvm::BasicBlock::Create(context, "entry", function);
-  auto vertex_start = llvm::BasicBlock::Create(context, "vertex_start", function);
-  auto vertex_emit = llvm::BasicBlock::Create(context, "vertex_emit", function);
-  auto vertex_end = llvm::BasicBlock::Create(context, "vertex_end", function);
-  auto generate_primitive_pre = llvm::BasicBlock::Create(context, "generate_primitive_pre", function);
-  auto generate_primitive = llvm::BasicBlock::Create(context, "generate_primitive", function);
-  auto real_return = llvm::BasicBlock::Create(context, "real_return", function);
+  auto active_vert_bb = llvm::BasicBlock::Create(context, "active_vert", function);
+  auto vertex_emit_bb = llvm::BasicBlock::Create(context, "vertex_emit", function);
+  auto real_return_bb = llvm::BasicBlock::Create(context, "real_return", function);
+
   llvm::IRBuilder<> builder(entry_bb);
   llvm::raw_null_ostream nulldbg{};
   llvm::air::AIRBuilder air(
@@ -981,15 +1323,126 @@ convert_dxbc_tesselator_domain_shader(
   setup_temp_register(shader_info, resource_map, types, module, builder);
   setup_immediate_constant_buffer(shader_info, resource_map, types, module, builder);
 
-  auto workload_index = builder.CreateExtractElement(function->getArg(tg_id_idx), 0ull);
-  auto thread_index = builder.CreateExtractElement(function->getArg(thread_id_idx), 0ull);
-
-  auto payload = builder.CreateBitCast(function->getArg(payload_idx), payload_struct_type->getPointerTo(6));
-
-  auto data = builder.CreateGEP(
-      payload_struct_type, payload,
-      {builder.getInt32(0), builder.getInt32(3), builder.getInt32(0)}
+  // Allocas MUST live in entry_bb so SROA/Mem2Reg promotes them completely to registers
+  resource_map.output.ptr_int4 = builder.CreateAlloca(llvm::ArrayType::get(types._int4, max_output_register));
+  resource_map.output.ptr_float4 = builder.CreateBitCast(
+      resource_map.output.ptr_int4,
+      llvm::ArrayType::get(types._float4, max_output_register)->getPointerTo()
   );
+  resource_map.output_element_count = max_output_register;
+
+  // Fallback PC alloca ONLY if DS declares more PC input regs than HS actually wrote
+  bool direct_pc_in_payload = (max_input_register == 0) || (layout.pc_idx >= 0 && max_input_register <= cfg.pc_reg_count);
+  llvm::Value *fallback_pc_alloca = nullptr;
+  if (!direct_pc_in_payload) {
+    fallback_pc_alloca = builder.CreateAlloca(llvm::ArrayType::get(types._int4, max_input_register));
+  }
+
+  // Threadgroup scratch for multi-SIMD primitive compaction (8 uints = 32 bytes max)
+  auto sg_sums_ty = llvm::ArrayType::get(types._int, 8);
+  llvm::Value *sg_sums_ptr = nullptr;
+  if (cfg.topo != TsTopoKind::Point) {
+    auto *sg_sums = new llvm::GlobalVariable(
+        module, sg_sums_ty, false, llvm::GlobalValue::InternalLinkage, llvm::UndefValue::get(sg_sums_ty),
+        "ts_mesh_sg_sums", nullptr, llvm::GlobalValue::NotThreadLocal, (uint32_t)air::AddressSpace::threadgroup
+    );
+    sg_sums->setAlignment(llvm::Align(4));
+    sg_sums_ptr = builder.CreateGEP(sg_sums_ty, sg_sums, {builder.getInt32(0), builder.getInt32(0)});
+  }
+
+  auto tg_x = builder.CreateExtractElement(function->getArg(tg_id_idx), 0ull);
+  auto tid = builder.CreateExtractElement(function->getArg(thread_id_idx), 0ull);
+
+  auto payload = builder.CreateBitCast(function->getArg(payload_idx), layout.struct_type->getPointerTo(6));
+  auto payload_hdr_ptr = builder.CreateGEP(
+      layout.struct_type, payload, {builder.getInt32(0), builder.getInt32(layout.hdr_idx), builder.getInt32(0)}
+  );
+  auto payload_prefix_ptr = builder.CreateGEP(
+      layout.struct_type, payload, {builder.getInt32(0), builder.getInt32(layout.prefix_idx), builder.getInt32(0)}
+  );
+  auto payload_desc_ptr = builder.CreateGEP(
+      layout.struct_type, payload, {builder.getInt32(0), builder.getInt32(layout.desc_idx), builder.getInt32(0)}
+  );
+
+  // 1 vertex per thread, ZERO vertex loop!
+  auto global_slot = builder.CreateAdd(builder.CreateMul(tg_x, air.getInt(cfg.mesh_stride)), tid);
+  auto decoded = emit_decode_slot_call(
+      builder, air, module, pHullStage, cfg, global_slot, tid, payload_hdr_ptr, payload_prefix_ptr, payload_desc_ptr
+  );
+
+  auto u_val = builder.CreateExtractValue(decoded, 0u);
+  auto v_val = builder.CreateExtractValue(decoded, 1u);
+  auto w_val = builder.CreateExtractValue(decoded, 2u);
+  auto orig_patch_id = builder.CreateExtractValue(decoded, 3u);
+  auto flags = builder.CreateExtractValue(decoded, 4u);
+
+  auto active_cond = builder.CreateICmpNE(builder.CreateAnd(flags, air.getInt(1u)), air.getInt(0u));
+  auto emit_prim_cond = builder.CreateICmpNE(builder.CreateAnd(flags, air.getInt(2u)), air.getInt(0u));
+
+  // If max_verts < mesh_tg_size (extreme >30-reg DS), mask active/emit to tid < max_verts
+  if (cfg.max_verts < cfg.mesh_tg_size) {
+    auto in_vert_range = builder.CreateICmpULT(tid, air.getInt(cfg.max_verts));
+    active_cond = builder.CreateAnd(active_cond, in_vert_range);
+    flags = builder.CreateSelect(in_vert_range, flags, air.getInt(0u));
+    emit_prim_cond = builder.CreateICmpNE(builder.CreateAnd(flags, air.getInt(2u)), air.getInt(0u));
+  }
+
+  // Convergent primitive index compaction & mesh.set_index / set_primitive_count
+  auto prim_idx = emit_prims_call(builder, air, module, cfg, flags, tid, tg_x, sg_sums_ptr, payload_hdr_ptr);
+
+  builder.CreateCondBr(active_cond, active_vert_bb, real_return_bb);
+
+  builder.SetInsertPoint(active_vert_bb);
+
+  auto batched_patch_start = builder.CreateLoad(types._int, payload_hdr_ptr);
+  resource_map.patch_id = builder.CreateAdd(batched_patch_start, orig_patch_id);
+
+  if (layout.cp_idx >= 0) {
+    resource_map.input.ptr_int4 = builder.CreateGEP(
+        layout.struct_type, payload, {builder.getInt32(0), builder.getInt32(layout.cp_idx), orig_patch_id}
+    );
+    resource_map.input.ptr_float4 =
+        builder.CreateBitCast(resource_map.input.ptr_int4, layout.hs_cp_patch_type_float->getPointerTo(6));
+    resource_map.input_element_count = pHullStage->max_output_register;
+  }
+
+  // Direct object_data PC read (ZERO private alloca copy!)
+  if (max_input_register > 0) {
+    if (direct_pc_in_payload) {
+      resource_map.patch_constant_output.ptr_int4 = builder.CreateGEP(
+          layout.struct_type, payload, {builder.getInt32(0), builder.getInt32(layout.pc_idx), orig_patch_id}
+      );
+      resource_map.patch_constant_output.ptr_float4 =
+          builder.CreateBitCast(resource_map.patch_constant_output.ptr_int4, layout.pc_patch_type_float->getPointerTo(6));
+    } else {
+      auto pc_arr_ty = llvm::ArrayType::get(types._int4, max_input_register);
+      resource_map.patch_constant_output.ptr_int4 = fallback_pc_alloca;
+      resource_map.patch_constant_output.ptr_float4 = builder.CreateBitCast(
+          fallback_pc_alloca, llvm::ArrayType::get(types._float4, max_input_register)->getPointerTo()
+      );
+      auto zero_vec = llvm::Constant::getNullValue(types._int4);
+      for (uint32_t r = 0; r < max_input_register; r++) {
+        auto dst = builder.CreateGEP(pc_arr_ty, fallback_pc_alloca, {builder.getInt32(0), builder.getInt32(r)});
+        if (layout.pc_idx >= 0 && r < cfg.pc_reg_count) {
+          auto src = builder.CreateGEP(
+              layout.struct_type, payload,
+              {builder.getInt32(0), builder.getInt32(layout.pc_idx), orig_patch_id, builder.getInt32(r)}
+          );
+          builder.CreateStore(builder.CreateLoad(types._int4, src), dst);
+        } else {
+          builder.CreateStore(zero_vec, dst);
+        }
+      }
+    }
+  }
+
+  {
+    llvm::Value *domain_bary = llvm::UndefValue::get(air.getFloatTy(3));
+    domain_bary = builder.CreateInsertElement(domain_bary, u_val, 0ull);
+    domain_bary = builder.CreateInsertElement(domain_bary, v_val, 1ull);
+    domain_bary = builder.CreateInsertElement(domain_bary, w_val, 2ull);
+    resource_map.domain = domain_bary;
+  }
 
   struct context ctx {
       .builder = builder,
@@ -1004,101 +1457,24 @@ convert_dxbc_tesselator_domain_shader(
       .shader_type = pShaderInternal->shader_type,
       .metal_version = metal_version,
   };
-  dxbc::Converter dxbc(ctx.air, ctx, ctx.resource);
-
-  auto batched_patch_start = builder.CreateLoad(
-      types._int, builder.CreateGEP(payload_struct_type, payload, {builder.getInt32(0), builder.getInt32(2)})
-  );
-
-  auto patch_index = dxbc.DomainGetPatchIndex(workload_index, data);
-
-  resource_map.patch_id = builder.CreateAdd(batched_patch_start, patch_index);
-
-  resource_map.input.ptr_int4 = builder.CreateGEP(
-      payload_struct_type, payload,
-      {builder.getInt32(0), // struct
-       builder.getInt32(0), // controlpoint
-       patch_index}
-  );
-  resource_map.input.ptr_float4 =
-      builder.CreateBitCast(resource_map.input.ptr_int4, hs_output_per_patch_type_float->getPointerTo(6));
-  resource_map.input_element_count = pHullStage->max_output_register;
-
-  resource_map.patch_constant_output.ptr_int4 =
-      builder.CreateAlloca(llvm::ArrayType::get(types._int4, max_input_register));
-  resource_map.patch_constant_output.ptr_float4 = builder.CreateBitCast(
-      resource_map.patch_constant_output.ptr_int4,
-      llvm::ArrayType::get(types._float4, max_input_register)->getPointerTo()
-  );
-
-  resource_map.output.ptr_int4 = builder.CreateAlloca(llvm::ArrayType::get(types._int4, max_output_register));
-  resource_map.output.ptr_float4 = builder.CreateBitCast(
-      resource_map.output.ptr_int4,
-      llvm::ArrayType::get(types._float4, max_output_register)->getPointerTo(
-          cast<llvm::PointerType>(resource_map.output.ptr_int4->getType())->getPointerAddressSpace()
-      )
-  );
-  resource_map.output_element_count = max_output_register;
-
-  /* setup patch constant register */
-  for (auto x : llvm::enumerate(pHullStage->patch_constant_scalars)) {
-    if (x.value().reg >= max_input_register)
-      continue;
-    auto src_ptr = builder.CreateGEP(
-        payload_struct_type, payload,
-        {builder.getInt32(0), // struct
-         builder.getInt32(1), // pcout
-         patch_index, builder.getInt32(x.index())}
-    );
-    auto dst_ptr = builder.CreateGEP(
-        llvm::ArrayType::get(types._int4, max_input_register), resource_map.patch_constant_output.ptr_int4,
-        {builder.getInt32(0), builder.getInt32(x.value().reg), builder.getInt32(x.value().component)}
-    );
-    builder.CreateStore(builder.CreateLoad(types._int, src_ptr), dst_ptr);
-  }
-
-  builder.CreateBr(vertex_start);
-
-  builder.SetInsertPoint(vertex_start);
-
-  auto phi_thread_index_base = builder.CreatePHI(types._int, 2);
-  phi_thread_index_base->addIncoming(air.getInt(0), entry_bb);
-
-  auto actual_thread_index = builder.CreateAdd(phi_thread_index_base, thread_index);
-  auto next_thread_index_base = builder.CreateAdd(phi_thread_index_base, air.getInt(mesh_tg_size));
-
-  auto [location, active, iterate] = dxbc.DomainGetLocation(
-      workload_index, actual_thread_index, next_thread_index_base, data, get_partitioning(pHullStage)
-  );
-
-  // It accidentally works on quad as well
-  {
-    llvm::Value *domain_bary = llvm::UndefValue::get(air.getFloatTy(3));
-    llvm::Value *u = builder.CreateExtractElement(location, 0ull);
-    llvm::Value *v = builder.CreateExtractElement(location, 1ull);
-    llvm::Value *w = builder.CreateFSub(air.getFloat(1.0f), builder.CreateFAdd(u, v));
-    domain_bary = builder.CreateInsertElement(domain_bary, u, 0ull);
-    domain_bary = builder.CreateInsertElement(domain_bary, v, 1ull);
-    domain_bary = builder.CreateInsertElement(domain_bary, w, 2ull);
-    resource_map.domain = domain_bary;
-  }
 
   llvm::Expected<llvm::BasicBlock *> real_entry =
-      pShaderInternal->dxil ? dxil::convert_basicblocks(pShaderInternal->dxil_entry, ctx, vertex_emit)
-                            : convert_basicblocks(pShaderInternal->entry(), ctx, vertex_emit);
+      pShaderInternal->dxil ? dxil::convert_basicblocks(pShaderInternal->dxil_entry, ctx, vertex_emit_bb)
+                            : convert_basicblocks(pShaderInternal->entry(), ctx, vertex_emit_bb);
   if (auto err = real_entry.takeError()) {
     return err;
   }
-  builder.CreateCondBr(active, real_entry.get(), vertex_end);
+  builder.CreateBr(real_entry.get());
 
-  builder.SetInsertPoint(vertex_emit);
+  builder.SetInsertPoint(vertex_emit_bb);
 
-  auto vertex_id = actual_thread_index;
-  auto primitive_id = actual_thread_index; // 
-  MeshOutputContext gs_out_ctx{vertex_id, primitive_id};
+  auto vertex_id = tid;
+  uint32_t max_prim_idx = (cfg.topo == TsTopoKind::Point) ? (cfg.max_verts - 1u) : (cfg.mesh_stride - 1u);
+  auto safe_prim_id = air.CreateIntBinOp(llvm::air::AIRBuilder::min, prim_idx, air.getInt(max_prim_idx));
+  MeshOutputContext ds_out_ctx{vertex_id, safe_prim_id};
   IOHelper io(air, function, types, resource_map);
   for (auto &h : ds_output_handlers) {
-    h(gs_out_ctx, io);
+    h(ds_out_ctx, io);
   }
 
   for (auto x : llvm::enumerate(pShaderInternal->clip_distance_scalars)) {
@@ -1108,48 +1484,39 @@ convert_dxbc_tesselator_domain_shader(
         llvm::ArrayType::get(types._float4, max_output_register), resource_map.output.ptr_float4,
         {builder.getInt32(0), builder.getInt32(x.value().reg), builder.getInt32(x.value().component)}
     );
-    air.CreateSetMeshClipDistance(
-        vertex_id, builder.getInt32(x.index()), builder.CreateLoad(types._float, src_ptr)
-    );
-  }
-
-  if (rta_idx_out != ~0u) {
-    auto src_ptr = builder.CreateGEP(
-        resource_map.output.ptr_int4->getType()->getNonOpaquePointerElementType(), resource_map.output.ptr_int4,
-        {builder.getInt32(0), builder.getInt32(gs_passthrough->Data.RenderTargetArrayIndexReg),
-         builder.getInt32(gs_passthrough->Data.RenderTargetArrayIndexComponent)}
-    );
-    air.CreateSetMeshRenderTargetArrayIndex(primitive_id, builder.CreateLoad(types._int, src_ptr));
-  }
-  if (va_idx_out != ~0u) {
-    auto src_ptr = builder.CreateGEP(
-        resource_map.output.ptr_int4->getType()->getNonOpaquePointerElementType(), resource_map.output.ptr_int4,
-        {builder.getInt32(0), builder.getInt32(gs_passthrough->Data.ViewportArrayIndexReg),
-         builder.getInt32(gs_passthrough->Data.ViewportArrayIndexComponent)}
-    );
-    air.CreateSetMeshViewportArrayIndex(primitive_id, builder.CreateLoad(types._int, src_ptr));
+    air.CreateSetMeshClipDistance(vertex_id, builder.getInt32(x.index()), builder.CreateLoad(types._float, src_ptr));
   }
 
   if (point_rasterization) {
-    air.CreateSetMeshPointSize(vertex_id, air.getFloat(1.0));
+    air.CreateSetMeshPointSize(vertex_id, air.getFloat(1.0f));
   }
 
-  builder.CreateBr(vertex_end);
+  if (rta_idx_out != ~0u || va_idx_out != ~0u) {
+    auto emit_gs_prim_bb = llvm::BasicBlock::Create(context, "emit_gs_prim", function);
+    builder.CreateCondBr(emit_prim_cond, emit_gs_prim_bb, real_return_bb);
+    builder.SetInsertPoint(emit_gs_prim_bb);
+    if (rta_idx_out != ~0u) {
+      auto src_ptr = builder.CreateGEP(
+          resource_map.output.ptr_int4->getType()->getNonOpaquePointerElementType(), resource_map.output.ptr_int4,
+          {builder.getInt32(0), builder.getInt32(gs_passthrough->Data.RenderTargetArrayIndexReg),
+           builder.getInt32(gs_passthrough->Data.RenderTargetArrayIndexComponent)}
+      );
+      air.CreateSetMeshRenderTargetArrayIndex(prim_idx, builder.CreateLoad(types._int, src_ptr));
+    }
+    if (va_idx_out != ~0u) {
+      auto src_ptr = builder.CreateGEP(
+          resource_map.output.ptr_int4->getType()->getNonOpaquePointerElementType(), resource_map.output.ptr_int4,
+          {builder.getInt32(0), builder.getInt32(gs_passthrough->Data.ViewportArrayIndexReg),
+           builder.getInt32(gs_passthrough->Data.ViewportArrayIndexComponent)}
+      );
+      air.CreateSetMeshViewportArrayIndex(prim_idx, builder.CreateLoad(types._int, src_ptr));
+    }
+    builder.CreateBr(real_return_bb);
+  } else {
+    builder.CreateBr(real_return_bb);
+  }
 
-  builder.SetInsertPoint(vertex_end);
-  phi_thread_index_base->addIncoming(next_thread_index_base, vertex_end);
-  builder.CreateCondBr(iterate, vertex_start, generate_primitive_pre);
-
-  builder.SetInsertPoint(generate_primitive_pre);
-  builder.CreateBr(generate_primitive);
-  builder.SetInsertPoint(generate_primitive);
-
-  dxbc.DomainGeneratePrimitives(
-      workload_index, thread_index, air.getInt(mesh_tg_size), data, get_output_primitive(pHullStage)
-  );
-
-  builder.CreateBr(real_return);
-  builder.SetInsertPoint(real_return);
+  builder.SetInsertPoint(real_return_bb);
   builder.CreateRetVoid();
 
   module.getOrInsertNamedMetadata("air.mesh")->addOperand(function_metadata);
