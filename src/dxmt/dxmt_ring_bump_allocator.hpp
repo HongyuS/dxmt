@@ -1,7 +1,9 @@
 #pragma once
 
 #include "Metal.hpp"
+#include "dxmt_residency.hpp"
 #include "log/log.hpp"
+#include "rc/util_rc_ptr.hpp"
 #include "thread.hpp"
 #include "util_math.hpp"
 #include <mutex>
@@ -51,7 +53,10 @@ private:
 
 class GpuPrivateBufferBlockAllocator {
 public:
-  GpuPrivateBufferBlockAllocator(WMT::Device device, WMTResourceOptions block_options) {
+  GpuPrivateBufferBlockAllocator(
+      WMT::Device device, WMTResourceOptions block_options, Rc<ResidencyRegistry> residency = {}
+  ) :
+      residency_(std::move(residency)) {
     device_ = device;
     buffer_info_.memory.set(nullptr);
     buffer_info_.options = block_options;
@@ -60,11 +65,20 @@ public:
   class Block {
   public:
     WMT::Reference<WMT::Buffer> buffer;
-    uint64_t gpu_address;
+    uint64_t gpu_address = 0;
+    Rc<ResidencyRegistry> residency;
 
     Block() = default;
     Block(const Block &copy) = delete;
-    Block(Block &&move) = default;
+    Block(Block &&move) :
+        buffer(std::move(move.buffer)),
+        gpu_address(move.gpu_address),
+        residency(std::move(move.residency)) {}
+    ~Block() {
+      if (residency && buffer) {
+        residency->removeAllocation(buffer);
+      }
+    }
   };
 
   Block
@@ -73,17 +87,26 @@ public:
     buffer_info_.length = block_size;
     block.buffer = device_.newBuffer(buffer_info_);
     block.gpu_address = buffer_info_.gpu_address;
+    if (residency_ && residency_->active()) {
+      residency_->addAllocation(block.buffer);
+      block.residency = residency_;
+    }
     return block;
   };
 
 private:
   WMT::Device device_;
   WMTBufferInfo buffer_info_;
+  Rc<ResidencyRegistry> residency_;
 };
 
 class StagingBufferBlockAllocator {
 public:
-  StagingBufferBlockAllocator(WMT::Device device, WMTResourceOptions block_options, bool placed_buffer = true) {
+  StagingBufferBlockAllocator(
+      WMT::Device device, WMTResourceOptions block_options, bool placed_buffer = true,
+      Rc<ResidencyRegistry> residency = {}
+  ) :
+      residency_(std::move(residency)) {
     device_ = device;
     buffer_info_ = block_options;
     placed_buffer_ = placed_buffer;
@@ -95,8 +118,12 @@ public:
     uint64_t gpu_address = 0;
     void *mapped_address = nullptr;
     bool owns_mapped_memory = false;
+    Rc<ResidencyRegistry> residency;
 
     ~Block() {
+      if (residency && buffer) {
+        residency->removeAllocation(buffer);
+      }
       if (owns_mapped_memory && mapped_address) {
         free(mapped_address);
         mapped_address = nullptr;
@@ -111,6 +138,7 @@ public:
       gpu_address = move.gpu_address;
       mapped_address = move.mapped_address;
       owns_mapped_memory = move.owns_mapped_memory;
+      residency = std::move(move.residency);
       move.mapped_address = nullptr;
       move.owns_mapped_memory = false;
     };
@@ -133,6 +161,10 @@ public:
       block.mapped_address = info.memory.get_accessible_or_null();
       block.owns_mapped_memory = false;
     }
+    if (residency_ && residency_->active()) {
+      residency_->addAllocation(block.buffer);
+      block.residency = residency_;
+    }
     return block;
   };
 
@@ -140,6 +172,7 @@ private:
   WMT::Device device_;
   WMTResourceOptions buffer_info_;
   bool placed_buffer_;
+  Rc<ResidencyRegistry> residency_;
 };
 
 class HostBufferBlockAllocator {

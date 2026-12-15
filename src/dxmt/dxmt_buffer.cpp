@@ -97,6 +97,7 @@ BufferAllocation::BufferAllocation(
 
 void
 BufferAllocation::free() {
+  detachResidency();
   if (placed_buffer) {
     wsi::aligned_free(placed_buffer);
     placed_buffer = nullptr;

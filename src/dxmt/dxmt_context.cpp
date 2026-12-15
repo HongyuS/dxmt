@@ -40,7 +40,9 @@ ArgumentEncodingContext::ArgumentEncodingContext(CommandQueue &queue, WMT::Devic
     mv_scale_cmd(device, lib, *this),
     tile_barrier_cmd(device, lib, *this),
     timestamp_state_(device),
-    queue_(queue) {
+    queue_(queue),
+    residency_(queue.Residency()),
+    use_residency_set_(residency_ && residency_->active()) {
   dummy_sampler_info_.support_argument_buffers = true;
   dummy_sampler_info_.border_color = WMTSamplerBorderColorTransparentBlack;
   dummy_sampler_info_.compare_function = WMTCompareFunctionNever;
@@ -63,6 +65,9 @@ ArgumentEncodingContext::ArgumentEncodingContext(CommandQueue &queue, WMT::Devic
                                 WMTResourceHazardTrackingModeUntracked;
   dummy_cbuffer_ = device.newBuffer(dummy_cbuffer_info_);
   std::memset(dummy_cbuffer_info_.memory.get(), 0, 65536);
+  if (use_residency_set_) {
+    residency_->addAllocation(dummy_cbuffer_);
+  }
   cpu_buffer_chunks_.emplace_back();
   barrier_event_ = device_.newEvent();
   for (unsigned i = 0; i < kParityLane; i++) {
@@ -71,6 +76,9 @@ ArgumentEncodingContext::ArgumentEncodingContext(CommandQueue &queue, WMT::Devic
 };
 
 ArgumentEncodingContext::~ArgumentEncodingContext() {
+  if (use_residency_set_ && dummy_cbuffer_) {
+    residency_->removeAllocation(dummy_cbuffer_);
+  }
   wsi::aligned_free(dummy_cbuffer_host_);
 };
 
@@ -536,6 +544,12 @@ ArgumentEncodingContext::retainAllocation(Allocation* allocation) {
   if (allocation->checkRetained(seq_id_))
     return;
   queue_.Retain(seq_id_, allocation);
+  if (use_residency_set_ && unlikely(!allocation->hasResidency())) {
+    if (auto handle = allocation->residencyAllocation()) {
+      allocation->attachResidency(residency_);
+      residency_->addAllocationOnEncodeThread(handle);
+    }
+  }
 }
 
 void
@@ -990,6 +1004,10 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
 
   readbacks.timestamp = timestamp_state_.flush(cmdbuf);
 
+  if (use_residency_set_) {
+    residency_->commit();
+  }
+
   while (encoder_index) {
     auto current = encoders[encoder_count - encoder_index];
     switch (current->type) {
@@ -1095,8 +1113,10 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
           tasks_data[i].max_object_threadgroups = task.max_object_threadgroups;
           tasks_data[i].vertex_count_per_warp = task.vertex_count_per_warp;
           tasks_data[i].end_of_command = 0;
-          encoder.useResource(task.draw_arguments, WMTResourceUsageRead, WMTRenderStageVertex);
-          encoder.useResource(task.dispatch_arguments_buffer, WMTResourceUsageWrite, WMTRenderStageVertex);
+          if (!use_residency_set_) {
+            encoder.useResource(task.draw_arguments, WMTResourceUsageRead, WMTRenderStageVertex);
+            encoder.useResource(task.dispatch_arguments_buffer, WMTResourceUsageWrite, WMTRenderStageVertex);
+          }
         }
         tasks_data[task_count - 1].end_of_command = 1;
         emulated_cmd.MarshalGSDispatchArguments(encoder, task_data_buffer, task_data_buffer_offset);
@@ -1122,8 +1142,10 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
           tasks_data[i].control_point_count = task.control_point_count;
           tasks_data[i].patch_per_group = task.patch_per_group;
           tasks_data[i].end_of_command = 0;
-          encoder.useResource(task.draw_arguments, WMTResourceUsageRead, WMTRenderStageVertex);
-          encoder.useResource(task.dispatch_arguments_buffer, WMTResourceUsageWrite, WMTRenderStageVertex);
+          if (!use_residency_set_) {
+            encoder.useResource(task.draw_arguments, WMTResourceUsageRead, WMTRenderStageVertex);
+            encoder.useResource(task.dispatch_arguments_buffer, WMTResourceUsageWrite, WMTRenderStageVertex);
+          }
         }
         tasks_data[task_count - 1].end_of_command = 1;
         emulated_cmd.MarshalTSDispatchArguments(encoder, task_data_buffer, task_data_buffer_offset);

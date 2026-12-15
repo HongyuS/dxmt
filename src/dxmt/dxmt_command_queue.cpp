@@ -37,17 +37,22 @@ CommandQueue::CommandQueue(WMT::Device device) :
     encodeThread([this]() { this->EncodingThread(); }),
     finishThread([this]() { this->WaitForFinishThread(); }),
     device(device),
+    residency_(new ResidencyRegistry(device)),
     commandQueue(device.newCommandQueue(kCommandChunkCount)),
     shared_event_listener(SharedEventListener_create()),
     event_listener_thread([this]() { SharedEventListener_start(this->shared_event_listener); }),
     staging_allocator({
         device, WMTResourceOptionCPUCacheModeWriteCombined | WMTResourceHazardTrackingModeUntracked |
-                    (device.hasUnifiedMemory() ? WMTResourceStorageModeShared : WMTResourceStorageModeManaged), false
+                    (device.hasUnifiedMemory() ? WMTResourceStorageModeShared : WMTResourceStorageModeManaged), false,
+        residency_
     }),
-    copy_temp_allocator({device, WMTResourceHazardTrackingModeUntracked | WMTResourceStorageModePrivate}),
+    copy_temp_allocator({
+        device, WMTResourceHazardTrackingModeUntracked | WMTResourceStorageModePrivate, residency_
+    }),
     argbuf_allocator({
         device,
-        WMTResourceHazardTrackingModeUntracked | WMTResourceCPUCacheModeWriteCombined | WMTResourceStorageModeShared
+        WMTResourceHazardTrackingModeUntracked | WMTResourceCPUCacheModeWriteCombined | WMTResourceStorageModeShared,
+        true, residency_
     }),
     cpu_command_allocator({}),
     reftracker_storage_allocator({}),
@@ -55,7 +60,8 @@ CommandQueue::CommandQueue(WMT::Device device) :
     argument_encoding_ctx(*this, device, cmd_library),
     initializer(device),
     counter_pool(device),
-    visibility_pool(device) {
+    visibility_pool(device, residency_) {
+  residency_->attachToQueue(commandQueue);
   for (unsigned i = 0; i < kCommandChunkCount; i++) {
     auto &chunk = chunks[i];
     chunk.queue = this;
@@ -159,6 +165,7 @@ CommandQueue::CommitChunkInternal(CommandChunk &chunk, uint64_t seq) {
     cmdbuf.encodeWaitForEvent(initializer.event(), chunk.resource_initializer_event_id);
   }
   chunk.encode(chunk.attached_cmdbuf, this->argument_encoding_ctx);
+  residency_->commit();
   cmdbuf.commit();
 
   ready_for_commit.fetch_add(1, std::memory_order_release);

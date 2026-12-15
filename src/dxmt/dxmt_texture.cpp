@@ -90,6 +90,7 @@ TextureAllocation::TextureAllocation(
 
 void
 TextureAllocation::free(){
+  detachResidency();
 #ifdef __i386__
   wsi::aligned_free(mappedMemory);
 #endif

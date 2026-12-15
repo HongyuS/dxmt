@@ -18,6 +18,8 @@
 
 #pragma once
 
+#include "dxmt_residency.hpp"
+#include "rc/util_rc_ptr.hpp"
 #include <atomic>
 #include <cstdint>
 
@@ -37,11 +39,37 @@ public:
     return false;
   }
 
+  virtual WMT::Allocation
+  residencyAllocation() const {
+    return {};
+  }
+
+  bool
+  hasResidency() const noexcept {
+    return bool(residency_);
+  }
+
+  void
+  attachResidency(Rc<ResidencyRegistry> const &residency) {
+    residency_ = residency;
+  }
+
+protected:
+  void
+  detachResidency() {
+    if (residency_) {
+      if (auto alloc = residencyAllocation())
+        residency_->removeAllocation(alloc);
+      residency_ = nullptr;
+    }
+  }
+
 private:
   virtual void free() = 0;
 
   std::atomic<uint32_t> refcount_ = {0u};
   uint64_t last_retained_seq_id = 0;
+  Rc<ResidencyRegistry> residency_;
 };
 
 class AllocationRefTracking {

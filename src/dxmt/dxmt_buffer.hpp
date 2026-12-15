@@ -109,6 +109,13 @@ public:
     return obj_;
   }
 
+  WMT::Allocation
+  residencyAllocation() const override {
+    if (flags_.test(BufferAllocationFlag::AllocatedOnHeap))
+      return {};
+    return obj_;
+  }
+
   Flags<BufferAllocationFlag>
   flags() const {
     return flags_;
@@ -173,7 +180,7 @@ private:
       WMT::Device device, const WMTBufferInfo &info, Flags<BufferAllocationFlag> flags, WMT::Heap heap,
       uint64_t heap_offset
   );
-  void free();
+  void free() override;
 
   BufferAllocation(const BufferAllocation &) = delete;
   BufferAllocation(BufferAllocation &&) = delete;

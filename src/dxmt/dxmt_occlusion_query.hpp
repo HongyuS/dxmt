@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Metal.hpp"
+#include "dxmt_residency.hpp"
 #include "rc/util_rc_ptr.hpp"
 #include "thread.hpp"
 #include "wsi_platform.hpp"
@@ -179,12 +180,17 @@ public:
     uint64_t capacity_bytes = 0;
   };
 
-  VisibilityBufferPool(WMT::Device device) : device_(device) {}
+  VisibilityBufferPool(WMT::Device device, Rc<ResidencyRegistry> residency = {}) :
+      device_(device),
+      residency_(std::move(residency)) {}
   ~VisibilityBufferPool() {
+    for (auto &e : free_list_) {
+      if (residency_ && e.buffer)
+        residency_->removeAllocation(e.buffer);
 #ifdef __i386__
-    for (auto &e : free_list_)
       wsi::aligned_free(e.mapped);
 #endif
+    }
   }
 
   VisibilityBufferPool(const VisibilityBufferPool &) = delete;
@@ -219,6 +225,8 @@ public:
       entry.buffer = device_.newBuffer(info);
       entry.mapped = info.memory.get();
       entry.capacity_bytes = alloc_bytes;
+      if (residency_ && residency_->active())
+        residency_->addAllocation(entry.buffer);
     }
     if (entry.mapped && required_bytes)
       std::memset(entry.mapped, 0, required_bytes);
@@ -234,6 +242,8 @@ public:
       free_list_.push_back(std::move(entry));
       return;
     }
+    if (residency_)
+      residency_->removeAllocation(entry.buffer);
 #ifdef __i386__
     wsi::aligned_free(entry.mapped);
 #endif
@@ -241,6 +251,7 @@ public:
 
 private:
   WMT::Device device_;
+  Rc<ResidencyRegistry> residency_;
   dxmt::mutex mutex_;
   std::vector<Entry> free_list_;
 };

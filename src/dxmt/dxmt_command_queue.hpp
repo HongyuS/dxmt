@@ -175,6 +175,7 @@ private:
   dxmt::thread encodeThread;
   dxmt::thread finishThread;
   WMT::Device device;
+  Rc<ResidencyRegistry> residency_;
   WMT::Reference<WMT::CommandQueue> commandQueue;
 
   obj_handle_t shared_event_listener;
@@ -314,6 +315,11 @@ public:
   }
 
   void Retain(uint64_t seq, Allocation *allocation);
+
+  Rc<ResidencyRegistry> const &
+  Residency() const {
+    return residency_;
+  }
 };
 
 } // namespace dxmt

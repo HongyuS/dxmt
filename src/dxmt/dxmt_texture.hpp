@@ -144,6 +144,15 @@ public:
     return obj_;
   }
 
+  WMT::Allocation
+  residencyAllocation() const override {
+    if (flags_.test(TextureAllocationFlag::AllocatedOnHeap))
+      return {};
+    if (buffer_)
+      return buffer_;
+    return obj_;
+  }
+
   Flags<TextureAllocationFlag>
   flags() const {
     return flags_;
@@ -165,7 +174,7 @@ private:
       Flags<TextureAllocationFlag> flags
   );
 
-  void free();
+  void free() override;
 
   TextureAllocation(const TextureAllocation &) = delete;
   TextureAllocation(TextureAllocation &&) = delete;

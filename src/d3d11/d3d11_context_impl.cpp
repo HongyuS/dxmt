@@ -6110,7 +6110,8 @@ public:
       cmdlist_pool(pPool),
       staging_allocator({pDevice->GetMTLDevice(), WMTResourceOptionCPUCacheModeWriteCombined |
                                        WMTResourceHazardTrackingModeUntracked |
-                                       (pDevice->GetMTLDevice().hasUnifiedMemory() ? WMTResourceStorageModeShared : WMTResourceStorageModeManaged), false
+                                       (pDevice->GetMTLDevice().hasUnifiedMemory() ? WMTResourceStorageModeShared : WMTResourceStorageModeManaged),
+                                       false, pDevice->GetDXMTDevice().queue().Residency()
       }),
       cpu_command_allocator({}) {};
 

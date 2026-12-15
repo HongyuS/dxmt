@@ -419,6 +419,7 @@ public:
   access(Rc<Counter> const &counter, Rc<Buffer> const &buffer_to_synchronize) {
     auto allocation = getCounterAllocation(counter);
     retainAllocation(allocation);
+    retainAllocation(allocation->buffer());
     trackBuffer<stage>(buffer_to_synchronize->current(), ResourceAccess::All);
     return {allocation->buffer(), allocation->offset()};
   }
@@ -428,6 +429,7 @@ public:
   access(Rc<Counter> const &counter) {
     auto allocation = getCounterAllocation(counter);
     retainAllocation(allocation);
+    retainAllocation(allocation->buffer());
     return {allocation->buffer(), allocation->offset()};
   }
 
@@ -553,6 +555,8 @@ public:
   template <PipelineStage stage, PipelineKind kind>
   void
   makeResident(WMT::Resource resource, DXMT_RESOURCE_RESIDENCY requested) {
+    if (use_residency_set_)
+      return;
     if constexpr (stage == PipelineStage::Compute) {
       auto &cmd = encodeComputeCommand<wmtcmd_compute_useresource>();
       cmd.type = WMTComputeCommandUseResource;
@@ -569,6 +573,8 @@ public:
   template <PipelineStage stage, PipelineKind kind>
   void
   makeResident(Counter *counter) {
+    if (use_residency_set_)
+      return;
     auto allocation = getCounterAllocation(counter)->buffer();
     uint64_t encoder_id = currentEncoder()->id;
     DXMT_RESOURCE_RESIDENCY requested = GetResidencyMask<kind>(stage, true, true);
@@ -579,6 +585,8 @@ public:
   template <PipelineStage stage, PipelineKind kind>
   void
   makeResident(Buffer *buffer, bool read = true, bool write = false) {
+    if (use_residency_set_)
+      return;
     auto allocation = buffer->current();
     uint64_t encoder_id = currentEncoder()->id;
     DXMT_RESOURCE_RESIDENCY requested = GetResidencyMask<kind>(stage, read, write);
@@ -589,6 +597,8 @@ public:
   template <PipelineStage stage, PipelineKind kind>
   void
   makeResident(Buffer *buffer, uint64_t viewId, bool read = true, bool write = false) {
+    if (use_residency_set_)
+      return;
     auto allocation = buffer->current();
     uint64_t encoder_id = currentEncoder()->id;
     DXMT_RESOURCE_RESIDENCY requested = GetResidencyMask<kind>(stage, read, write);
@@ -599,6 +609,8 @@ public:
   template <PipelineStage stage, PipelineKind kind>
   void
   makeResident(Texture *texture, uint64_t viewId, bool read = true, bool write = false) {
+    if (use_residency_set_)
+      return;
     auto allocation = texture->current();
     uint64_t encoder_id = currentEncoder()->id;
     DXMT_RESOURCE_RESIDENCY requested = GetResidencyMask<kind>(stage, read, write);
@@ -968,6 +980,8 @@ private:
   uint64_t intrapass_barrier_control_bits_ = 0;
 
   CommandQueue& queue_;
+  Rc<ResidencyRegistry> residency_;
+  bool use_residency_set_ = false;
 };
 
 template <>

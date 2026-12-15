@@ -1,6 +1,14 @@
 #pragma once
+#include "Metal.hpp"
 #include "winemetal.h"
+#include "log/log.hpp"
+#include "thread.hpp"
+#include "util_env.hpp"
+#include "util_likely.hpp"
+#include <atomic>
 #include <cstdint>
+#include <mutex>
+#include <vector>
 #include "ftl.hpp"
 
 namespace dxmt {
@@ -76,5 +84,143 @@ GetStagesFromResidencyMask(DXMT_RESOURCE_RESIDENCY mask) {
               ? WMTRenderStageMesh
               : WMTRenderStages(0));
 }
+
+class ResidencyRegistry {
+public:
+  void
+  incRef() {
+    refcount_.fetch_add(1u, std::memory_order_acquire);
+  }
+  void
+  decRef() {
+    if (refcount_.fetch_sub(1u, std::memory_order_release) == 1u)
+      delete this;
+  }
+
+  ResidencyRegistry(WMT::Device device) {
+    if (env::getEnvVar("DXMT_DISABLE_RESIDENCY_SET") == "1") {
+      return;
+    }
+    WMT::Reference<WMT::Error> err;
+    residency_set_ = device.newResidencySet(256, err);
+    if (!residency_set_) {
+      if (err)
+        WARN("MTLResidencySet unavailable, falling back to per-encoder useResource: ", err.description().getUTF8String());
+    }
+  }
+
+  ~ResidencyRegistry() {
+    shutdown();
+  }
+
+  ResidencyRegistry(const ResidencyRegistry &) = delete;
+  ResidencyRegistry &operator=(const ResidencyRegistry &) = delete;
+
+  bool
+  active() const noexcept {
+    return bool(residency_set_);
+  }
+
+  void
+  attachToQueue(WMT::CommandQueue queue) {
+    if (residency_set_)
+      queue.addResidencySet(residency_set_);
+  }
+
+  void
+  addAllocation(WMT::Allocation alloc) {
+    if (!alloc)
+      return;
+    std::lock_guard<dxmt::mutex> lock(mutex_);
+    if (!residency_set_)
+      return;
+    pending_adds_.emplace_back(alloc);
+    dirty_.store(true, std::memory_order_release);
+  }
+
+  void
+  addAllocationOnEncodeThread(WMT::Allocation alloc) {
+    if (!alloc)
+      return;
+    encode_adds_.push_back(alloc);
+  }
+
+  void
+  removeAllocation(WMT::Allocation alloc) {
+    if (!alloc)
+      return;
+    std::lock_guard<dxmt::mutex> lock(mutex_);
+    if (!residency_set_)
+      return;
+    pending_removals_.emplace_back(alloc);
+    dirty_.store(true, std::memory_order_release);
+  }
+
+  void
+  commit() {
+    if (likely(encode_adds_.empty() && !dirty_.load(std::memory_order_acquire)))
+      return;
+    std::lock_guard<dxmt::mutex> lock(mutex_);
+    if (!residency_set_) {
+      encode_adds_.clear();
+      pending_adds_.clear();
+      pending_removals_.clear();
+      dirty_.store(false, std::memory_order_relaxed);
+      return;
+    }
+    bool changed = false;
+    if (!encode_adds_.empty()) {
+      residency_set_.addAllocations(encode_adds_.data(), encode_adds_.size());
+      encode_adds_.clear();
+      changed = true;
+    }
+    if (!pending_adds_.empty()) {
+      scratch_handles_.clear();
+      scratch_handles_.reserve(pending_adds_.size());
+      for (auto &ref : pending_adds_)
+        scratch_handles_.push_back(ref);
+      residency_set_.addAllocations(scratch_handles_.data(), scratch_handles_.size());
+      changed = true;
+    }
+    if (!pending_removals_.empty()) {
+      scratch_handles_.clear();
+      scratch_handles_.reserve(pending_removals_.size());
+      for (auto &ref : pending_removals_)
+        scratch_handles_.push_back(ref);
+      residency_set_.removeAllocations(scratch_handles_.data(), scratch_handles_.size());
+      changed = true;
+    }
+    if (changed) {
+      residency_set_.commit();
+    }
+    pending_adds_.clear();
+    pending_removals_.clear();
+    dirty_.store(false, std::memory_order_relaxed);
+  }
+
+  void
+  shutdown() {
+    std::lock_guard<dxmt::mutex> lock(mutex_);
+    encode_adds_.clear();
+    pending_adds_.clear();
+    pending_removals_.clear();
+    if (residency_set_) {
+      residency_set_.removeAllAllocations();
+      residency_set_.commit();
+      residency_set_ = nullptr;
+    }
+    dirty_.store(false, std::memory_order_relaxed);
+  }
+
+private:
+  WMT::Reference<WMT::ResidencySet> residency_set_;
+  dxmt::mutex mutex_;
+  std::atomic<bool> dirty_{false};
+  std::vector<WMT::Allocation> encode_adds_;
+  std::vector<WMT::Reference<WMT::Allocation>> pending_adds_;
+  std::vector<WMT::Reference<WMT::Allocation>> pending_removals_;
+  std::vector<WMT::Allocation> scratch_handles_;
+  std::atomic<uint32_t> refcount_{0u};
+};
 
 } // namespace dxmt
