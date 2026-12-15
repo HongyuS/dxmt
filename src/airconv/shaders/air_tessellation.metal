@@ -177,7 +177,7 @@ static inline TrapElem decode_case2(uint b, uint k, uint l_base, bool swap_oi) {
 }
 
 static inline TrapElem decode_fan(uint c, uint k, uint l_base, uint s_apex, bool swap_oi) {
-  // Exact floor(k / 3) for all k <= 512
+  // Exact floor(k / 3) for all k <= 511
   uint g = (k * 171u) >> 9;
   uint r = k - g * 3u;
   TrapElem res;

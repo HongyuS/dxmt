@@ -122,17 +122,24 @@ public:
     bool has_prim_out =
         ((pDesc->GSPassthrough & 0xFFu) != 0xFFu) || (((pDesc->GSPassthrough >> 16) & 0xFFu) != 0xFFu);
 
-    // Occupancy-tuned Mesh TG size (Apple 6 KB output target, 16,256 B hard cap, 32-thread SIMD multiple)
+    // Occupancy-tuned Mesh TG size (Apple 6 KB output target, 16,256 B hard cap; <32 allowed for 30..32-reg DS)
     uint32_t v_bytes = std::max(1u, domain_reflection.NumOutputElement) * 16u +
                        domain_reflection.PostTessellator.NumClipDistanceScalars * 4u + (is_point ? 4u : 0u);
-    uint32_t vp_bytes = v_bytes + (has_prim_out ? 4u : 0u) + 4u;
+    uint32_t vp_bytes = v_bytes + (has_prim_out ? 8u : 0u) + 4u;
     uint32_t hard_cap = 16256u / vp_bytes;
-    uint32_t target = std::max(32u, 6144u / vp_bytes);
-    mesh_tg_size_ = std::max(32u, std::min({hard_cap, target, 256u}) & ~31u);
+    if (hard_cap < 32u) {
+      mesh_tg_size_ = std::max(3u, hard_cap);
+    } else {
+      uint32_t target = std::max(32u, 6144u / vp_bytes);
+      mesh_tg_size_ = std::max(32u, std::min({hard_cap, target, 256u}) & ~31u);
+    }
     uint32_t mesh_stride = is_point ? mesh_tg_size_ : (is_line ? (mesh_tg_size_ - 1u) : (mesh_tg_size_ - 2u));
 
     // Dynamic wide Object TG: pack patches up to 1024-mesh-grid, 16,256 B payload, 16 KB TGSM, and HW thread cap
-    threads_per_patch_ = std::max(1u, hull_reflection.ThreadsPerPatch);
+    threads_per_patch_ = std::max(
+        1u, hull_reflection.Tessellator.RawThreadsPerPatch ? hull_reflection.Tessellator.RawThreadsPerPatch
+                                                           : hull_reflection.ThreadsPerPatch
+    );
     uint32_t hs_pc_regs = hull_reflection.Tessellator.MaxPatchConstantOutputReg & 0x7Fu;
     bool has_cp_tgsm = (hull_reflection.Tessellator.MaxPatchConstantOutputReg & 0x80u) != 0u;
     uint32_t ds_pc_reg_count = std::min(domain_reflection.PostTessellator.MaxPatchConstantInputReg, hs_pc_regs);

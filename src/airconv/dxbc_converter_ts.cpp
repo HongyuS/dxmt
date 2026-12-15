@@ -167,15 +167,13 @@ resolve_ts_config(
   SM50_SHADER_PSO_TESSELLATOR_DATA *pso_tess = nullptr;
   args_get_data<SM50_SHADER_PSO_TESSELLATOR, SM50_SHADER_PSO_TESSELLATOR_DATA>(pArgs, &pso_tess);
 
-  bool is_point = (cfg.topo == TsTopoKind::Point);
-  if (pso_tess && pso_tess->mesh_tg_size >= 32u) {
+  (void)pDomainStage;
+  (void)has_prim_out;
+  if (pso_tess && pso_tess->mesh_tg_size >= 3u) {
     cfg.mesh_tg_size = pso_tess->mesh_tg_size;
-  } else if (pDomainStage) {
-    cfg.mesh_tg_size = compute_ts_mesh_tg_size(
-        pDomainStage->max_output_register, (uint32_t)pDomainStage->clip_distance_scalars.size(), has_prim_out, is_point
-    );
   } else {
-    cfg.mesh_tg_size = 64u;
+    // D3D12 / legacy callers dispatch {32, 1, 1} mesh TGs; Object and Mesh MUST match!
+    cfg.mesh_tg_size = 32u;
   }
 
   cfg.max_verts = cfg.mesh_tg_size;
@@ -195,16 +193,13 @@ resolve_ts_config(
   }
 
   if (pso_tess && pso_tess->patch_per_group >= 1u) {
+    cfg.threads_per_patch = std::max(1u, pHullStage->hull_maximum_threads_per_patch);
     cfg.patch_per_group = std::min(pso_tess->patch_per_group, 64u);
   } else {
-    // Deterministic fallback for callers that do not pass patch_per_group (e.g. D3D12 / CLI)
-    uint32_t cp_bytes = pHullStage->output_control_point_count * pHullStage->max_output_register * 16u;
-    uint32_t pc_bytes = cfg.pc_reg_count * 16u;
-    uint32_t per_patch_payload = cp_bytes + pc_bytes + 4u + cfg.desc_u32s * 4u;
-    uint32_t max_by_payload = (16256u - 16u) / std::max(1u, per_patch_payload);
-    uint32_t max_by_grid = std::max(1u, (1024u * cfg.mesh_stride) / std::max(1u, cfg.max_slots_per_patch));
-    uint32_t max_by_threads = std::max(1u, 32u / cfg.threads_per_patch);
-    cfg.patch_per_group = std::max(1u, std::min({max_by_payload, max_by_grid, max_by_threads, 64u}));
+    // D3D12 / legacy fallback: match ref_hs.ThreadsPerPatch and PatchPerGroup = 32 / ThreadsPerPatch
+    auto [d3d12_tpp, d3d12_ppg] = compute_d3d12_ts_patch_group(pHullStage);
+    cfg.threads_per_patch = d3d12_tpp;
+    cfg.patch_per_group = d3d12_ppg;
   }
 
   uint32_t total_max_slots = cfg.patch_per_group * cfg.max_slots_per_patch;
@@ -485,13 +480,39 @@ compute_ts_mesh_tg_size(
     uint32_t ds_max_output_register, uint32_t clip_distance_scalars, bool has_prim_out, bool is_point
 ) {
   uint32_t v_bytes = std::max(1u, ds_max_output_register) * 16u + clip_distance_scalars * 4u + (is_point ? 4u : 0u);
-  uint32_t p_bytes = has_prim_out ? 4u : 0u;
+  uint32_t p_bytes = has_prim_out ? 8u : 0u;
   uint32_t vp_bytes = v_bytes + p_bytes + 4u; // +4B index overhead per vert/prim
-  // Match Apple 6 KB target mesh output per TG (16,256 B hard cap), rounded down to 32-thread SIMD width
+  // Match Apple 6 KB target mesh output per TG (16,256 B hard cap); allow <32 threads for 30..32-reg DS
   uint32_t hard_cap = 16256u / vp_bytes;
+  if (hard_cap < 32u) {
+    return std::max(3u, hard_cap);
+  }
   uint32_t target = std::max(32u, 6144u / vp_bytes);
   uint32_t n = std::min({hard_cap, target, 256u}) & ~31u;
   return std::max(32u, n);
+}
+
+std::pair<uint32_t, uint32_t>
+compute_d3d12_ts_patch_group(SM50ShaderInternal *pHullStage) {
+  uint32_t raw_tpp = std::max(1u, pHullStage->hull_maximum_threads_per_patch);
+  uint32_t pow2_tpp = (raw_tpp <= 1u) ? 1u : (1u << (32 - __builtin_clz(raw_tpp - 1u)));
+  if (pow2_tpp > 32u) {
+    return {32u, 1u};
+  }
+  uint32_t patch_per_group = 32u / pow2_tpp;
+  uint32_t max_f_int = get_integer_factor(pHullStage->max_tesselation_factor, pHullStage);
+  uint32_t max_slots = compute_ts_max_slots_per_patch(
+      pHullStage->tessellation_domain, pHullStage->tessellator_output_primitive, max_f_int
+  );
+  TsTopoKind topo = get_topo_kind(pHullStage);
+  uint32_t mesh_stride = (topo == TsTopoKind::Point) ? 32u : (topo == TsTopoKind::Line ? 31u : 30u);
+  uint32_t max_by_grid = std::max(1u, (1024u * mesh_stride) / std::max(1u, max_slots));
+  while (patch_per_group > 1u &&
+         (estimate_payload_size(pHullStage, pHullStage->max_tesselation_factor, patch_per_group) > 16256u ||
+          patch_per_group > max_by_grid)) {
+    patch_per_group >>= 1;
+  }
+  return {32u / patch_per_group, patch_per_group};
 }
 
 uint32_t
@@ -522,7 +543,8 @@ estimate_payload_size(SM50ShaderInternal *pHullStage, float factor, uint32_t pat
   auto pc_size_per_patch = sizeof(uint32_t) * 4u * pHullStage->max_patch_constant_output_register;
   auto desc_u32s = get_desc_u32s(pHullStage->tessellation_domain, get_partitioning(pHullStage));
   size_t per_patch = cp_size_per_patch + pc_size_per_patch + sizeof(uint32_t) + desc_u32s * sizeof(uint32_t);
-  return 16u + per_patch * patch_per_group;
+  size_t raw = 16u + per_patch * patch_per_group;
+  return (raw + 15u) & ~size_t(15u);
 }
 
 size_t

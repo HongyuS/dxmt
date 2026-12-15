@@ -472,6 +472,8 @@ uint32_t compute_ts_max_slots_per_patch(
     uint32_t domain, uint32_t output_primitive, uint32_t max_tess_factor_int
 );
 
+std::pair<uint32_t, uint32_t> compute_d3d12_ts_patch_group(SM50ShaderInternal *pHullStage);
+
 std::unique_ptr<BindingMap> setup_binding_table2(
     const ShaderInfo *shader_info, air::FunctionSignatureBuilder &func_signature, llvm::Module &module,
     uint32_t argbuffer_constant_slot = SM50_BINDING_INDEX_CONSTANT_BUFFER, uint32_t argbuffer_slot = SM50_BINDING_INDEX_ARGUMENT_TABLE

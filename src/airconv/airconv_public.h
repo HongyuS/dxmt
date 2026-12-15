@@ -77,6 +77,7 @@ struct MTL_TESSELLATOR_REFLECTION {
   uint8_t InputControlPointCount;
   uint8_t OutputControlPointCount;
   uint8_t MaxPatchConstantOutputReg; /* bits 0..6: reg count, bit 7: has_cp_tgsm */
+  uint32_t RawThreadsPerPatch;       /* unpadded threads/patch for D3D11 wide Object TG */
 };
 
 struct MTL_GEOMETRY_SHADER_PASS_THROUGH {

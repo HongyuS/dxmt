@@ -1266,7 +1266,9 @@ AIRCONV_API int SM50Initialize(
 
       bool has_cp_tgsm = sm50_shader->shader_info.no_control_point_phase_passthrough &&
                          sm50_shader->shader_info.output_control_point_read;
-      pRefl->ThreadsPerPatch = threads_per_patch;
+      auto [d3d12_tpp, d3d12_ppg] = compute_d3d12_ts_patch_group(sm50_shader.get());
+      (void)d3d12_ppg;
+      pRefl->ThreadsPerPatch = d3d12_tpp;
       pRefl->Tessellator = {
         .Partition = sm50_shader->tessellation_partition,
         .MaxFactor = sm50_shader->max_tesselation_factor,
@@ -1276,6 +1278,7 @@ AIRCONV_API int SM50Initialize(
         .OutputControlPointCount = (uint8_t)std::min(sm50_shader->output_control_point_count, 32u),
         .MaxPatchConstantOutputReg = (uint8_t)((sm50_shader->max_patch_constant_output_register & 0x7Fu) |
                                                (has_cp_tgsm ? 0x80u : 0u)),
+        .RawThreadsPerPatch = threads_per_patch,
       };
     }
     if (sm50_shader->shader_type == microsoft::D3D11_SB_DOMAIN_SHADER) {

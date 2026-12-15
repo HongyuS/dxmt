@@ -1238,7 +1238,7 @@ initialize(
       break;
     case microsoft::D3D11_SB_HULL_SHADER: {
       uint32_t threads_per_patch = std::max(1u, shader->hull_maximum_threads_per_patch);
-      if (threads_per_patch > 256) {
+      if (next_pow2(threads_per_patch) > 32) {
         errorOut << "Threadgroup size of tessellation pipeline is too large.";
         SM50_RETURN_ERROR(errorObj, ppError, 1);
       }
@@ -1249,7 +1249,9 @@ initialize(
       shader->hull_maximum_threads_per_patch = threads_per_patch;
       bool has_cp_tgsm = shader->shader_info.no_control_point_phase_passthrough &&
                          shader->shader_info.output_control_point_read;
-      pRefl->ThreadsPerPatch = threads_per_patch;
+      auto [d3d12_tpp, d3d12_ppg] = dxmt::dxbc::compute_d3d12_ts_patch_group(shader.get());
+      (void)d3d12_ppg;
+      pRefl->ThreadsPerPatch = d3d12_tpp;
       pRefl->Tessellator = {
           .Partition = shader->tessellation_partition,
           .MaxFactor = shader->max_tesselation_factor,
@@ -1259,6 +1261,7 @@ initialize(
           .OutputControlPointCount = (uint8_t)std::min(shader->output_control_point_count, 32u),
           .MaxPatchConstantOutputReg = (uint8_t)((shader->max_patch_constant_output_register & 0x7Fu) |
                                                  (has_cp_tgsm ? 0x80u : 0u)),
+          .RawThreadsPerPatch = threads_per_patch,
       };
       break;
     }
