@@ -1203,7 +1203,7 @@ public:
       return;
     }
     {
-      auto format = format_desc.PixelFormat;
+      auto format = ORIGINAL_FORMAT(format_desc.PixelFormat);
       TextureViewDescriptor src_desc;
       auto &src = pSrc->texture;
       auto &dst = pDst->texture;

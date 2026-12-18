@@ -1032,7 +1032,7 @@ public:
             dst = static_cast<D3D11ResourceCommon *>(pDstResource)->texture(),
             dst_level = DstSubresource % Dst.Texture2DDesc.MipLevels,
             dst_slice = DstSubresource / Dst.Texture2DDesc.MipLevels, SrcSubresource,
-            format = format_desc.PixelFormat](ArgumentEncodingContext &enc) mutable {
+            format = ORIGINAL_FORMAT(format_desc.PixelFormat)](ArgumentEncodingContext &enc) mutable {
       TextureViewDescriptor src_desc;
       src_desc.format = format;
       src_desc.type = src->textureType();

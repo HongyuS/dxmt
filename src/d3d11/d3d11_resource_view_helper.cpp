@@ -232,6 +232,10 @@ InitializeAndNormalizeViewDescriptor(
   }
 
   FixDepthStencilFormat(pTexture, metal_format);
+  // Metal strips MTLTextureUsageShaderWrite from texture views with a
+  // non-identity swizzle (e.g. WMTPixelFormatBGRX8Unorm{_sRGB}); UAVs must
+  // use the unswizzled backing pixel format.
+  metal_format.PixelFormat = ORIGINAL_FORMAT(metal_format.PixelFormat);
   WMTTextureType TextureType = pTexture->textureType();
   switch (ViewDesc.ViewDimension) {
   default:
@@ -336,6 +340,12 @@ HRESULT InitializeAndNormalizeViewDescriptor(
                                 metal_format))) {
     return E_FAIL;
   }
+
+  // Metal strips MTLTextureUsageRenderTarget from texture views with a
+  // non-identity swizzle (e.g. WMTPixelFormatBGRX8Unorm{_sRGB}); RTVs must
+  // use the unswizzled backing pixel format so colorAttachment retains
+  // MTLTextureUsageRenderTarget.
+  metal_format.PixelFormat = ORIGINAL_FORMAT(metal_format.PixelFormat);
 
   AttachmentDesc.DepthPlane = 0;
   AttachmentDesc.RenderTargetArrayLength = 0;

@@ -194,6 +194,11 @@ public:
 
   HRESULT STDMETHODCALLTYPE CreateRenderTargetView(const D3D11_RENDER_TARGET_VIEW_DESC1 *pDesc,
                                  ID3D11RenderTargetView1 **ppView) override {
+    if (!(this->desc.BindFlags & D3D11_BIND_RENDER_TARGET)) {
+      WARN("DeviceTexture: CreateRenderTargetView on texture without D3D11_BIND_RENDER_TARGET (BindFlags=",
+           this->desc.BindFlags, " Format=", (uint32_t)this->desc.Format, ")");
+      return E_INVALIDARG;
+    }
     D3D11_RENDER_TARGET_VIEW_DESC1 finalDesc;
     if (FAILED(ExtractEntireResourceViewDescription(&this->desc, pDesc,
                                                     &finalDesc))) {
@@ -227,6 +232,11 @@ public:
 
   HRESULT STDMETHODCALLTYPE CreateDepthStencilView(const D3D11_DEPTH_STENCIL_VIEW_DESC *pDesc,
                                  ID3D11DepthStencilView **ppView) override {
+    if (!(this->desc.BindFlags & D3D11_BIND_DEPTH_STENCIL)) {
+      WARN("DeviceTexture: CreateDepthStencilView on texture without D3D11_BIND_DEPTH_STENCIL (BindFlags=",
+           this->desc.BindFlags, " Format=", (uint32_t)this->desc.Format, ")");
+      return E_INVALIDARG;
+    }
     D3D11_DEPTH_STENCIL_VIEW_DESC finalDesc;
     if (FAILED(ExtractEntireResourceViewDescription(&this->desc, pDesc,
                                                     &finalDesc))) {
@@ -287,6 +297,11 @@ public:
   STDMETHODCALLTYPE
   CreateUnorderedAccessView(const D3D11_UNORDERED_ACCESS_VIEW_DESC1 *pDesc,
                             ID3D11UnorderedAccessView1 **ppView) override {
+    if (!(this->desc.BindFlags & D3D11_BIND_UNORDERED_ACCESS)) {
+      WARN("DeviceTexture: CreateUnorderedAccessView on texture without D3D11_BIND_UNORDERED_ACCESS (BindFlags=",
+           this->desc.BindFlags, " Format=", (uint32_t)this->desc.Format, ")");
+      return E_INVALIDARG;
+    }
     D3D11_UNORDERED_ACCESS_VIEW_DESC1 finalDesc;
     if (FAILED(ExtractEntireResourceViewDescription(&this->desc, pDesc,
                                                     &finalDesc))) {

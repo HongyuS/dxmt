@@ -551,7 +551,8 @@ public:
     if (FAILED(hr))
       return hr;
 
-    view_descriptor.format = metal_format.PixelFormat;
+    // Metal strips MTLTextureUsageShaderWrite from swizzled views.
+    view_descriptor.format = ORIGINAL_FORMAT(metal_format.PixelFormat);
 
     switch (ViewDesc.ViewDimension) {
     case D3D12_UAV_DIMENSION_TEXTURE1D: {
@@ -638,7 +639,8 @@ public:
     if (FAILED(hr))
       return hr;
 
-    view_descriptor.format = metal_format.PixelFormat;
+    // Metal strips MTLTextureUsageRenderTarget from swizzled views.
+    view_descriptor.format = ORIGINAL_FORMAT(metal_format.PixelFormat);
 
     MTL_RENDER_TARGET_DESC RenderTargetDesc;
     RenderTargetDesc.DepthPlane = 0;
