@@ -366,8 +366,13 @@ CreateMTLTextureDescriptorInternal(
     // decoder not supported: D3D11_BIND_DECODER, D3D11_BIND_VIDEO_ENCODER
   }
 
-  if (metal_format.Flag & (MTL_DXGI_FORMAT_TYPELESS | MTL_DXGI_FORMAT_EMULATED_RGB32)) {
-    // well this is necessary for passing validation layer
+  if ((metal_format.Flag &
+       (MTL_DXGI_FORMAT_TYPELESS | MTL_DXGI_FORMAT_EMULATED_RGB32 | MTL_DXGI_FORMAT_EMULATED_LINEAR_DEPTH_STENCIL)) ||
+      (BindFlags & D3D11_BIND_UNORDERED_ACCESS) ||
+      (metal_format.PixelFormat == WMTPixelFormatA8Unorm && (MiscFlags & D3D11_RESOURCE_MISC_GENERATE_MIPS))) {
+    // Necessary for Metal validation whenever views reinterpret the pixel format
+    // (typeless casts, ClearUnorderedAccessViewUint's uint view reinterpretation,
+    // and GenerateMips' A8Unorm -> R8Unorm workaround).
     metal_usage |= WMTTextureUsagePixelFormatView;
   }
 
@@ -422,14 +427,16 @@ CreateMTLTextureDescriptorInternal(
     break;
   case D3D11_RESOURCE_DIMENSION_TEXTURE2D:
     if (MiscFlags & D3D11_RESOURCE_MISC_TEXTURECUBE) {
-      D3D11_ASSERT(ArraySize / 6);
-      D3D11_ASSERT((ArraySize % 6) == 0);
-      if ((ArraySize / 6) > 1) {
-        pDescOut->type = WMTTextureTypeCubeArray;
-        pDescOut->array_length = ArraySize / 6;
-      } else {
-        pDescOut->type = WMTTextureTypeCube;
+      if (ArraySize < 6) {
+        ERR("CreateMTLTextureDescriptorInternal: cube texture ArraySize ", ArraySize, " < 6");
+        return E_INVALIDARG;
       }
+      // D3D11 allows MISC_TEXTURECUBE with any ArraySize >= 6 (not required to be
+      // a multiple of 6, e.g. ArraySize = 7) and CubeArray SRVs starting at any
+      // First2DArrayFace. Back with WMTTextureType2DArray (matching D3D12) so all
+      // slices exist in Metal and Cube/CubeArray SRVs can view any 6*N slice range.
+      pDescOut->type = WMTTextureType2DArray;
+      pDescOut->array_length = ArraySize;
     } else {
       if (SampleCount > 1) {
         if (!pDevice->GetMTLDevice().supportsTextureSampleCount(SampleCount)) {

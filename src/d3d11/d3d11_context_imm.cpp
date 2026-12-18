@@ -326,7 +326,8 @@ public:
     };
     if (auto dynamic = GetDynamicTexture(pResource, Subresource, &row_pitch, &depth_pitch)) {
       BlitObject texture(device, pResource);
-      if (texture.FormatDescription.Flag & (MTL_DXGI_FORMAT_EMULATED_BC | MTL_DXGI_FORMAT_EMULATED_RGB32))
+      if (texture.FormatDescription.Flag &
+          (MTL_DXGI_FORMAT_EMULATED_BC | MTL_DXGI_FORMAT_EMULATED_RGB32 | MTL_DXGI_FORMAT_EMULATED_LINEAR_DEPTH_STENCIL))
         /* the ring buffer holds BC blocks; the pSrcData path decompresses at
          * record time (the GPU-visible copy of a dynamic name is not CPU
          * readable at encode time) */

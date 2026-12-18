@@ -616,7 +616,7 @@ public:
                           D3D11_FORMAT_SUPPORT_CAST_WITHIN_BIT_LAYOUT;
 
       if (!(metal_format.Flag & (MTL_DXGI_FORMAT_BC | MTL_DXGI_FORMAT_DEPTH_PLANER | MTL_DXGI_FORMAT_STENCIL_PLANER))) {
-        outFormatSupport |= D3D11_FORMAT_SUPPORT_BUFFER | D3D11_FORMAT_SUPPORT_MIP_AUTOGEN;
+        outFormatSupport |= D3D11_FORMAT_SUPPORT_BUFFER;
       }
 
       if (metal_format.Flag & MTL_DXGI_FORMAT_BACKBUFFER) {
@@ -637,6 +637,12 @@ public:
 
     if (any_bit_set(Capability & FormatCapability::Color)) {
       outFormatSupport |= D3D11_FORMAT_SUPPORT_RENDER_TARGET;
+      if (any_bit_set(Capability & FormatCapability::Filter) &&
+          !(metal_format.Flag &
+            (MTL_DXGI_FORMAT_BC | MTL_DXGI_FORMAT_EMULATED_BC | MTL_DXGI_FORMAT_DEPTH_PLANER |
+             MTL_DXGI_FORMAT_STENCIL_PLANER | MTL_DXGI_FORMAT_EMULATED_RGB32))) {
+        outFormatSupport |= D3D11_FORMAT_SUPPORT_MIP_AUTOGEN;
+      }
     }
 
     if (any_bit_set(Capability & FormatCapability::Blend)) {

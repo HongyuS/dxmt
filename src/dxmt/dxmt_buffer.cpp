@@ -206,7 +206,26 @@ Buffer::createView(BufferViewDescriptor const &descriptor) {
   }
   viewDescriptors_.push_back(descriptor);
   version_ = version_ + 1;
-  return BufferViewKey(i, std::nullopt);;
+  return BufferViewKey(i, std::nullopt);
+}
+
+BufferViewKey
+Buffer::checkViewUseFormat(BufferViewKey key, WMTPixelFormat format) {
+  std::unique_lock<dxmt::mutex> lock(mutex_);
+  if (likely(viewDescriptors_[key.index].format == format)) {
+    return key;
+  }
+  unsigned i = 0;
+  for (; i < version_; i++) {
+    if (viewDescriptors_[i].format == format) {
+      return BufferViewKey(i, std::nullopt);
+    }
+  }
+  BufferViewDescriptor desc = viewDescriptors_[key.index];
+  desc.format = format;
+  viewDescriptors_.push_back(desc);
+  version_ = version_ + 1;
+  return BufferViewKey(i, std::nullopt);
 }
 
 Rc<BufferAllocation>

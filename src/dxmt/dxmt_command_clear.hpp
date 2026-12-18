@@ -43,6 +43,17 @@ public:
 
   void
   begin(const std::array<float, 4> &color, Texture *texture, TextureViewKey view) {
+    auto view_format = texture->pixelFormat(view);
+    if (IsIntegerColorFormat(view_format)) {
+      std::array<uint32_t, 4> ucolor;
+      bool is_sint = IsSintColorFormat(view_format);
+      for (int i = 0; i < 4; i++) {
+        ucolor[i] = is_sint ? static_cast<uint32_t>(static_cast<int32_t>(color[i]))
+                            : static_cast<uint32_t>(color[i] > 0.0f ? color[i] : 0.0f);
+      }
+      begin(ucolor, texture, view);
+      return;
+    }
 
     clearing_texture_ = texture;
     clearing_view_ = view;
@@ -125,6 +136,17 @@ public:
 
   void
   begin(const std::array<float, 4> &color, Buffer *buffer, BufferViewKey view) {
+    auto view_format = buffer->pixelFormat(view);
+    if (IsIntegerColorFormat(view_format)) {
+      std::array<uint32_t, 4> ucolor;
+      bool is_sint = IsSintColorFormat(view_format);
+      for (int i = 0; i < 4; i++) {
+        ucolor[i] = is_sint ? static_cast<uint32_t>(static_cast<int32_t>(color[i]))
+                            : static_cast<uint32_t>(color[i] > 0.0f ? color[i] : 0.0f);
+      }
+      begin(ucolor, buffer, view);
+      return;
+    }
 
     clearing_buffer_ = buffer;
     clearing_view_ = view;
@@ -148,10 +170,13 @@ public:
       uint_format = WMTPixelFormatR32Uint;
     }
 
+    if (uint_format == WMTPixelFormatInvalid) {
+      clearing_buffer_ = nullptr;
+      return;
+    }
+
     if (view_format != uint_format) {
-      BufferViewDescriptor view;
-      view.format = uint_format;
-      clearing_view_ = buffer->createView(view);
+      clearing_view_ = buffer->checkViewUseFormat(view, uint_format);
     }
 
     setClearColor(color, view_format);

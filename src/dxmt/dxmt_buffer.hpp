@@ -242,8 +242,11 @@ public:
   };
 
   WMTPixelFormat pixelFormat(BufferViewKey view) const {
+    std::unique_lock<dxmt::mutex> lock(mutex_);
     return viewDescriptors_[view.index].format;
   }
+
+  BufferViewKey checkViewUseFormat(BufferViewKey key, WMTPixelFormat format);
 
 private:
   void prepareAllocationViews(BufferAllocation *allocation);
@@ -255,7 +258,7 @@ private:
   std::atomic<uint32_t> refcount_ = {0u};
 
   small_vector<BufferViewDescriptor, 1> viewDescriptors_;
-  dxmt::mutex mutex_;
+  mutable dxmt::mutex mutex_;
   WMT::Device device_;
 };
 

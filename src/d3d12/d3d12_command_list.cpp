@@ -1073,6 +1073,47 @@ public:
           return;
         }
 
+        if (src->pixelFormat() != dst->pixelFormat()) {
+          auto width = src_box.right - src_box.left;
+          auto height = src_box.bottom - src_box.top;
+          auto depth = src_box.back - src_box.front;
+          size_t bytes_per_row, bytes_per_image;
+          if (src_format.Flag & MTL_DXGI_FORMAT_BC) {
+            bytes_per_row = (align(width, 4u) >> 2) * src_format.BytesPerTexel;
+            bytes_per_image = bytes_per_row * (align(height, 4u) >> 2);
+          } else {
+            bytes_per_row = width * src_format.BytesPerTexel;
+            bytes_per_image = bytes_per_row * height;
+          }
+          auto bytes_total = bytes_per_image * depth;
+          auto [temp_buffer, temp_buffer_offset] = allocator_->AllocateTempBuffer(bytes_total, 256);
+
+          auto &cmd_to_tmp = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_texture_to_buffer>();
+          cmd_to_tmp.type = WMTBlitCommandCopyFromTextureToBuffer;
+          cmd_to_tmp.src = src->current()->texture();
+          cmd_to_tmp.level = src_level;
+          cmd_to_tmp.slice = src_slice;
+          cmd_to_tmp.origin = {src_box.left, src_box.top, src_box.front};
+          cmd_to_tmp.size = {width, height, depth};
+          cmd_to_tmp.dst = temp_buffer;
+          cmd_to_tmp.offset = temp_buffer_offset;
+          cmd_to_tmp.bytes_per_row = bytes_per_row;
+          cmd_to_tmp.bytes_per_image = bytes_per_image;
+
+          auto &cmd_to_tex = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_texture>();
+          cmd_to_tex.type = WMTBlitCommandCopyFromBufferToTexture;
+          cmd_to_tex.src = temp_buffer;
+          cmd_to_tex.src_offset = temp_buffer_offset;
+          cmd_to_tex.bytes_per_row = bytes_per_row;
+          cmd_to_tex.bytes_per_image = bytes_per_image;
+          cmd_to_tex.size = {width, height, depth};
+          cmd_to_tex.dst = dst->current()->texture();
+          cmd_to_tex.level = dst_level;
+          cmd_to_tex.slice = dst_slice;
+          cmd_to_tex.origin = {DstX, DstY, DstZ};
+          return;
+        }
+
         auto &cmd_cp = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_texture_to_texture>();
         cmd_cp.type = WMTBlitCommandCopyFromTextureToTexture;
         cmd_cp.src = src->current()->texture();

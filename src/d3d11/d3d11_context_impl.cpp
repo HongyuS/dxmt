@@ -716,18 +716,33 @@ public:
       EmitOP([=, buffer = pUAV->buffer(), viewId = pUAV->viewId(), slice = pUAV->bufferSlice(),
             value = std::array<uint32_t, 4>({Values[0], Values[1], Values[2], Values[3]}),
             is_raw = desc.Buffer.Flags & D3D11_BUFFER_UAV_FLAG_RAW,
-            format = desc.Format](ArgumentEncodingContext &enc) {
-        if (is_raw) {
+            format = desc.Format](ArgumentEncodingContext &enc) mutable {
+        if (is_raw || format == DXGI_FORMAT_UNKNOWN) {
+          if ((slice.byteLength >> 2) == 0)
+            return;
           auto [buffer_alloc, offset] = enc.access(buffer, slice.byteOffset, slice.byteLength, ResourceAccess::Write);
           enc.emulated_cmd.ClearBufferUint(buffer_alloc->buffer(), slice.byteOffset + offset, slice.byteLength >> 2, value);
         } else {
-          if (format == DXGI_FORMAT_UNKNOWN) {
-            auto [buffer_alloc, offset] = enc.access(buffer, slice.byteOffset, slice.byteLength, ResourceAccess::Write);
-            enc.emulated_cmd.ClearBufferUint(buffer_alloc->buffer(), slice.byteOffset + offset, slice.byteLength >> 2, value);
-          } else {
-            auto [view, element_offset] = enc.access(buffer, viewId, ResourceAccess::Write);
-            enc.emulated_cmd.ClearTextureBufferUint(view.texture, slice.firstElement + element_offset, slice.elementCount, value);
+          if (slice.elementCount == 0)
+            return;
+          auto view_format = buffer->pixelFormat(viewId);
+          auto uint_format = MTLGetUnsignedIntegerFormat(view_format);
+          if (view_format == WMTPixelFormatRG11B10Float) {
+            uint_format = WMTPixelFormatR32Uint;
+            value[0] = ((value[0] & 0x7FFu) << 0) | ((value[1] & 0x7FFu) << 11) | ((value[2] & 0x3FFu) << 22);
+          } else if (view_format == WMTPixelFormatBGRA8Unorm || view_format == WMTPixelFormatBGRA8Unorm_sRGB ||
+                     view_format == WMTPixelFormatBGRX8Unorm || view_format == WMTPixelFormatBGRX8Unorm_sRGB) {
+            std::swap(value[0], value[2]);
+          } else if (view_format == WMTPixelFormatA8Unorm) {
+            value[0] = value[3];
           }
+          if (uint_format == WMTPixelFormatInvalid) {
+            WARN("ClearUnorderedAccessViewUint: unhandled buffer format ", view_format);
+            return;
+          }
+          auto viewChecked = buffer->checkViewUseFormat(viewId, uint_format);
+          auto [view, element_offset] = enc.access(buffer, viewChecked, ResourceAccess::Write);
+          enc.emulated_cmd.ClearTextureBufferUint(view.texture, slice.firstElement + element_offset, slice.elementCount, value);
         }
       });
     else
@@ -736,10 +751,15 @@ public:
             dimension = desc.ViewDimension](ArgumentEncodingContext &enc) mutable {
         auto view_format = texture->pixelFormat(viewId);
         auto uint_format = MTLGetUnsignedIntegerFormat((WMTPixelFormat)view_format);
-        /* RG11B10Float is a special case */
+        /* RG11B10Float / BGRA8 / A8 special cases */
         if (view_format == WMTPixelFormatRG11B10Float) {
           uint_format = WMTPixelFormatR32Uint;
-          value[0] = ((value[0] & 0x7FF) << 0) | ((value[1] & 0x7FF) << 11) | ((value[2] & 0x3FF) << 22);
+          value[0] = ((value[0] & 0x7FFu) << 0) | ((value[1] & 0x7FFu) << 11) | ((value[2] & 0x3FFu) << 22);
+        } else if (view_format == WMTPixelFormatBGRA8Unorm || view_format == WMTPixelFormatBGRA8Unorm_sRGB ||
+                   view_format == WMTPixelFormatBGRX8Unorm || view_format == WMTPixelFormatBGRX8Unorm_sRGB) {
+          std::swap(value[0], value[2]);
+        } else if (view_format == WMTPixelFormatA8Unorm) {
+          value[0] = value[3];
         }
 
         if (uint_format == WMTPixelFormatInvalid) {
@@ -787,22 +807,27 @@ public:
             value = std::array<float, 4>({Values[0], Values[1], Values[2], Values[3]}),
             is_raw = desc.Buffer.Flags & D3D11_BUFFER_UAV_FLAG_RAW,
             format = desc.Format](ArgumentEncodingContext &enc) {
-        if (is_raw) {
+        if (is_raw || format == DXGI_FORMAT_UNKNOWN) {
+          if ((slice.byteLength >> 2) == 0)
+            return;
           auto [buffer_alloc, offset] = enc.access(buffer, slice.byteOffset, slice.byteLength, ResourceAccess::Write);
           enc.emulated_cmd.ClearBufferFloat(buffer_alloc->buffer(), slice.byteOffset + offset, slice.byteLength >> 2, value);
         } else {
-          if (format == DXGI_FORMAT_UNKNOWN) {
-            auto [buffer_alloc, offset] = enc.access(buffer, slice.byteOffset, slice.byteLength, ResourceAccess::Write);
-            enc.emulated_cmd.ClearBufferFloat(buffer_alloc->buffer(), slice.byteOffset + offset, slice.byteLength >> 2, value);
-          } else {
-            auto [view, element_offset] = enc.access(buffer, viewId, ResourceAccess::Write);
-            enc.emulated_cmd.ClearTextureBufferFloat(view.texture, slice.firstElement + element_offset, slice.elementCount, value);
-          }
+          if (slice.elementCount == 0)
+            return;
+          // D3D11 spec: ClearUnorderedAccessViewFloat only applies to FLOAT/UNORM/SNORM UAVs;
+          // integer UAVs are invalid and must not be bound to texture_buffer<float>.
+          if (IsIntegerColorFormat(buffer->pixelFormat(viewId)))
+            return;
+          auto [view, element_offset] = enc.access(buffer, viewId, ResourceAccess::Write);
+          enc.emulated_cmd.ClearTextureBufferFloat(view.texture, slice.firstElement + element_offset, slice.elementCount, value);
         }
       });
     else
       EmitOP([=, texture = pUAV->texture(), viewId = pUAV->viewId(), dimension = desc.ViewDimension,
             value = std::array<float, 4>({Values[0], Values[1], Values[2], Values[3]})](ArgumentEncodingContext &enc) {
+        if (IsIntegerColorFormat(texture->pixelFormat(viewId)))
+          return;
         WMT::Texture texture_handle = enc.access(texture, viewId, ResourceAccess::Write).texture;
         switch (dimension) {
         default:
@@ -969,16 +994,35 @@ public:
     std::lock_guard<mutex_t> lock(mutex);
 
     if (auto srv = static_cast<D3D11ShaderResourceView *>(pShaderResourceView)) {
+      if (!srv->resource_ || !(srv->resource_->miscFlags() & D3D11_RESOURCE_MISC_GENERATE_MIPS)) {
+        return;
+      }
       D3D11_SHADER_RESOURCE_VIEW_DESC desc;
       pShaderResourceView->GetDesc(&desc);
-      if (desc.ViewDimension == D3D11_SRV_DIMENSION_BUFFER || desc.ViewDimension == D3D11_SRV_DIMENSION_BUFFEREX) {
+      if (desc.ViewDimension == D3D11_SRV_DIMENSION_BUFFER ||
+          desc.ViewDimension == D3D11_SRV_DIMENSION_BUFFEREX ||
+          desc.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2DMS ||
+          desc.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2DMSARRAY) {
+        return;
+      }
+      auto tex = srv->texture();
+      if (!tex) {
+        return;
+      }
+      auto viewId = srv->viewId();
+      auto fmt = tex->pixelFormat(viewId);
+      auto target_fmt = (fmt == WMTPixelFormatA8Unorm) ? WMTPixelFormatR8Unorm : fmt;
+      auto cap = device->GetMTLPixelFormatCapability(target_fmt);
+      // Metal generateMipmapsForTexture requires a color-renderable, filterable
+      // format; D3D10/11 silently ignores GenerateMips on integer or unsupported views.
+      if (!any_bit_set(cap & FormatCapability::Filter) || !any_bit_set(cap & FormatCapability::Color)) {
         return;
       }
       SwitchToBlitEncoder(CommandBufferState::BlitEncoderActive);
-      EmitOP([tex = srv->texture(), viewId = srv->viewId()](ArgumentEncodingContext &enc) {
+      EmitOP([tex = std::move(tex), viewId, fmt](ArgumentEncodingContext &enc) {
         // workaround: mipmap generation of a8unorm is borked, so use a r8unorm view
         auto fixedViewId = viewId;
-        if (tex->pixelFormat(viewId) == WMTPixelFormatA8Unorm) {
+        if (fmt == WMTPixelFormatA8Unorm && (tex->usage() & WMTTextureUsagePixelFormatView)) {
           fixedViewId = tex->checkViewUseFormat(viewId, WMTPixelFormatR8Unorm);
         }
         WMT::Texture texture = enc.access(tex, fixedViewId, ResourceAccess::ReadWrite).texture;
@@ -4434,9 +4478,10 @@ public:
           auto dst_format = dst_->pixelFormat();
           auto src = enc.access(src_, cmd.Src.MipLevel, cmd.Src.ArraySlice, ResourceAccess::Read);
           auto dst = enc.access(dst_, cmd.Dst.MipLevel, cmd.Dst.ArraySlice, ResourceAccess::Write);
-          if (Forget_sRGB(dst_format) != Forget_sRGB(src_format) || cmd.DimensionIncompatible) {
+          if (dst_format != src_format || cmd.DimensionIncompatible) {
 
-            if (cmd.SrcFormat.Flag & MTL_DXGI_FORMAT_EMULATED_BC) {
+            if ((cmd.SrcFormat.Flag & MTL_DXGI_FORMAT_EMULATED_BC) &&
+                Forget_sRGB(dst_format) != Forget_sRGB(src_format)) {
               /* the textures hold texels, not block bytes: reinterpreting
                * between different BC families cannot work under emulation */
               ERR("CopyTexture: cross-format BC copy is not supported under BC emulation (src_dxgi=",
@@ -4446,7 +4491,10 @@ public:
 
             // bitcast, using a temporary buffer
             size_t bytes_per_row, bytes_per_image, bytes_total;
-            if (cmd.SrcFormat.Flag & MTL_DXGI_FORMAT_BC) {
+            if (cmd.SrcFormat.Flag & MTL_DXGI_FORMAT_EMULATED_BC) {
+              bytes_per_row = cmd.SrcSize.width * BCEmulatedTexelSize(cmd.SrcFormat.EmulatedBC);
+              bytes_per_image = bytes_per_row * cmd.SrcSize.height;
+            } else if (cmd.SrcFormat.Flag & MTL_DXGI_FORMAT_BC) {
               bytes_per_row = (align(cmd.SrcSize.width, 4u) >> 2) * cmd.SrcFormat.BytesPerTexel;
               bytes_per_image = bytes_per_row * (align(cmd.SrcSize.height, 4u) >> 2);
             } else {
@@ -4852,6 +4900,90 @@ public:
         });
         return;
       }
+      if (cmd.DstFormat.Flag & MTL_DXGI_FORMAT_EMULATED_LINEAR_DEPTH_STENCIL) {
+        const bool is_d24s8 = (cmd.DstFormat.Flag & MTL_DXGI_FORMAT_EMULATED_D24) != 0;
+        const uint32_t width = cmd.DstSize.width;
+        const uint32_t height = cmd.DstSize.height;
+        const uint32_t depth_bytes_per_row = width * 4;
+        const uint32_t stencil_bytes_per_row = align(width, 4u);
+        const uint32_t depth_bytes_per_image = depth_bytes_per_row * height;
+        const uint32_t stencil_bytes_per_image = stencil_bytes_per_row * height;
+        const size_t src_texel_size = is_d24s8 ? 4u : 8u;
+        const size_t src_row_pitch = (height <= 1 && SrcRowPitch == 0) ? (size_t)width * src_texel_size : (size_t)SrcRowPitch;
+
+        auto [depth_buf, depth_offset, depth_mapped] = AllocateStagingBuffer(depth_bytes_per_image, 16);
+        auto [stencil_buf, stencil_offset, stencil_mapped] = AllocateStagingBuffer(stencil_bytes_per_image, 16);
+
+        std::unique_ptr<uint8_t[]> wc_copy;
+        if (SrcIsWriteCombined) {
+          size_t src_total = src_row_pitch * height;
+          wc_copy.reset(new uint8_t[src_total]);
+          std::memcpy(wc_copy.get(), pSrcData, src_total);
+          pSrcData = wc_copy.get();
+        }
+
+        auto depth_scratch = std::unique_ptr<uint8_t[]>(new uint8_t[depth_bytes_per_image]);
+        auto stencil_scratch = std::unique_ptr<uint8_t[]>(new uint8_t[stencil_bytes_per_image]());
+        for (uint32_t row = 0; row < height; row++) {
+          const uint8_t *src_row = ((const uint8_t *)pSrcData) + row * src_row_pitch;
+          uint8_t *depth_dst = depth_scratch.get() + row * depth_bytes_per_row;
+          uint8_t *stencil_dst = stencil_scratch.get() + row * stencil_bytes_per_row;
+          if (is_d24s8) {
+            for (uint32_t x = 0; x < width; x++) {
+              uint32_t packed;
+              std::memcpy(&packed, src_row + x * 4, 4);
+              float depth_val = (float)(packed & 0xFFFFFFu) / (float)0xFFFFFFu;
+              std::memcpy(depth_dst + x * 4, &depth_val, 4);
+              stencil_dst[x] = (uint8_t)(packed >> 24);
+            }
+          } else {
+            for (uint32_t x = 0; x < width; x++) {
+              std::memcpy(depth_dst + x * 4, src_row + x * 8, 4);
+              stencil_dst[x] = src_row[x * 8 + 4];
+            }
+          }
+        }
+        if (depth_mapped)
+          std::memcpy(depth_mapped, depth_scratch.get(), depth_bytes_per_image);
+        else
+          depth_buf.updateContents(depth_offset, depth_scratch.get(), depth_bytes_per_image);
+        if (stencil_mapped)
+          std::memcpy(stencil_mapped, stencil_scratch.get(), stencil_bytes_per_image);
+        else
+          stencil_buf.updateContents(stencil_offset, stencil_scratch.get(), stencil_bytes_per_image);
+
+        SwitchToBlitEncoder(CommandBufferState::UpdateBlitEncoderActive);
+        EmitOP([depth_buf, depth_offset, stencil_buf, stencil_offset, dst = std::move(dst), cmd = std::move(cmd),
+                depth_bytes_per_row, stencil_bytes_per_row, width, height](ArgumentEncodingContext &enc) {
+          auto texture = enc.access(dst, cmd.Dst.MipLevel, cmd.Dst.ArraySlice, ResourceAccess::Write);
+          auto &depth_copy = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_texture_withblitoption>();
+          depth_copy.type = WMTBlitCommandCopyFromBufferToTextureWithBlitOption;
+          depth_copy.src = depth_buf;
+          depth_copy.src_offset = depth_offset;
+          depth_copy.bytes_per_row = depth_bytes_per_row;
+          depth_copy.bytes_per_image = 0;
+          depth_copy.size = {width, height, 1};
+          depth_copy.dst = texture;
+          depth_copy.slice = cmd.Dst.ArraySlice;
+          depth_copy.level = cmd.Dst.MipLevel;
+          depth_copy.origin = cmd.DstOrigin;
+          depth_copy.options = WMTBlitOptionDepthFromDepthStencil;
+
+          auto &stencil_copy = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_texture_withblitoption>();
+          stencil_copy.type = WMTBlitCommandCopyFromBufferToTextureWithBlitOption;
+          stencil_copy.src = stencil_buf;
+          stencil_copy.src_offset = stencil_offset;
+          stencil_copy.bytes_per_row = stencil_bytes_per_row;
+          stencil_copy.bytes_per_image = 0;
+          stencil_copy.size = {width, height, 1};
+          stencil_copy.dst = texture;
+          stencil_copy.slice = cmd.Dst.ArraySlice;
+          stencil_copy.level = cmd.Dst.MipLevel;
+          stencil_copy.origin = cmd.DstOrigin;
+          stencil_copy.options = WMTBlitOptionStencilFromDepthStencil;
+        });
+        return;
+      }
       auto bytes_per_depth_slice = cmd.EffectiveRows * cmd.EffectiveBytesPerRow;
       auto [staging_buffer, offset, mapped] = AllocateStagingBuffer(bytes_per_depth_slice * cmd.DstSize.depth, 16);
       if (mapped) {
@@ -4956,6 +5088,16 @@ public:
     std::lock_guard<mutex_t> lock(mutex);
 
     if (auto dst = GetTexture(cmd.pDst)) {
+      if (cmd.DstFormat.Flag & MTL_DXGI_FORMAT_EMULATED_LINEAR_DEPTH_STENCIL) {
+        InvalidateCurrentPass(true);
+        EmitOP([=, src = std::move(src), dst = std::move(dst), cmd = std::move(cmd)](ArgumentEncodingContext &enc) {
+          enc.blit_depth_stencil_cmd.copyFromBuffer(
+              src, 0, src->length(), SrcRowPitch, SrcDepthPitch, dst, cmd.Dst.MipLevel, cmd.Dst.ArraySlice,
+              cmd.DstFormat.Flag & MTL_DXGI_FORMAT_EMULATED_D24
+          );
+        });
+        return;
+      }
 
       SwitchToBlitEncoder(CommandBufferState::UpdateBlitEncoderActive);
       EmitOP([=, src = std::move(src), dst = std::move(dst), cmd = std::move(cmd)](ArgumentEncodingContext &enc) {

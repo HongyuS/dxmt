@@ -114,6 +114,8 @@ read_control_flow(
       break;
     }
     case D3D10_SB_OPCODE_ELSE: {
+      if (bb_endif.empty())
+        return {};
       auto end_if = fresh_bb("end_if");
 
       bb_current->target = BasicBlockUnconditionalBranch{end_if};
@@ -125,6 +127,8 @@ read_control_flow(
       break;
     }
     case D3D10_SB_OPCODE_ENDIF: {
+      if (bb_endif.empty())
+        return {};
       bb_current->target = BasicBlockUnconditionalBranch{bb_endif.top()};
       bb_current = bb_endif.top();
       bb_endif.pop();
@@ -142,6 +146,8 @@ read_control_flow(
       break;
     }
     case D3D10_SB_OPCODE_ENDLOOP: {
+      if (bb_continue_target.empty() || bb_break_target.empty())
+        return {};
       bb_current->target = BasicBlockUnconditionalBranch{bb_continue_target.top()};
       bb_current = bb_break_target.top();
       bb_continue_target.pop();
@@ -149,16 +155,22 @@ read_control_flow(
       break;
     }
     case D3D10_SB_OPCODE_BREAK: {
+      if (bb_break_target.empty())
+        return {};
       bb_current->target = BasicBlockUnconditionalBranch{bb_break_target.top()};
       bb_current = &bb_void;
       break;
     }
     case D3D10_SB_OPCODE_CONTINUE: {
+      if (bb_continue_target.empty())
+        return {};
       bb_current->target = BasicBlockUnconditionalBranch{bb_continue_target.top()};
       bb_current = &bb_void;
       break;
     }
     case D3D10_SB_OPCODE_BREAKC: {
+      if (bb_break_target.empty())
+        return {};
       auto after_breakc = fresh_bb("after_breakc");
       bb_current->target =
           BasicBlockConditionalBranch{readCondition(Inst, 0, phase), bb_break_target.top(), after_breakc};
@@ -166,6 +178,8 @@ read_control_flow(
       break;
     }
     case D3D10_SB_OPCODE_CONTINUEC: {
+      if (bb_continue_target.empty())
+        return {};
       auto after_continuec = fresh_bb("after_continuec");
       bb_current->target =
           BasicBlockConditionalBranch{readCondition(Inst, 0, phase), bb_continue_target.top(), after_continuec};
@@ -184,6 +198,8 @@ read_control_flow(
     }
 
     case D3D10_SB_OPCODE_CASE: {
+      if (switch_ctx.empty())
+        return {};
       auto case_body = fresh_bb("switch_case");
 
       const D3D10ShaderBinary::COperandBase &O = Inst.m_Operands[0];
@@ -196,6 +212,8 @@ read_control_flow(
       break;
     }
     case D3D10_SB_OPCODE_DEFAULT: {
+      if (switch_ctx.empty())
+        return {};
       auto case_default = fresh_bb("case_default");
 
       switch_ctx.top()->case_default = case_default;
@@ -204,6 +222,8 @@ read_control_flow(
       break;
     }
     case D3D10_SB_OPCODE_ENDSWITCH: {
+      if (bb_break_target.empty() || switch_ctx.empty())
+        return {};
       bb_current->target = BasicBlockUnconditionalBranch{bb_break_target.top()};
       bb_current = bb_break_target.top();
       bb_break_target.pop();
@@ -288,6 +308,8 @@ read_control_flow(
     }
     case D3D11_SB_OPCODE_DCL_HS_JOIN_PHASE_INSTANCE_COUNT:
     case D3D11_SB_OPCODE_DCL_HS_FORK_PHASE_INSTANCE_COUNT: {
+      if (instance_ctx.empty())
+        return {};
       instance_ctx.top()->instance_count = Inst.m_HSForkPhaseInstanceCountDecl.InstanceCount;
       sm50_shader->hull_maximum_threads_per_patch =
           std::max(sm50_shader->hull_maximum_threads_per_patch, Inst.m_HSForkPhaseInstanceCountDecl.InstanceCount);
@@ -683,7 +705,10 @@ read_control_flow(
       };
 
       auto call_return_point = call->return_point;
-      bb->target = BasicBlockUnconditionalBranch{clone(func_entries.at(call->func_id))};
+      auto func_it = func_entries.find(call->func_id);
+      if (func_it == func_entries.end())
+        return {};
+      bb->target = BasicBlockUnconditionalBranch{clone(func_it->second)};
 
       while (!block_to_redirect.empty()) {
         auto current = block_to_redirect.top();

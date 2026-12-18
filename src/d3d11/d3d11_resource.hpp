@@ -149,6 +149,7 @@ struct D3D11ResourceCommon : ID3D11Resource {
   Rc<Buffer> buffer_{};
   Rc<Texture> texture_{};
   uint32_t bind_flags_{};
+  uint32_t misc_flags_{};
   Rc<KeyedMutex> keyed_mutex_{};
 
   const Rc<Buffer> &buffer() const {
@@ -159,6 +160,9 @@ struct D3D11ResourceCommon : ID3D11Resource {
   }
   uint32_t bindFlags() const {
     return bind_flags_;
+  }
+  uint32_t miscFlags() const {
+    return misc_flags_;
   }
   bool
   hazardsFree() const {
@@ -207,6 +211,7 @@ public:
       d3d10(reinterpret_cast<tag::COM *>(this), device->GetImmediateContextPrivate()),
       dxgi_surface(this) {
     this->bind_flags_ = desc.BindFlags;
+    this->misc_flags_ = desc.MiscFlags;
   }
 
   template <std::size_t n> HRESULT ResolveBase(REFIID riid, void **ppvObject) {

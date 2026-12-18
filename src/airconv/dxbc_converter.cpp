@@ -1052,6 +1052,10 @@ AIRCONV_API int SM50Initialize(
   }
 
   sm50_shader->bbs = read_control_flow(CodeParser, sm50_shader.get(), inputParser, outputParser);
+  if (sm50_shader->bbs.empty()) {
+    errorOut << "Invalid DXBC bytecode: malformed control flow\0";
+    SM50_RETURN_ERROR(errorObj, ppError, 1);
+  }
 
   auto &binding_table = shader_info->binding_table;
   auto &binding_table_cbuffer = shader_info->binding_table_cbuffer;

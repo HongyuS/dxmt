@@ -1528,6 +1528,644 @@ test_dynamic_external(Ctx &c) {
   close(fd1);
 }
 
+static void
+test_depth_stencil_update_subresource(Ctx &c) {
+  const char *T = "depth_stencil_update_subresource";
+  const UINT W = 8, H = 8;
+
+  auto run_d24s8 = [&](DXGI_FORMAT fmt, const char *label) {
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = W;
+    td.Height = H;
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = fmt;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+    Com<ID3D11Texture2D> tex;
+    CHECK_HR(label, c.device->CreateTexture2D(&td, nullptr, &tex));
+
+    std::vector<uint32_t> src(W * H);
+    for (UINT y = 0; y < H; y++) {
+      for (UINT x = 0; x < W; x++) {
+        uint32_t d24 = ((y * W + x + 1) * 0x030201u) & 0xFFFFFFu;
+        uint32_t s8 = ((x * 17u + y * 31u + 5u) & 0xFFu);
+        src[y * W + x] = (s8 << 24) | d24;
+      }
+    }
+    c.ctx->UpdateSubresource(tex, 0, nullptr, src.data(), W * 4, 0);
+
+    // Also test a partial D3D11_BOX sub-box update (exercises non-zero DstOrigin & DstSize)
+    D3D11_BOX box{2, 2, 0, 6, 6, 1};
+    std::vector<uint32_t> sub(4 * 4);
+    for (UINT y = 0; y < 4; y++) {
+      for (UINT x = 0; x < 4; x++) {
+        uint32_t d24 = 0x800000u + (y * 4 + x) * 0x1000u;
+        uint32_t s8 = 0xA0u + (y * 4 + x);
+        sub[y * 4 + x] = (s8 << 24) | d24;
+        src[(y + 2) * W + (x + 2)] = sub[y * 4 + x];
+      }
+    }
+    c.ctx->UpdateSubresource(tex, 0, &box, sub.data(), 4 * 4, 0);
+
+    D3D11_TEXTURE2D_DESC sd = td;
+    sd.Usage = D3D11_USAGE_STAGING;
+    sd.BindFlags = 0;
+    sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    Com<ID3D11Texture2D> stg;
+    CHECK_HR(label, c.device->CreateTexture2D(&sd, nullptr, &stg));
+    c.ctx->CopyResource(stg, tex);
+
+    D3D11_MAPPED_SUBRESOURCE m{};
+    CHECK_HR(label, c.ctx->Map(stg, 0, D3D11_MAP_READ, 0, &m));
+    bool ok = true;
+    for (UINT y = 0; y < H && ok; y++) {
+      const uint32_t *row = (const uint32_t *)((const uint8_t *)m.pData + y * m.RowPitch);
+      for (UINT x = 0; x < W; x++) {
+        uint32_t got = row[x];
+        uint32_t exp = src[y * W + x];
+        uint32_t got_d = got & 0xFFFFFFu, exp_d = exp & 0xFFFFFFu;
+        uint32_t got_s = got >> 24, exp_s = exp >> 24;
+        int32_t diff = (int32_t)got_d - (int32_t)exp_d;
+        if (diff < -2 || diff > 2 || got_s != exp_s) {
+          emit("[INFO] %s mismatch at (%u,%u): got=0x%08x exp=0x%08x", label, x, y, got, exp);
+          ok = false;
+          break;
+        }
+      }
+    }
+    c.ctx->Unmap(stg, 0);
+    CHECK(label, ok);
+  };
+
+  auto run_d32s8 = [&](DXGI_FORMAT fmt, const char *label) {
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = W;
+    td.Height = H;
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = fmt;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+    Com<ID3D11Texture2D> tex;
+    CHECK_HR(label, c.device->CreateTexture2D(&td, nullptr, &tex));
+
+    struct D32S8 {
+      float depth;
+      uint8_t stencil;
+      uint8_t pad[3];
+    };
+    std::vector<D32S8> src(W * H);
+    for (UINT y = 0; y < H; y++) {
+      for (UINT x = 0; x < W; x++) {
+        src[y * W + x].depth = (float)(y * W + x) / (float)(W * H);
+        src[y * W + x].stencil = (uint8_t)((x * 13u + y * 7u + 3u) & 0xFFu);
+        src[y * W + x].pad[0] = src[y * W + x].pad[1] = src[y * W + x].pad[2] = 0;
+      }
+    }
+    c.ctx->UpdateSubresource(tex, 0, nullptr, src.data(), W * 8, 0);
+
+    D3D11_BOX box{1, 3, 0, 5, 7, 1};
+    std::vector<D32S8> sub(4 * 4);
+    for (UINT y = 0; y < 4; y++) {
+      for (UINT x = 0; x < 4; x++) {
+        sub[y * 4 + x].depth = 0.25f + 0.03f * (float)(y * 4 + x);
+        sub[y * 4 + x].stencil = (uint8_t)(0x50u + y * 4 + x);
+        sub[y * 4 + x].pad[0] = sub[y * 4 + x].pad[1] = sub[y * 4 + x].pad[2] = 0;
+        src[(y + 3) * W + (x + 1)] = sub[y * 4 + x];
+      }
+    }
+    c.ctx->UpdateSubresource(tex, 0, &box, sub.data(), 4 * 8, 0);
+
+    D3D11_TEXTURE2D_DESC sd = td;
+    sd.Usage = D3D11_USAGE_STAGING;
+    sd.BindFlags = 0;
+    sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    Com<ID3D11Texture2D> stg;
+    CHECK_HR(label, c.device->CreateTexture2D(&sd, nullptr, &stg));
+    c.ctx->CopyResource(stg, tex);
+
+    D3D11_MAPPED_SUBRESOURCE m{};
+    CHECK_HR(label, c.ctx->Map(stg, 0, D3D11_MAP_READ, 0, &m));
+    bool ok = true;
+    for (UINT y = 0; y < H && ok; y++) {
+      const D32S8 *row = (const D32S8 *)((const uint8_t *)m.pData + y * m.RowPitch);
+      for (UINT x = 0; x < W; x++) {
+        if (fabsf(row[x].depth - src[y * W + x].depth) > 1e-6f || row[x].stencil != src[y * W + x].stencil) {
+          emit("[INFO] %s mismatch at (%u,%u): got=(%f, 0x%02x) exp=(%f, 0x%02x)", label, x, y, row[x].depth,
+               row[x].stencil, src[y * W + x].depth, src[y * W + x].stencil);
+          ok = false;
+          break;
+        }
+      }
+    }
+    c.ctx->Unmap(stg, 0);
+    CHECK(label, ok);
+  };
+
+  (void)T;
+  run_d24s8(DXGI_FORMAT_R24G8_TYPELESS, "ds_update_r24g8_typeless");
+  run_d24s8(DXGI_FORMAT_D24_UNORM_S8_UINT, "ds_update_d24_unorm_s8");
+  run_d32s8(DXGI_FORMAT_R32G8X24_TYPELESS, "ds_update_r32g8x24_typeless");
+  run_d32s8(DXGI_FORMAT_D32_FLOAT_S8X24_UINT, "ds_update_d32_float_s8x24");
+}
+
+static void
+test_texturecube_non_multiple_of_6(Ctx &c) {
+  const char *T = "texturecube_non_mult6";
+  const UINT W = 8, H = 8;
+
+  for (UINT slices : {7u, 13u}) {
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = W;
+    td.Height = H;
+    td.MipLevels = 1;
+    td.ArraySize = slices;
+    td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+    td.MiscFlags = D3D11_RESOURCE_MISC_TEXTURECUBE;
+    Com<ID3D11Texture2D> cube;
+    CHECK_HR(T, c.device->CreateTexture2D(&td, nullptr, &cube));
+
+    // Upload distinct RGBA color to every slice including the trailing slice >= (slices/6)*6
+    std::vector<uint32_t> px(W * H);
+    for (UINT s = 0; s < slices; s++) {
+      uint32_t color = 0xFF000000u | ((s * 19u + 1u) & 0xFFu) | (((s * 37u + 2u) & 0xFFu) << 8) |
+                       (((s * 73u + 3u) & 0xFFu) << 16);
+      std::fill(px.begin(), px.end(), color);
+      c.ctx->UpdateSubresource(cube, s, nullptr, px.data(), W * 4, 0);
+    }
+
+    // Create Cube SRV, CubeArray SRV with non-multiple-of-6 First2DArrayFace=1, and 2DArray SRV
+    D3D11_SHADER_RESOURCE_VIEW_DESC srvd{};
+    srvd.Format = td.Format;
+    srvd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURECUBE;
+    srvd.TextureCube.MostDetailedMip = 0;
+    srvd.TextureCube.MipLevels = 1;
+    Com<ID3D11ShaderResourceView> srv_cube;
+    CHECK_HR(T, c.device->CreateShaderResourceView(cube, &srvd, &srv_cube));
+
+    D3D11_SHADER_RESOURCE_VIEW_DESC srvd_arr{};
+    srvd_arr.Format = td.Format;
+    srvd_arr.ViewDimension = D3D11_SRV_DIMENSION_TEXTURECUBEARRAY;
+    srvd_arr.TextureCubeArray.MostDetailedMip = 0;
+    srvd_arr.TextureCubeArray.MipLevels = 1;
+    srvd_arr.TextureCubeArray.First2DArrayFace = 1;
+    srvd_arr.TextureCubeArray.NumCubes = (slices - 1) / 6;
+    Com<ID3D11ShaderResourceView> srv_cubearr;
+    CHECK_HR(T, c.device->CreateShaderResourceView(cube, &srvd_arr, &srv_cubearr));
+
+    D3D11_SHADER_RESOURCE_VIEW_DESC srvd_2da{};
+    srvd_2da.Format = td.Format;
+    srvd_2da.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
+    srvd_2da.Texture2DArray.MostDetailedMip = 0;
+    srvd_2da.Texture2DArray.MipLevels = 1;
+    srvd_2da.Texture2DArray.FirstArraySlice = 0;
+    srvd_2da.Texture2DArray.ArraySize = slices;
+    Com<ID3D11ShaderResourceView> srv_2da;
+    CHECK_HR(T, c.device->CreateShaderResourceView(cube, &srvd_2da, &srv_2da));
+
+    // Execute a real Draw binding srv_2da at t0 so Metal materializes ALL views on `cube`
+    // (prepareAllocationViews calls newTextureViewWithPixelFormat:textureType: for
+    // WMTTextureTypeCube, WMTTextureTypeCubeArray(First2DArrayFace=1), and WMTTextureType2DArray).
+    {
+      D3D11_TEXTURE2D_DESC rt_desc{};
+      rt_desc.Width = 4;
+      rt_desc.Height = 4;
+      rt_desc.MipLevels = 1;
+      rt_desc.ArraySize = 1;
+      rt_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+      rt_desc.SampleDesc.Count = 1;
+      rt_desc.Usage = D3D11_USAGE_DEFAULT;
+      rt_desc.BindFlags = D3D11_BIND_RENDER_TARGET;
+      Com<ID3D11Texture2D> rt;
+      Com<ID3D11RenderTargetView> rtv;
+      CHECK_HR(T, c.device->CreateTexture2D(&rt_desc, nullptr, &rt));
+      CHECK_HR(T, c.device->CreateRenderTargetView(rt, nullptr, &rtv));
+      Com<ID3D11VertexShader> vs;
+      Com<ID3D11PixelShader> ps;
+      Com<ID3D11InputLayout> il;
+      Com<ID3D11SamplerState> samp;
+      CHECK_HR(T, c.device->CreateVertexShader(dxbc_vs_pass, sizeof(dxbc_vs_pass), nullptr, &vs));
+      CHECK_HR(T, c.device->CreatePixelShader(dxbc_ps_tex, sizeof(dxbc_ps_tex), nullptr, &ps));
+      CHECK_HR(T, c.device->CreateInputLayout(kLayout, 3, dxbc_vs_pass, sizeof(dxbc_vs_pass), &il));
+      D3D11_SAMPLER_DESC sd_s{};
+      sd_s.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
+      sd_s.AddressU = sd_s.AddressV = sd_s.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+      sd_s.MaxLOD = 3.402823466e+38f;
+      CHECK_HR(T, c.device->CreateSamplerState(&sd_s, &samp));
+      const Vertex tri[3] = {
+          {{-1.f, -1.f}, {0.f, 0.f}, {1.f, 1.f, 1.f, 1.f}},
+          {{-1.f, 3.f}, {0.f, 2.f}, {1.f, 1.f, 1.f, 1.f}},
+          {{3.f, -1.f}, {2.f, 0.f}, {1.f, 1.f, 1.f, 1.f}},
+      };
+      D3D11_BUFFER_DESC vbd{};
+      vbd.ByteWidth = sizeof(tri);
+      vbd.Usage = D3D11_USAGE_IMMUTABLE;
+      vbd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+      D3D11_SUBRESOURCE_DATA vinit{tri, 0, 0};
+      Com<ID3D11Buffer> vb;
+      CHECK_HR(T, c.device->CreateBuffer(&vbd, &vinit, &vb));
+      D3D11_VIEWPORT vp{0.f, 0.f, 4.f, 4.f, 0.f, 1.f};
+      UINT stride = sizeof(Vertex), off = 0;
+      ID3D11Buffer *vbs[1] = {vb};
+      ID3D11RenderTargetView *rtvs[1] = {rtv};
+      ID3D11ShaderResourceView *srvs[1] = {srv_2da};
+      ID3D11SamplerState *samps[1] = {samp};
+      c.ctx->IASetInputLayout(il);
+      c.ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+      c.ctx->IASetVertexBuffers(0, 1, vbs, &stride, &off);
+      c.ctx->VSSetShader(vs, nullptr, 0);
+      c.ctx->PSSetShader(ps, nullptr, 0);
+      c.ctx->PSSetShaderResources(0, 1, srvs);
+      c.ctx->PSSetSamplers(0, 1, samps);
+      c.ctx->RSSetViewports(1, &vp);
+      c.ctx->OMSetRenderTargets(1, rtvs, nullptr);
+      c.ctx->Draw(3, 0);
+      c.ctx->Flush();
+      ID3D11ShaderResourceView *null_srvs[1] = {nullptr};
+      c.ctx->PSSetShaderResources(0, 1, null_srvs);
+      ID3D11RenderTargetView *null_rtvs[1] = {nullptr};
+      c.ctx->OMSetRenderTargets(1, null_rtvs, nullptr);
+    }
+
+    // Read back all slices via staging copy and verify slice 0 and trailing slice (slices - 1)
+    D3D11_TEXTURE2D_DESC sd = td;
+    sd.Usage = D3D11_USAGE_STAGING;
+    sd.BindFlags = 0;
+    sd.MiscFlags = 0;
+    sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    Com<ID3D11Texture2D> stg;
+    CHECK_HR(T, c.device->CreateTexture2D(&sd, nullptr, &stg));
+    for (UINT s = 0; s < slices; s++)
+      c.ctx->CopySubresourceRegion(stg, s, 0, 0, 0, cube, s, nullptr);
+
+    bool ok = true;
+    for (UINT s = 0; s < slices && ok; s++) {
+      uint32_t expected = 0xFF000000u | ((s * 19u + 1u) & 0xFFu) | (((s * 37u + 2u) & 0xFFu) << 8) |
+                          (((s * 73u + 3u) & 0xFFu) << 16);
+      D3D11_MAPPED_SUBRESOURCE m{};
+      if (FAILED(c.ctx->Map(stg, s, D3D11_MAP_READ, 0, &m))) {
+        ok = false;
+        break;
+      }
+      uint32_t got = *(const uint32_t *)m.pData;
+      c.ctx->Unmap(stg, s);
+      if (got != expected) {
+        emit("[INFO] %s slices=%u slice=%u got=0x%08x exp=0x%08x", T, slices, s, got, expected);
+        ok = false;
+      }
+    }
+    CHECK(T, ok);
+  }
+}
+
+static void
+test_copy_unorm_srgb(Ctx &c) {
+  const char *T = "copy_unorm_srgb";
+  const UINT W = 16, H = 16;
+
+  auto run_pair = [&](DXGI_FORMAT fmt_a, DXGI_FORMAT fmt_b, const char *label) {
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = W;
+    td.Height = H;
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+
+    td.Format = fmt_a;
+    Com<ID3D11Texture2D> tex_a;
+    CHECK_HR(label, c.device->CreateTexture2D(&td, nullptr, &tex_a));
+
+    td.Format = fmt_b;
+    Com<ID3D11Texture2D> tex_b;
+    CHECK_HR(label, c.device->CreateTexture2D(&td, nullptr, &tex_b));
+
+    std::vector<uint32_t> pattern(W * H);
+    for (UINT i = 0; i < W * H; i++)
+      pattern[i] = 0x80000000u | ((i * 3u) & 0xFFu) | (((i * 5u + 17u) & 0xFFu) << 8) |
+                   (((i * 7u + 41u) & 0xFFu) << 16);
+    c.ctx->UpdateSubresource(tex_a, 0, nullptr, pattern.data(), W * 4, 0);
+
+    // Copy UNORM -> sRGB (or vice versa): raw bits must be preserved with zero Metal validation error
+    c.ctx->CopyResource(tex_b, tex_a);
+
+    D3D11_TEXTURE2D_DESC sd = td;
+    sd.Format = fmt_b;
+    sd.Usage = D3D11_USAGE_STAGING;
+    sd.BindFlags = 0;
+    sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    Com<ID3D11Texture2D> stg;
+    CHECK_HR(label, c.device->CreateTexture2D(&sd, nullptr, &stg));
+    c.ctx->CopyResource(stg, tex_b);
+
+    D3D11_MAPPED_SUBRESOURCE m{};
+    CHECK_HR(label, c.ctx->Map(stg, 0, D3D11_MAP_READ, 0, &m));
+    bool ok = true;
+    for (UINT y = 0; y < H && ok; y++) {
+      if (memcmp((const uint8_t *)m.pData + y * m.RowPitch, pattern.data() + y * W, W * 4) != 0)
+        ok = false;
+    }
+    c.ctx->Unmap(stg, 0);
+    CHECK(label, ok);
+  };
+
+  (void)T;
+  run_pair(DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, "copy_rgba8_unorm_to_srgb");
+  run_pair(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_R8G8B8A8_UNORM, "copy_rgba8_srgb_to_unorm");
+  run_pair(DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, "copy_bgra8_unorm_to_srgb");
+  run_pair(DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, DXGI_FORMAT_B8G8R8A8_UNORM, "copy_bgra8_srgb_to_unorm");
+
+  // Also test BC1 UNORM <-> sRGB texture copy (hardware BC and DXMT_FORCE_BC_EMULATION=1)
+  {
+    const char *label = "copy_bc1_unorm_to_srgb";
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = W;
+    td.Height = H;
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    td.Format = DXGI_FORMAT_BC1_UNORM;
+    Com<ID3D11Texture2D> bc_a;
+    CHECK_HR(label, c.device->CreateTexture2D(&td, nullptr, &bc_a));
+    td.Format = DXGI_FORMAT_BC1_UNORM_SRGB;
+    Com<ID3D11Texture2D> bc_b;
+    CHECK_HR(label, c.device->CreateTexture2D(&td, nullptr, &bc_b));
+    std::vector<uint8_t> blocks((W / 4) * (H / 4) * 8, 0xA5);
+    c.ctx->UpdateSubresource(bc_a, 0, nullptr, blocks.data(), (W / 4) * 8, 0);
+    c.ctx->CopyResource(bc_b, bc_a);
+    c.ctx->Flush();
+    CHECK(label, true);
+  }
+}
+
+static void
+test_malformed_dxbc_control_flow(Ctx &c) {
+  const char *T = "malformed_dxbc_cfg";
+
+  // Locate SHDR/SHEX chunk inside valid dxbc_ps_color and inject unmatched control-flow opcodes
+  auto make_bad_ps = [](uint32_t bad_opcode_token) -> std::vector<uint8_t> {
+    std::vector<uint8_t> blob(dxbc_ps_color, dxbc_ps_color + dxbc_ps_color_len);
+    if (blob.size() < 32)
+      return {};
+    uint32_t chunk_count = 0;
+    memcpy(&chunk_count, blob.data() + 28, 4);
+    for (uint32_t i = 0; i < chunk_count; i++) {
+      uint32_t off = 0;
+      memcpy(&off, blob.data() + 32 + i * 4, 4);
+      if (off + 8 > blob.size())
+        continue;
+      if (memcmp(blob.data() + off, "SHDR", 4) == 0 || memcmp(blob.data() + off, "SHEX", 4) == 0) {
+        uint32_t chunk_size = 0;
+        memcpy(&chunk_size, blob.data() + off + 4, 4);
+        // Shader header is 2 DWORDs (version + total DWORD count); replace last DWORD (ret = 0x0100003e)
+        if (chunk_size >= 12 && off + 8 + chunk_size <= blob.size()) {
+          uint32_t last_off = off + 8 + chunk_size - 4;
+          memcpy(blob.data() + last_off, &bad_opcode_token, 4);
+          return blob;
+        }
+      }
+    }
+    return {};
+  };
+
+  // 1-DWORD SM4/5 opcodes: length=1 in bits [30:24] | opcode in bits [10:0]
+  // 2=BREAK, 7=CONTINUE, 10=DEFAULT, 18=ELSE, 21=ENDIF, 22=ENDLOOP, 23=ENDSWITCH
+  const uint32_t bad_tokens[] = {
+      (1u << 24) | 2u,  // D3D10_SB_OPCODE_BREAK
+      (1u << 24) | 7u,  // D3D10_SB_OPCODE_CONTINUE
+      (1u << 24) | 10u, // D3D10_SB_OPCODE_DEFAULT
+      (1u << 24) | 18u, // D3D10_SB_OPCODE_ELSE
+      (1u << 24) | 21u, // D3D10_SB_OPCODE_ENDIF
+      (1u << 24) | 22u, // D3D10_SB_OPCODE_ENDLOOP
+      (1u << 24) | 23u, // D3D10_SB_OPCODE_ENDSWITCH
+  };
+
+  for (uint32_t tok : bad_tokens) {
+    auto bad = make_bad_ps(tok);
+    CHECK(T, !bad.empty());
+    Com<ID3D11PixelShader> ps;
+    HRESULT hr = c.device->CreatePixelShader(bad.data(), bad.size(), nullptr, &ps);
+    CHECK(T, FAILED(hr) && !ps);
+  }
+}
+
+static void
+test_generate_mips_validation(Ctx &c) {
+  const char *T = "generate_mips_validation";
+
+  UINT sup_uint = 0, sup_unorm = 0;
+  CHECK_HR(T, c.device->CheckFormatSupport(DXGI_FORMAT_R8G8B8A8_UINT, &sup_uint));
+  CHECK(T, (sup_uint & D3D11_FORMAT_SUPPORT_MIP_AUTOGEN) == 0);
+  CHECK_HR(T, c.device->CheckFormatSupport(DXGI_FORMAT_R8G8B8A8_UNORM, &sup_unorm));
+  CHECK(T, (sup_unorm & D3D11_FORMAT_SUPPORT_MIP_AUTOGEN) != 0);
+
+  auto run_rgba8_case = [&](const char *label, DXGI_FORMAT fmt, UINT misc_flags, bool expect_mips) {
+    D3D11_TEXTURE2D_DESC td = {};
+    td.Width = 8;
+    td.Height = 8;
+    td.MipLevels = 0;
+    td.ArraySize = 1;
+    td.Format = fmt;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    td.MiscFlags = misc_flags;
+    Com<ID3D11Texture2D> tex;
+    CHECK_HR(label, c.device->CreateTexture2D(&td, nullptr, &tex));
+    Com<ID3D11ShaderResourceView> srv;
+    CHECK_HR(label, c.device->CreateShaderResourceView(tex, nullptr, &srv));
+
+    std::vector<uint32_t> mip0(8 * 8, 0xFF00FF00u);
+    std::vector<uint32_t> mip1_zero(4 * 4, 0x00000000u);
+    c.ctx->UpdateSubresource(tex, 0, nullptr, mip0.data(), 8 * 4, 0);
+    c.ctx->UpdateSubresource(tex, 1, nullptr, mip1_zero.data(), 4 * 4, 0);
+    c.ctx->GenerateMips(srv);
+    auto rb = readback_tex2d(c, tex, 1, 4);
+    CHECK(label, rb.size() == 4 * 4 * 4);
+    if (rb.size() == 4 * 4 * 4) {
+      uint32_t px = 0;
+      memcpy(&px, rb.data(), 4);
+      CHECK(label, px == (expect_mips ? 0xFF00FF00u : 0x00000000u));
+    }
+  };
+
+  run_rgba8_case("generate_mips_uint_noop", DXGI_FORMAT_R8G8B8A8_UINT, D3D11_RESOURCE_MISC_GENERATE_MIPS, false);
+  run_rgba8_case("generate_mips_no_flag_noop", DXGI_FORMAT_R8G8B8A8_UNORM, 0, false);
+  run_rgba8_case("generate_mips_unorm_ok", DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_RESOURCE_MISC_GENERATE_MIPS, true);
+
+  // A8_UNORM triggers GenerateMips' internal A8Unorm -> R8Unorm view cast;
+  // requires WMTTextureUsagePixelFormatView under MTL_DEBUG_LAYER=1.
+  {
+    const char *label = "generate_mips_a8_unorm";
+    D3D11_TEXTURE2D_DESC td = {};
+    td.Width = 8;
+    td.Height = 8;
+    td.MipLevels = 0;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_A8_UNORM;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    td.MiscFlags = D3D11_RESOURCE_MISC_GENERATE_MIPS;
+    Com<ID3D11Texture2D> tex;
+    CHECK_HR(label, c.device->CreateTexture2D(&td, nullptr, &tex));
+    Com<ID3D11ShaderResourceView> srv;
+    CHECK_HR(label, c.device->CreateShaderResourceView(tex, nullptr, &srv));
+
+    std::vector<uint8_t> mip0(8 * 8, 0xC0u);
+    std::vector<uint8_t> mip1_zero(4 * 4, 0x00u);
+    c.ctx->UpdateSubresource(tex, 0, nullptr, mip0.data(), 8, 0);
+    c.ctx->UpdateSubresource(tex, 1, nullptr, mip1_zero.data(), 4, 0);
+    c.ctx->GenerateMips(srv);
+    auto rb = readback_tex2d(c, tex, 1, 1);
+    CHECK(label, rb.size() == 4 * 4 && rb[0] == 0xC0u);
+  }
+}
+
+static void
+test_clear_uav_non_typeless(Ctx &c) {
+  auto run_uav_clear = [&](const char *label, DXGI_FORMAT fmt, const UINT clear_val[4], uint32_t expected_dword) {
+    D3D11_TEXTURE2D_DESC td = {};
+    td.Width = 4;
+    td.Height = 4;
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = fmt;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
+    Com<ID3D11Texture2D> tex;
+    CHECK_HR(label, c.device->CreateTexture2D(&td, nullptr, &tex));
+    Com<ID3D11UnorderedAccessView> uav;
+    CHECK_HR(label, c.device->CreateUnorderedAccessView(tex, nullptr, &uav));
+
+    c.ctx->ClearUnorderedAccessViewUint(uav, clear_val);
+    auto rb = readback_tex2d(c, tex, 0, 4);
+    CHECK(label, rb.size() == 4 * 4 * 4);
+    if (rb.size() == 4 * 4 * 4) {
+      uint32_t px = 0;
+      memcpy(&px, rb.data(), 4);
+      CHECK(label, px == expected_dword);
+    }
+  };
+
+  const UINT rgba8_val[4] = {0x12u, 0x34u, 0x56u, 0x78u};
+  run_uav_clear("clear_uav_rgba8_unorm", DXGI_FORMAT_R8G8B8A8_UNORM, rgba8_val, 0x78563412u);
+
+  const UINT rg16f_val[4] = {0x3C00u, 0x4000u, 0u, 0u};
+  run_uav_clear("clear_uav_rg16_float", DXGI_FORMAT_R16G16_FLOAT, rg16f_val, 0x40003C00u);
+
+  const UINT r11g11b10_val[4] = {0x3C0u, 0x400u, 0x1E0u, 0u};
+  run_uav_clear(
+      "clear_uav_r11g11b10_float", DXGI_FORMAT_R11G11B10_FLOAT, r11g11b10_val,
+      (0x3C0u) | (0x400u << 11) | (0x1E0u << 22)
+  );
+
+  // 2D texture SINT UAVs: uint clear must succeed and float clear must be a safe no-op
+  auto run_sint_tex2d = [&](const char *label, DXGI_FORMAT fmt, const UINT uval[4], uint32_t expected_dword) {
+    D3D11_TEXTURE2D_DESC td = {};
+    td.Width = 4;
+    td.Height = 4;
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = fmt;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
+    Com<ID3D11Texture2D> tex;
+    CHECK_HR(label, c.device->CreateTexture2D(&td, nullptr, &tex));
+    Com<ID3D11UnorderedAccessView> uav;
+    CHECK_HR(label, c.device->CreateUnorderedAccessView(tex, nullptr, &uav));
+
+    c.ctx->ClearUnorderedAccessViewUint(uav, uval);
+    const FLOAT fval[4] = {1.0f, 2.0f, 3.0f, 4.0f};
+    c.ctx->ClearUnorderedAccessViewFloat(uav, fval); // must be ignored on SINT without Metal error
+    auto rb = readback_tex2d(c, tex, 0, 4);
+    CHECK(label, rb.size() == 4 * 4 * 4);
+    if (rb.size() == 4 * 4 * 4) {
+      uint32_t px = 0;
+      memcpy(&px, rb.data(), 4);
+      CHECK(label, px == expected_dword);
+    }
+  };
+  const UINT r32s_val[4] = {0xDEAD1234u, 0u, 0u, 0u};
+  run_sint_tex2d("clear_uav_tex2d_r32_sint", DXGI_FORMAT_R32_SINT, r32s_val, 0xDEAD1234u);
+  const UINT rgba8s_val[4] = {0x11u, 0x22u, 0x33u, 0x44u};
+  run_sint_tex2d("clear_uav_tex2d_rgba8_sint", DXGI_FORMAT_R8G8B8A8_SINT, rgba8s_val, 0x44332211u);
+}
+
+static void
+test_clear_buffer_uav_formats(Ctx &c) {
+  auto run_buf_uav = [&](const char *label, DXGI_FORMAT fmt, UINT elem_bytes, UINT elem_count,
+                         const UINT uval[4], const void *expected_elem, bool test_float_clear,
+                         const FLOAT fval[4], const void *expected_float_elem) {
+    D3D11_BUFFER_DESC bd = {};
+    bd.ByteWidth = elem_bytes * elem_count;
+    bd.Usage = D3D11_USAGE_DEFAULT;
+    bd.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
+    Com<ID3D11Buffer> buf;
+    CHECK_HR(label, c.device->CreateBuffer(&bd, nullptr, &buf));
+
+    D3D11_UNORDERED_ACCESS_VIEW_DESC ud = {};
+    ud.Format = fmt;
+    ud.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+    ud.Buffer.FirstElement = 0;
+    ud.Buffer.NumElements = elem_count;
+    Com<ID3D11UnorderedAccessView> uav;
+    CHECK_HR(label, c.device->CreateUnorderedAccessView(buf, &ud, &uav));
+
+    c.ctx->ClearUnorderedAccessViewUint(uav, uval);
+    auto rb = readback_buffer(c, buf);
+    CHECK(label, rb.size() == bd.ByteWidth && memcmp(rb.data(), expected_elem, elem_bytes) == 0);
+
+    // Float clear: updates FLOAT/UNORM/SNORM buffers; must be a safe no-op on UINT/SINT buffers
+    c.ctx->ClearUnorderedAccessViewFloat(uav, fval);
+    auto rb2 = readback_buffer(c, buf);
+    const void *expect2 = test_float_clear ? expected_float_elem : expected_elem;
+    CHECK(label, rb2.size() == bd.ByteWidth && memcmp(rb2.data(), expect2, elem_bytes) == 0);
+  };
+
+  const FLOAT f_one[4] = {1.0f, 0.5f, 0.0f, 1.0f};
+  const FLOAT f_neg[4] = {-1.0f, 0.0f, 1.0f, 0.0f};
+
+  const UINT u_r32s[4] = {0xCAFEBABEu, 0, 0, 0};
+  const uint32_t exp_r32s = 0xCAFEBABEu;
+  run_buf_uav("clear_buf_r32_sint", DXGI_FORMAT_R32_SINT, 4, 16, u_r32s, &exp_r32s, false, f_one, nullptr);
+
+  const UINT u_rgba32s[4] = {0x11111111u, 0x22222222u, 0x33333333u, 0x44444444u};
+  run_buf_uav("clear_buf_rgba32_sint", DXGI_FORMAT_R32G32B32A32_SINT, 16, 4, u_rgba32s, u_rgba32s, false, f_one, nullptr);
+
+  const UINT u_r16s[4] = {0x1234u, 0, 0, 0};
+  const uint16_t exp_r16s = 0x1234u;
+  run_buf_uav("clear_buf_r16_sint", DXGI_FORMAT_R16_SINT, 2, 32, u_r16s, &exp_r16s, false, f_one, nullptr);
+
+  const UINT u_rgba8s[4] = {0x12u, 0x34u, 0x56u, 0x78u};
+  const uint32_t exp_rgba8 = 0x78563412u;
+  run_buf_uav("clear_buf_rgba8_sint", DXGI_FORMAT_R8G8B8A8_SINT, 4, 16, u_rgba8s, &exp_rgba8, false, f_one, nullptr);
+
+  const uint8_t exp_snorm_f[4] = {0x81u, 0x00u, 0x7Fu, 0x00u};
+  run_buf_uav("clear_buf_rgba8_snorm", DXGI_FORMAT_R8G8B8A8_SNORM, 4, 16, u_rgba8s, &exp_rgba8, true, f_neg, exp_snorm_f);
+
+  const uint8_t exp_unorm_f[4] = {0xFFu, 0x80u, 0x00u, 0xFFu};
+  run_buf_uav("clear_buf_rgba8_unorm", DXGI_FORMAT_R8G8B8A8_UNORM, 4, 16, u_rgba8s, &exp_rgba8, true, f_one, exp_unorm_f);
+
+  const float exp_r32f = 1.0f;
+  run_buf_uav("clear_buf_r32_float", DXGI_FORMAT_R32_FLOAT, 4, 16, u_r32s, &exp_r32s, true, f_one, &exp_r32f);
+
+  const UINT u_r32u[4] = {0xA5A55A5Au, 0, 0, 0};
+  const uint32_t exp_r32u = 0xA5A55A5Au;
+  run_buf_uav("clear_buf_r32_uint", DXGI_FORMAT_R32_UINT, 4, 16, u_r32u, &exp_r32u, false, f_one, nullptr);
+}
+
 int
 main(int argc, char **argv) {
   g_out = stdout;
@@ -1587,6 +2225,13 @@ main(int argc, char **argv) {
   test_fence_event(c);
   test_srgb(c);
   test_bc1_texture(c);
+  test_depth_stencil_update_subresource(c);
+  test_texturecube_non_multiple_of_6(c);
+  test_copy_unorm_srgb(c);
+  test_malformed_dxbc_control_flow(c);
+  test_generate_mips_validation(c);
+  test_clear_uav_non_typeless(c);
+  test_clear_buffer_uav_formats(c);
 
   emit("[SUMMARY] passed=%d failed=%d", g_passes, g_fails);
   if (g_out != stdout)

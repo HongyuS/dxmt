@@ -185,7 +185,9 @@ InitializeAndNormalizeViewDescriptor(
   case D3D_SRV_DIMENSION_TEXTURECUBE: {
     if (~ViewDesc.TextureCube.MipLevels == 0)
       ViewDesc.TextureCube.MipLevels = MiplevelCount - ViewDesc.TextureCube.MostDetailedMip;
-    if (TextureType == WMTTextureTypeCube || TextureType == WMTTextureTypeCubeArray) {
+    if (ArraySize >= 6 &&
+        (TextureType == WMTTextureType2DArray || TextureType == WMTTextureTypeCube ||
+         TextureType == WMTTextureTypeCubeArray)) {
       Descriptor.type = WMTTextureTypeCube;
       Descriptor.format = metal_format.PixelFormat;
       Descriptor.firstMiplevel = ViewDesc.TextureCube.MostDetailedMip;
@@ -197,13 +199,17 @@ InitializeAndNormalizeViewDescriptor(
     break;
   }
   case D3D_SRV_DIMENSION_TEXTURECUBEARRAY: {
-    D3D11_ASSERT((ViewDesc.TextureCubeArray.First2DArrayFace % 6) == 0);
-    D3D11_ASSERT((ArraySize % 6) == 0);
+    if (ViewDesc.TextureCubeArray.First2DArrayFace >= ArraySize)
+      return E_INVALIDARG;
     if (~ViewDesc.TextureCubeArray.MipLevels == 0)
       ViewDesc.TextureCubeArray.MipLevels = MiplevelCount - ViewDesc.TextureCubeArray.MostDetailedMip;
     if (~ViewDesc.TextureCubeArray.NumCubes == 0)
       ViewDesc.TextureCubeArray.NumCubes = (ArraySize - ViewDesc.TextureCubeArray.First2DArrayFace) / 6;
-    if (TextureType == WMTTextureTypeCube || TextureType == WMTTextureTypeCubeArray) {
+    if (ViewDesc.TextureCubeArray.NumCubes == 0 ||
+        ViewDesc.TextureCubeArray.First2DArrayFace + ViewDesc.TextureCubeArray.NumCubes * 6 > ArraySize)
+      return E_INVALIDARG;
+    if (TextureType == WMTTextureType2DArray || TextureType == WMTTextureTypeCube ||
+        TextureType == WMTTextureTypeCubeArray) {
       Descriptor.type = WMTTextureTypeCubeArray;
       Descriptor.format = metal_format.PixelFormat;
       Descriptor.firstMiplevel = ViewDesc.TextureCubeArray.MostDetailedMip;
