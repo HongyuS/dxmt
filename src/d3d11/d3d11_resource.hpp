@@ -629,14 +629,21 @@ HRESULT CreateMTLTextureDescriptor(MTLD3D11Device *pDevice,
 
 template <typename VIEW_DESC>
 HRESULT InitializeAndNormalizeViewDescriptor(
-    MTLD3D11Device *pDevice, unsigned MiplevelCount, unsigned ArraySize, Texture *pTexture, VIEW_DESC &ViewDesc,
-    TextureViewDescriptor &Descriptor
+    MTLD3D11Device *pDevice, D3D11_RESOURCE_DIMENSION ResourceDimension, DXGI_FORMAT ResourceFormat,
+    uint32_t ResourceMiscFlags, unsigned MiplevelCount, unsigned ArraySize, Texture *pTexture,
+    VIEW_DESC &ViewDesc, TextureViewDescriptor &Descriptor
 );
 
 template <typename VIEW_DESC>
 HRESULT InitializeAndNormalizeViewDescriptor(
-    MTLD3D11Device *pDevice, unsigned MiplevelCount, unsigned ArraySize, Texture* pTexture,
+    MTLD3D11Device *pDevice, D3D11_RESOURCE_DIMENSION ResourceDimension, DXGI_FORMAT ResourceFormat,
+    uint32_t ResourceMiscFlags, unsigned MiplevelCount, unsigned ArraySize, Texture *pTexture,
     VIEW_DESC &ViewDesc, MTL_RENDER_PASS_ATTACHMENT_DESC &AttachmentDesc, TextureViewDescriptor &Descriptor
+);
+
+bool ValidateTextureSRVFormat(
+    DXGI_FORMAT ResourceFormat, DXGI_FORMAT ViewFormat, Texture *pTexture,
+    const MTL_DXGI_FORMAT_DESC &ViewMetalFormat
 );
 
 template <typename TEXTURE_DESC>
@@ -649,15 +656,20 @@ HRESULT GetLinearTextureLayout(MTLD3D11Device *pDevice,
                                uint32_t &BytesPerRow, uint32_t &BytesPerImage,
                                uint32_t &BytesPerSlice, bool Aligned = true);
 
-constexpr void
-CalculateBufferViewOffsetAndSize(const D3D11_BUFFER_DESC &buffer_desc,
-                                 uint32_t element_stride,
-                                 uint32_t first_element, uint32_t num_elements,
-                                 uint32_t &offset, uint32_t &size) {
+constexpr bool
+ValidateAndCalculateBufferView(const D3D11_BUFFER_DESC &buffer_desc,
+                               uint32_t element_stride,
+                               uint32_t first_element, uint32_t num_elements,
+                               uint32_t &offset, uint32_t &size) {
+  if (element_stride == 0 || num_elements == 0)
+    return false;
+  uint32_t total_elements = buffer_desc.ByteWidth / element_stride;
+  if (first_element >= total_elements || num_elements > total_elements - first_element)
+    return false;
   offset = first_element * element_stride;
-  size = std::min(std::max(0u, buffer_desc.ByteWidth - offset),
-                  element_stride * num_elements);
-};
+  size = num_elements * element_stride;
+  return true;
+}
 #pragma endregion
 
 constexpr UINT kD3D11OutputBindFlags =

@@ -2040,6 +2040,10 @@ ArgumentEncodingContext::isEncoderSignatureMatched(RenderEncoderData *r0, Render
     return false;
   if (r0->render_target_array_length != r1->render_target_array_length)
     return false;
+  if (r0->render_target_width != r1->render_target_width ||
+      r0->render_target_height != r1->render_target_height ||
+      r0->default_raster_sample_count != r1->default_raster_sample_count)
+    return false;
   /**
   In case two encoder has different argument buffer
   It can be further optimized by inserting extra setBuffer() calls

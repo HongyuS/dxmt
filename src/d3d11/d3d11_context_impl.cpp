@@ -42,6 +42,7 @@
 #include "util_flags.hpp"
 #include "util_math.hpp"
 #include "util_win32_compat.h"
+#include <cmath>
 #include <cstring>
 #include <memory>
 #include <vector>
@@ -1391,6 +1392,21 @@ public:
 
 #pragma region DrawCall
 
+  WMTPrimitiveType
+  EffectiveOrdinaryDrawPrimitive(WMTPrimitiveType Primitive) {
+    if (auto so_layout =
+            com_cast<IMTLD3D11StreamOutputLayout>(state_.ShaderStages[PipelineStage::Geometry].Shader.ptr())) {
+      bool ds_enabled =
+          (state_.OutputMerger.DepthStencilState ? state_.OutputMerger.DepthStencilState : default_depth_stencil_state)
+              ->IsEnabled();
+      bool rast_enabled = (GetManagedShader<PipelineStage::Pixel>() || ds_enabled) &&
+                          (so_layout->RasterizedStream() != D3D11_SO_NO_RASTERIZED_STREAM);
+      if (!rast_enabled)
+        return WMTPrimitiveTypePoint;
+    }
+    return Primitive;
+  }
+
   void
   STDMETHODCALLTYPE
   Draw(UINT VertexCount, UINT StartVertexLocation) override {
@@ -1411,12 +1427,13 @@ public:
     if (status == DrawCallStatus::Tessellation) {
       return TessellationDraw(ControlPointCount, VertexCount, 1, StartVertexLocation, 0);
     }
-    EmitOP([Primitive, StartVertexLocation, VertexCount](ArgumentEncodingContext& enc) {
+    WMTPrimitiveType DrawPrim = EffectiveOrdinaryDrawPrimitive(Primitive);
+    EmitOP([DrawPrim, StartVertexLocation, VertexCount](ArgumentEncodingContext& enc) {
       enc.bumpVisibilityResultOffset();
       enc.resolveRenderPassBarrier();
       auto &cmd = enc.encodeRenderCommand<wmtcmd_render_draw>();
       cmd.type = WMTRenderCommandDraw;
-      cmd.primitive_type = Primitive;
+      cmd.primitive_type = DrawPrim;
       cmd.vertex_start = StartVertexLocation;
       cmd.vertex_count = VertexCount;
       cmd.base_instance = 0;
@@ -1445,12 +1462,7 @@ public:
       return TessellationDrawIndexed(ControlPointCount, IndexCount, StartIndexLocation, BaseVertexLocation, 1, 0);
     };
     if (auto so_layout = com_cast<IMTLD3D11StreamOutputLayout>(state_.ShaderStages[PipelineStage::Geometry].Shader.ptr())) {
-      bool ds_enabled =
-          (state_.OutputMerger.DepthStencilState ? state_.OutputMerger.DepthStencilState : default_depth_stencil_state)
-              ->IsEnabled();
-      bool rast_enabled = (state_.ShaderStages[PipelineStage::Pixel].Shader || ds_enabled) &&
-                          (so_layout->RasterizedStream() != D3D11_SO_NO_RASTERIZED_STREAM);
-      WMTPrimitiveType DrawPrim = rast_enabled ? Primitive : WMTPrimitiveTypePoint;
+      WMTPrimitiveType DrawPrim = EffectiveOrdinaryDrawPrimitive(Primitive);
       auto IndexBufferOffset = state_.InputAssembler.IndexBufferOffset;
       auto draw_arguments_offset = PreAllocateArgumentBuffer(sizeof(DXMT_DRAW_INDEXED_ARGUMENTS), 32);
       EmitOP([DrawPrim, IndexBufferOffset, IndexCount, StartIndexLocation, BaseVertexLocation,
@@ -1531,13 +1543,14 @@ public:
           ControlPointCount, VertexCountPerInstance, InstanceCount, StartVertexLocation, StartInstanceLocation
       );
     }
-    EmitOP([Primitive, StartVertexLocation, VertexCountPerInstance, InstanceCount,
+    WMTPrimitiveType DrawPrim = EffectiveOrdinaryDrawPrimitive(Primitive);
+    EmitOP([DrawPrim, StartVertexLocation, VertexCountPerInstance, InstanceCount,
           StartInstanceLocation](ArgumentEncodingContext &enc) {
       enc.bumpVisibilityResultOffset();
       enc.resolveRenderPassBarrier();
       auto &cmd = enc.encodeRenderCommand<wmtcmd_render_draw>();
       cmd.type = WMTRenderCommandDraw;
-      cmd.primitive_type = Primitive;
+      cmd.primitive_type = DrawPrim;
       cmd.vertex_start = StartVertexLocation;
       cmd.vertex_count = VertexCountPerInstance;
       cmd.instance_count = InstanceCount;
@@ -1574,12 +1587,7 @@ public:
       );
     }
     if (auto so_layout = com_cast<IMTLD3D11StreamOutputLayout>(state_.ShaderStages[PipelineStage::Geometry].Shader.ptr())) {
-      bool ds_enabled =
-          (state_.OutputMerger.DepthStencilState ? state_.OutputMerger.DepthStencilState : default_depth_stencil_state)
-              ->IsEnabled();
-      bool rast_enabled = (state_.ShaderStages[PipelineStage::Pixel].Shader || ds_enabled) &&
-                          (so_layout->RasterizedStream() != D3D11_SO_NO_RASTERIZED_STREAM);
-      WMTPrimitiveType DrawPrim = rast_enabled ? Primitive : WMTPrimitiveTypePoint;
+      WMTPrimitiveType DrawPrim = EffectiveOrdinaryDrawPrimitive(Primitive);
       auto IndexBufferOffset = state_.InputAssembler.IndexBufferOffset;
       auto draw_arguments_offset = PreAllocateArgumentBuffer(sizeof(DXMT_DRAW_INDEXED_ARGUMENTS), 32);
       EmitOP([DrawPrim, IndexBufferOffset, IndexCountPerInstance, InstanceCount, StartIndexLocation,
@@ -1839,8 +1847,9 @@ public:
     auto IndexType =
         state_.InputAssembler.IndexBufferFormat == DXGI_FORMAT_R32_UINT ? WMTIndexTypeUInt32 : WMTIndexTypeUInt16;
     auto IndexBufferOffset = state_.InputAssembler.IndexBufferOffset;
+    WMTPrimitiveType DrawPrim = EffectiveOrdinaryDrawPrimitive(Primitive);
     if (auto bindable = GetResourceCommon(pBufferForArgs)) {
-      EmitOP([IndexType, IndexBufferOffset, Primitive, ArgBuffer = bindable->buffer(),
+      EmitOP([IndexType, IndexBufferOffset, DrawPrim, ArgBuffer = bindable->buffer(),
               AlignedByteOffsetForArgs](ArgumentEncodingContext &enc) {
         auto [buffer, buffer_offset] = enc.access<PipelineStage::Vertex>(
             ArgBuffer, AlignedByteOffsetForArgs, sizeof(DXMT_DRAW_INDEXED_ARGUMENTS), ResourceAccess::Read
@@ -1850,7 +1859,7 @@ public:
         enc.resolveRenderPassBarrier();
         auto &cmd = enc.encodeRenderCommand<wmtcmd_render_draw_indexed_indirect>();
         cmd.type = WMTRenderCommandDrawIndexedIndirect;
-        cmd.primitive_type = Primitive;
+        cmd.primitive_type = DrawPrim;
         cmd.index_type = IndexType;
         cmd.indirect_args_buffer = buffer->buffer();
         cmd.indirect_args_offset = AlignedByteOffsetForArgs + buffer_offset;
@@ -1878,8 +1887,9 @@ public:
     if (status == DrawCallStatus::Tessellation) {
       return TessellationDrawIndirect(ControlPointCount, pBufferForArgs, AlignedByteOffsetForArgs);
     }
+    WMTPrimitiveType DrawPrim = EffectiveOrdinaryDrawPrimitive(Primitive);
     if (auto bindable = GetResourceCommon(pBufferForArgs)) {
-      EmitOP([Primitive, ArgBuffer = bindable->buffer(), AlignedByteOffsetForArgs](ArgumentEncodingContext &enc) {
+      EmitOP([DrawPrim, ArgBuffer = bindable->buffer(), AlignedByteOffsetForArgs](ArgumentEncodingContext &enc) {
         auto [buffer, buffer_offset] = enc.access<PipelineStage::Vertex>(
             ArgBuffer, AlignedByteOffsetForArgs, sizeof(DXMT_DRAW_ARGUMENTS), ResourceAccess::Read
         );
@@ -1887,7 +1897,7 @@ public:
         enc.resolveRenderPassBarrier();
         auto &cmd = enc.encodeRenderCommand<wmtcmd_render_draw_indirect>();
         cmd.type = WMTRenderCommandDrawIndirect;
-        cmd.primitive_type = Primitive;
+        cmd.primitive_type = DrawPrim;
         cmd.indirect_args_buffer = buffer->buffer();
         cmd.indirect_args_offset = AlignedByteOffsetForArgs + buffer_offset;
       });
@@ -3127,6 +3137,7 @@ public:
     }
 
     if (NumUAVs != D3D11_KEEP_UNORDERED_ACCESS_VIEWS) {
+      bool had_uav = state_.OutputMerger.UAVs.any_bound();
       auto MinUAV = NumUAVs ? UAVStartSlot : D3D11_1_UAV_SLOT_COUNT;
       auto MaxUAV = NumUAVs ? UAVStartSlot + NumUAVs : 0u;
       auto OldMinUAV = std::exchange(state_.OutputMerger.MinUAVBinding, MinUAV);
@@ -3175,6 +3186,9 @@ public:
 
         if (NumRTVs != D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL)
           should_invalidate_pass |= OMResolveRTVHazard(pUAV);
+      }
+      if (state_.OutputMerger.RenderTargetWidth == 0 && had_uav != state_.OutputMerger.UAVs.any_bound()) {
+        should_invalidate_pass = true;
       }
     }
 
@@ -3286,9 +3300,16 @@ public:
       new_dss = expected.ptr();
     }
     if (state_.OutputMerger.DepthStencilState != new_dss) {
+      auto old_eff =
+          state_.OutputMerger.DepthStencilState ? state_.OutputMerger.DepthStencilState : default_depth_stencil_state;
+      auto new_eff = new_dss ? new_dss : default_depth_stencil_state;
+      bool rast_toggle = !state_.ShaderStages[PipelineStage::Pixel].Shader && old_eff->IsEnabled() != new_eff->IsEnabled();
       state_.OutputMerger.DepthStencilState = new_dss;
       state_.OutputMerger.StencilRef = StencilRef;
       dirty_state.set(DirtyState::DepthStencilState);
+      if (rast_toggle) {
+        InvalidateRenderPipeline();
+      }
     } else if (state_.OutputMerger.StencilRef != StencilRef) {
       state_.OutputMerger.StencilRef = StencilRef;
       dirty_state.set(DirtyState::StencilRef);
@@ -3365,20 +3386,30 @@ public:
   RSSetViewports(UINT NumViewports, const D3D11_VIEWPORT *pViewports) override {
     std::lock_guard<mutex_t> lock(mutex);
 
-    if (NumViewports > 16)
+    if (NumViewports > 16 || (NumViewports > 0 && !pViewports))
       return;
     if (state_.Rasterizer.NumViewports == NumViewports &&
-        memcmp(state_.Rasterizer.viewports, pViewports, NumViewports * sizeof(D3D11_VIEWPORT)) == 0) {
+        (NumViewports == 0 ||
+         memcmp(state_.Rasterizer.viewports, pViewports, NumViewports * sizeof(D3D11_VIEWPORT)) == 0)) {
       return;
     }
+    bool num_viewports_changed = state_.Rasterizer.NumViewports != NumViewports;
+    bool uav_only_viewport_changed =
+        state_.OutputMerger.RenderTargetWidth == 0 && state_.OutputMerger.UAVs.any_bound() &&
+        (NumViewports == 0 || state_.Rasterizer.NumViewports == 0 ||
+         state_.Rasterizer.viewports[0].Width != pViewports[0].Width ||
+         state_.Rasterizer.viewports[0].Height != pViewports[0].Height);
     state_.Rasterizer.NumViewports = NumViewports;
     for (auto i = 0u; i < NumViewports; i++) {
       state_.Rasterizer.viewports[i] = pViewports[i];
     }
+    if (uav_only_viewport_changed) {
+      InvalidateCurrentPass();
+    }
     dirty_state.set(DirtyState::Viewport);
     IMTLD3D11RasterizerState *current_rs =
         state_.Rasterizer.RasterizerState ? state_.Rasterizer.RasterizerState : default_rasterizer_state;
-    if (!current_rs->IsScissorEnabled()) {
+    if (!current_rs->IsScissorEnabled() || num_viewports_changed) {
       dirty_state.set(DirtyState::Scissors);
     }
   }
@@ -3409,10 +3440,11 @@ public:
   RSSetScissorRects(UINT NumRects, const D3D11_RECT *pRects) override {
     std::lock_guard<mutex_t> lock(mutex);
 
-    if (NumRects > 16)
+    if (NumRects > 16 || (NumRects > 0 && !pRects))
       return;
     if (state_.Rasterizer.NumScissorRects == NumRects &&
-        memcmp(state_.Rasterizer.scissor_rects, pRects, NumRects * sizeof(D3D11_RECT)) == 0) {
+        (NumRects == 0 ||
+         memcmp(state_.Rasterizer.scissor_rects, pRects, NumRects * sizeof(D3D11_RECT)) == 0)) {
       return;
     }
     state_.Rasterizer.NumScissorRects = NumRects;
@@ -5326,17 +5358,23 @@ public:
         dsv_info.ReadOnlyFlags =  state_.OutputMerger.DSV->readonlyFlags();
       } else if (effective_render_target == 0) {
         if (state_.OutputMerger.UAVs.any_bound()) {
-          D3D11_ASSERT(state_.Rasterizer.NumViewports);
+          if (state_.Rasterizer.NumViewports == 0) {
+            ERR("uav only rendering is enabled but no viewport is bound");
+            return false;
+          }
           IMTLD3D11RasterizerState *state =
               state_.Rasterizer.RasterizerState ? state_.Rasterizer.RasterizerState : default_rasterizer_state;
           auto &viewport = state_.Rasterizer.viewports[0];
-          render_target_width = viewport.Width;
-          render_target_height = viewport.Height;
-          sample_count = state->UAVOnlySampleCount();
-          if (!(render_target_width && render_target_height)) {
+          if (!std::isfinite(viewport.Width) || !std::isfinite(viewport.Height) ||
+              viewport.Width < 1.0f || viewport.Height < 1.0f) {
             ERR("uav only rendering is enabled but viewport is empty");
             return false;
           }
+          render_target_width =
+              std::min<uint32_t>(static_cast<uint32_t>(std::min(viewport.Width, 16384.0f)), 16384u);
+          render_target_height =
+              std::min<uint32_t>(static_cast<uint32_t>(std::min(viewport.Height, 16384.0f)), 16384u);
+          sample_count = state->UAVOnlySampleCount();
           uav_only = true;
         } else if (state_.StreamOutput.Targets.any_bound()) {
           render_target_width = 1;
@@ -5789,49 +5827,65 @@ public:
         state_.Rasterizer.RasterizerState ? state_.Rasterizer.RasterizerState : default_rasterizer_state;
     bool allow_scissor = current_rs->IsScissorEnabled();
     if (dirty_state.any(DirtyState::Viewport)) {
-      auto viewports = AllocateCommandData<WMTViewport>(state_.Rasterizer.NumViewports);
-      for (unsigned i = 0; i < state_.Rasterizer.NumViewports; i++) {
-        auto &d3dViewport = state_.Rasterizer.viewports[i];
-        viewports[i] = {d3dViewport.TopLeftX, d3dViewport.TopLeftY, d3dViewport.Width,
-                        d3dViewport.Height,   d3dViewport.MinDepth, d3dViewport.MaxDepth};
+      uint32_t num_viewports = state_.Rasterizer.NumViewports;
+      if (num_viewports > 0) {
+        auto viewports = AllocateCommandData<WMTViewport>(num_viewports);
+        for (unsigned i = 0; i < num_viewports; i++) {
+          auto &d3dViewport = state_.Rasterizer.viewports[i];
+          viewports[i] = {d3dViewport.TopLeftX, d3dViewport.TopLeftY, d3dViewport.Width,
+                          d3dViewport.Height,   d3dViewport.MinDepth, d3dViewport.MaxDepth};
+        }
+        EmitST([viewports = std::move(viewports)](ArgumentEncodingContext &enc) {
+          auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setviewports>();
+          cmd.type = WMTRenderCommandSetViewports;
+          cmd.viewports.set(viewports.data());
+          cmd.viewport_count = viewports.size();
+        });
       }
-      EmitST([viewports = std::move(viewports)](ArgumentEncodingContext& enc) {
-        auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setviewports>();
-        cmd.type = WMTRenderCommandSetViewports;
-        cmd.viewports.set(viewports.data());
-        cmd.viewport_count = viewports.size();
-      });
     }
     if (dirty_state.any(DirtyState::Scissors)) {
-      auto render_target_width = state_.OutputMerger.RenderTargetWidth == 0
-                                     ? (UINT)state_.Rasterizer.viewports[0].Width
-                                     : state_.OutputMerger.RenderTargetWidth;
-      auto render_target_height = state_.OutputMerger.RenderTargetHeight == 0
-                                      ? (UINT)state_.Rasterizer.viewports[0].Height
-                                      : state_.OutputMerger.RenderTargetHeight;
-      auto scissors = AllocateCommandData<WMTScissorRect>(state_.Rasterizer.NumViewports);
-      for (unsigned i = 0; i < state_.Rasterizer.NumViewports; i++) {
-        if (allow_scissor) {
-          if (i < state_.Rasterizer.NumScissorRects) {
-            auto &d3d_rect = state_.Rasterizer.scissor_rects[i];
-            LONG left = std::clamp(d3d_rect.left, (LONG)0, (LONG)render_target_width);
-            LONG top = std::clamp(d3d_rect.top, (LONG)0, (LONG)render_target_height);
-            LONG right = std::clamp(d3d_rect.right, left, (LONG)render_target_width);
-            LONG bottom = std::clamp(d3d_rect.bottom, top, (LONG)render_target_height);
-            scissors[i] = {uint32_t(left), uint32_t(top), uint32_t(right - left), uint32_t(bottom - top)};
-          } else {
-            scissors[i] = {0, 0, 0, 0};
-          }
-        } else {
-          scissors[i] = {0, 0, render_target_width, render_target_height};
+      uint32_t num_viewports = state_.Rasterizer.NumViewports;
+      if (num_viewports > 0) {
+        uint32_t num_rects = allow_scissor ? std::min<uint32_t>(num_viewports, state_.Rasterizer.NumScissorRects) : 0;
+        auto d3d_rects =
+            num_rects ? AllocateCommandData<D3D11_RECT>(num_rects) : moveonly_list<D3D11_RECT>(nullptr, 0);
+        for (unsigned i = 0; i < num_rects; i++) {
+          d3d_rects[i] = state_.Rasterizer.scissor_rects[i];
         }
+        EmitST([d3d_rects = std::move(d3d_rects), num_viewports, allow_scissor](ArgumentEncodingContext &enc) {
+          auto encoder = enc.currentRenderEncoder();
+          uint32_t rt_w = encoder->render_target_width;
+          uint32_t rt_h = encoder->render_target_height;
+          auto *scissors = static_cast<WMTScissorRect *>(
+              enc.allocate_cpu_heap(sizeof(WMTScissorRect) * num_viewports, alignof(WMTScissorRect))
+          );
+          auto rects = d3d_rects.span();
+          for (unsigned i = 0; i < num_viewports; i++) {
+            if (allow_scissor) {
+              if (i < rects.size()) {
+                auto &d3d_rect = rects[i];
+                int64_t left = std::clamp<int64_t>(d3d_rect.left, 0, rt_w);
+                int64_t top = std::clamp<int64_t>(d3d_rect.top, 0, rt_h);
+                int64_t right = std::clamp<int64_t>(d3d_rect.right, left, rt_w);
+                int64_t bottom = std::clamp<int64_t>(d3d_rect.bottom, top, rt_h);
+                if (right > left && bottom > top) {
+                  scissors[i] = {uint32_t(left), uint32_t(top), uint32_t(right - left), uint32_t(bottom - top)};
+                } else {
+                  scissors[i] = {0, 0, 0, 0};
+                }
+              } else {
+                scissors[i] = {0, 0, 0, 0};
+              }
+            } else {
+              scissors[i] = {0, 0, rt_w, rt_h};
+            }
+          }
+          auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setscissorrects>();
+          cmd.type = WMTRenderCommandSetScissorRects;
+          cmd.scissor_rects.set(scissors);
+          cmd.rect_count = num_viewports;
+        });
       }
-      EmitST([scissors = std::move(scissors)](ArgumentEncodingContext& enc) {
-        auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setscissorrects>();
-        cmd.type = WMTRenderCommandSetScissorRects;
-        cmd.scissor_rects.set(scissors.data());
-        cmd.rect_count = scissors.size();
-      });
     }
     dirty_state.clrAll();
     if (cmdbuf_state == CommandBufferState::TessellationRenderPipelineReady) {

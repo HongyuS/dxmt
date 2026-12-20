@@ -264,9 +264,6 @@ public:
     if (!pResource)
       return E_INVALIDARG;
 
-    if (!ppDepthStencilView)
-      return S_FALSE;
-
     return static_cast<D3D11ResourceCommon *>(pResource)->CreateDepthStencilView(pDesc, ppDepthStencilView);
   }
 
@@ -1066,9 +1063,6 @@ public:
     if (!pResource)
       return E_INVALIDARG;
 
-    if (!ppSRView)
-      return S_FALSE;
-
     return static_cast<D3D11ResourceCommon *>(pResource)->CreateShaderResourceView(pDesc, ppSRView);
   }
 
@@ -1080,9 +1074,6 @@ public:
     if (!pResource)
       return E_INVALIDARG;
 
-    if (!ppUAView)
-      return S_FALSE;
-
     return static_cast<D3D11ResourceCommon *>(pResource)->CreateUnorderedAccessView(pDesc, ppUAView);
   }
 
@@ -1093,9 +1084,6 @@ public:
 
     if (!pResource)
       return E_INVALIDARG;
-
-    if (!ppRTView)
-      return S_FALSE;
 
     return static_cast<D3D11ResourceCommon *>(pResource)->CreateRenderTargetView(pDesc, ppRTView);
   }

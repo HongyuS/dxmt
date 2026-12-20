@@ -97,26 +97,49 @@ TDynamicLinearTexture(
 
 template<>
 HRESULT STDMETHODCALLTYPE TDynamicLinearTexture<tag_texture_2d>::CreateShaderResourceView(const D3D11_SHADER_RESOURCE_VIEW_DESC1 *pDesc, ID3D11ShaderResourceView1 **ppView){
+  if (!(this->desc.BindFlags & D3D11_BIND_SHADER_RESOURCE)) {
+    WARN("TDynamicLinearTexture2D: CreateShaderResourceView without D3D11_BIND_SHADER_RESOURCE (BindFlags=",
+         this->desc.BindFlags, ")");
+    return E_INVALIDARG;
+  }
   D3D11_SHADER_RESOURCE_VIEW_DESC1 finalDesc;
   if (FAILED(ExtractEntireResourceViewDescription(&this->desc, pDesc, &finalDesc))) {
     return E_INVALIDARG;
   }
-  if (finalDesc.ViewDimension != D3D10_SRV_DIMENSION_TEXTURE2D) {
-    ERR("Only 2d texture SRV can be created on dynamic texture");
-    return E_FAIL;
+  if (finalDesc.ViewDimension != D3D11_SRV_DIMENSION_TEXTURE2D) {
+    WARN("TDynamicLinearTexture2D: unsupported SRV dimension ", finalDesc.ViewDimension);
+    return E_INVALIDARG;
+  }
+  if (finalDesc.Texture2D.PlaneSlice != 0) {
+    WARN("TDynamicLinearTexture2D: invalid PlaneSlice ", finalDesc.Texture2D.PlaneSlice);
+    return E_INVALIDARG;
+  }
+  if (finalDesc.Texture2D.MostDetailedMip >= this->desc.MipLevels) {
+    WARN("TDynamicLinearTexture2D: MostDetailedMip ", finalDesc.Texture2D.MostDetailedMip,
+         " out of range [0, ", this->desc.MipLevels, ")");
+    return E_INVALIDARG;
   }
   if (~finalDesc.Texture2D.MipLevels == 0)
     finalDesc.Texture2D.MipLevels = this->desc.MipLevels - finalDesc.Texture2D.MostDetailedMip;
   if (finalDesc.Texture2D.MostDetailedMip != 0 || finalDesc.Texture2D.MipLevels != 1) {
-    ERR("2d texture SRV must be non-mipmapped on dynamic texture");
-    return E_FAIL;
+    WARN("TDynamicLinearTexture2D: SRV mip range [", finalDesc.Texture2D.MostDetailedMip, ", +",
+         finalDesc.Texture2D.MipLevels, ") invalid for non-mipmapped linear texture");
+    return E_INVALIDARG;
+  }
+  MTL_DXGI_FORMAT_DESC format;
+  if (FAILED(MTLQueryDXGIFormat(this->m_parent->GetMTLDevice(), finalDesc.Format, format)) ||
+      !ValidateTextureSRVFormat(this->desc.Format, finalDesc.Format, this->texture_.ptr(), format)) {
+    WARN("TDynamicLinearTexture2D: incompatible view format ", finalDesc.Format,
+         " for resource format ", this->desc.Format);
+    return E_INVALIDARG;
+  }
+  if (!(this->texture_->usage() & WMTTextureUsagePixelFormatView) &&
+      ORIGINAL_FORMAT(format.PixelFormat) != ORIGINAL_FORMAT(this->texture_->pixelFormat())) {
+    WARN("TDynamicLinearTexture2D: view format ", finalDesc.Format, " requires PixelFormatView");
+    return E_INVALIDARG;
   }
   if (!ppView) {
     return S_FALSE;
-  }
-  MTL_DXGI_FORMAT_DESC format;
-  if (FAILED(MTLQueryDXGIFormat(this->m_parent->GetMTLDevice(), finalDesc.Format, format))) {
-    return E_FAIL;
   }
 
   auto srv = ref(new SRV(
@@ -135,26 +158,45 @@ HRESULT STDMETHODCALLTYPE TDynamicLinearTexture<tag_texture_2d>::CreateShaderRes
 
 template<>
 HRESULT STDMETHODCALLTYPE TDynamicLinearTexture<tag_texture_1d>::CreateShaderResourceView(const D3D11_SHADER_RESOURCE_VIEW_DESC1 *pDesc, ID3D11ShaderResourceView1 **ppView){
+  if (!(this->desc.BindFlags & D3D11_BIND_SHADER_RESOURCE)) {
+    WARN("TDynamicLinearTexture1D: CreateShaderResourceView without D3D11_BIND_SHADER_RESOURCE (BindFlags=",
+         this->desc.BindFlags, ")");
+    return E_INVALIDARG;
+  }
   D3D11_SHADER_RESOURCE_VIEW_DESC1 finalDesc;
   if (FAILED(ExtractEntireResourceViewDescription(&this->desc, pDesc, &finalDesc))) {
     return E_INVALIDARG;
   }
-  if (finalDesc.ViewDimension != D3D10_SRV_DIMENSION_TEXTURE1D) {
-    ERR("Only 1d texture SRV can be created on dynamic texture");
-    return E_FAIL;
+  if (finalDesc.ViewDimension != D3D11_SRV_DIMENSION_TEXTURE1D) {
+    WARN("TDynamicLinearTexture1D: unsupported SRV dimension ", finalDesc.ViewDimension);
+    return E_INVALIDARG;
+  }
+  if (finalDesc.Texture1D.MostDetailedMip >= this->desc.MipLevels) {
+    WARN("TDynamicLinearTexture1D: MostDetailedMip ", finalDesc.Texture1D.MostDetailedMip,
+         " out of range [0, ", this->desc.MipLevels, ")");
+    return E_INVALIDARG;
   }
   if (~finalDesc.Texture1D.MipLevels == 0)
     finalDesc.Texture1D.MipLevels = this->desc.MipLevels - finalDesc.Texture1D.MostDetailedMip;
   if (finalDesc.Texture1D.MostDetailedMip != 0 || finalDesc.Texture1D.MipLevels != 1) {
-    ERR("1d texture SRV must be non-mipmapped on dynamic texture");
-    return E_FAIL;
+    WARN("TDynamicLinearTexture1D: SRV mip range [", finalDesc.Texture1D.MostDetailedMip, ", +",
+         finalDesc.Texture1D.MipLevels, ") invalid for non-mipmapped linear texture");
+    return E_INVALIDARG;
+  }
+  MTL_DXGI_FORMAT_DESC format;
+  if (FAILED(MTLQueryDXGIFormat(this->m_parent->GetMTLDevice(), finalDesc.Format, format)) ||
+      !ValidateTextureSRVFormat(this->desc.Format, finalDesc.Format, this->texture_.ptr(), format)) {
+    WARN("TDynamicLinearTexture1D: incompatible view format ", finalDesc.Format,
+         " for resource format ", this->desc.Format);
+    return E_INVALIDARG;
+  }
+  if (!(this->texture_->usage() & WMTTextureUsagePixelFormatView) &&
+      ORIGINAL_FORMAT(format.PixelFormat) != ORIGINAL_FORMAT(this->texture_->pixelFormat())) {
+    WARN("TDynamicLinearTexture1D: view format ", finalDesc.Format, " requires PixelFormatView");
+    return E_INVALIDARG;
   }
   if (!ppView) {
     return S_FALSE;
-  }
-  MTL_DXGI_FORMAT_DESC format;
-  if (FAILED(MTLQueryDXGIFormat(this->m_parent->GetMTLDevice(), finalDesc.Format, format))) {
-    return E_FAIL;
   }
 
   auto srv = ref(new SRV(

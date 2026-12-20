@@ -212,11 +212,12 @@ public:
       arraySize = this->desc.ArraySize;
     }
     MTL_RENDER_PASS_ATTACHMENT_DESC attachment_desc;
-    if (FAILED(InitializeAndNormalizeViewDescriptor(
-            this->m_parent, this->desc.MipLevels, arraySize, this->texture_.ptr(), finalDesc,
-            attachment_desc, descriptor
-        ))) {
-      return E_FAIL;
+    HRESULT hr = InitializeAndNormalizeViewDescriptor(
+        this->m_parent, tag_texture::dimension, this->desc.Format, this->desc.MiscFlags, this->desc.MipLevels,
+        arraySize, this->texture_.ptr(), finalDesc, attachment_desc, descriptor
+    );
+    if (FAILED(hr)) {
+      return hr;
     }
     if (IsIntegerColorFormat(descriptor.format))
       WARN("integer-format RTV: view_dxgi=", (uint32_t)finalDesc.Format,
@@ -250,11 +251,12 @@ public:
       arraySize = this->desc.ArraySize;
     }
     MTL_RENDER_PASS_ATTACHMENT_DESC attachment_desc;
-    if (FAILED(InitializeAndNormalizeViewDescriptor(
-            this->m_parent, this->desc.MipLevels, arraySize, this->texture_.ptr(), finalDesc,
-            attachment_desc, descriptor
-        ))) {
-      return E_FAIL;
+    HRESULT hr = InitializeAndNormalizeViewDescriptor(
+        this->m_parent, tag_texture::dimension, this->desc.Format, this->desc.MiscFlags, this->desc.MipLevels,
+        arraySize, this->texture_.ptr(), finalDesc, attachment_desc, descriptor
+    );
+    if (FAILED(hr)) {
+      return hr;
     }
     if (!ppView) {
       return S_FALSE;
@@ -280,11 +282,16 @@ public:
     } else {
       arraySize = this->desc.ArraySize;
     }
-    if (FAILED(InitializeAndNormalizeViewDescriptor(
-            this->m_parent, this->desc.MipLevels, arraySize, this->texture_.ptr(), finalDesc, descriptor
-        ))) {
-      ERR("DeviceTexture: Failed to create texture SRV");
-      return E_FAIL;
+    // Note: Do not reject DeviceTexture SRVs lacking D3D11_BIND_SHADER_RESOURCE;
+    // CreateMTLTextureDescriptorInternal unconditionally grants WMTTextureUsageShaderRead
+    // and Triton's tritonDxgiBltStretch samples RT-only BIND_PRESENT backbuffers.
+    HRESULT hr = InitializeAndNormalizeViewDescriptor(
+        this->m_parent, tag_texture::dimension, this->desc.Format, this->desc.MiscFlags, this->desc.MipLevels,
+        arraySize, this->texture_.ptr(), finalDesc, descriptor
+    );
+    if (FAILED(hr)) {
+      WARN("DeviceTexture: Failed to create texture SRV (hr=0x", std::hex, uint32_t(hr), std::dec, ")");
+      return hr;
     }
     if (!ppView) {
       return S_FALSE;
@@ -314,11 +321,13 @@ public:
     } else {
       arraySize = this->desc.ArraySize;
     }
-    if (FAILED(InitializeAndNormalizeViewDescriptor(
-            this->m_parent, this->desc.MipLevels, arraySize, this->texture_.ptr(), finalDesc, descriptor
-        ))) {
-      ERR("DeviceTexture: Failed to create texture UAV");
-      return E_FAIL;
+    HRESULT hr = InitializeAndNormalizeViewDescriptor(
+        this->m_parent, tag_texture::dimension, this->desc.Format, this->desc.MiscFlags, this->desc.MipLevels,
+        arraySize, this->texture_.ptr(), finalDesc, descriptor
+    );
+    if (FAILED(hr)) {
+      WARN("DeviceTexture: Failed to create texture UAV (hr=0x", std::hex, uint32_t(hr), std::dec, ")");
+      return hr;
     }
     if (!ppView) {
       return S_FALSE;

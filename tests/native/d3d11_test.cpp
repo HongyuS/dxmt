@@ -2166,6 +2166,1749 @@ test_clear_buffer_uav_formats(Ctx &c) {
   run_buf_uav("clear_buf_r32_uint", DXGI_FORMAT_R32_UINT, 4, 16, u_r32u, &exp_r32u, false, f_one, nullptr);
 }
 
+static void
+test_resource_view_bounds_validation(Ctx &c) {
+  const char *T = "view_bounds_validation";
+
+  // Helper to materialize all views registered on a resource via a dummy PS draw
+  Com<ID3D11Texture2D> dummy_rt;
+  Com<ID3D11RenderTargetView> dummy_rtv;
+  Com<ID3D11VertexShader> vs;
+  Com<ID3D11PixelShader> ps;
+  Com<ID3D11InputLayout> il;
+  Com<ID3D11SamplerState> samp;
+  Com<ID3D11Buffer> vb;
+  {
+    D3D11_TEXTURE2D_DESC rt_desc{};
+    rt_desc.Width = 4;
+    rt_desc.Height = 4;
+    rt_desc.MipLevels = 1;
+    rt_desc.ArraySize = 1;
+    rt_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    rt_desc.SampleDesc.Count = 1;
+    rt_desc.Usage = D3D11_USAGE_DEFAULT;
+    rt_desc.BindFlags = D3D11_BIND_RENDER_TARGET;
+    CHECK_HR(T, c.device->CreateTexture2D(&rt_desc, nullptr, &dummy_rt));
+    CHECK_HR(T, c.device->CreateRenderTargetView(dummy_rt, nullptr, &dummy_rtv));
+    CHECK_HR(T, c.device->CreateVertexShader(dxbc_vs_pass, sizeof(dxbc_vs_pass), nullptr, &vs));
+    CHECK_HR(T, c.device->CreatePixelShader(dxbc_ps_tex, sizeof(dxbc_ps_tex), nullptr, &ps));
+    CHECK_HR(T, c.device->CreateInputLayout(kLayout, 3, dxbc_vs_pass, sizeof(dxbc_vs_pass), &il));
+    D3D11_SAMPLER_DESC sd_s{};
+    sd_s.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
+    sd_s.AddressU = sd_s.AddressV = sd_s.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sd_s.MaxLOD = 3.402823466e+38f;
+    CHECK_HR(T, c.device->CreateSamplerState(&sd_s, &samp));
+    const Vertex tri[3] = {
+        {{-1.f, -1.f}, {0.f, 0.f}, {1.f, 1.f, 1.f, 1.f}},
+        {{-1.f, 3.f}, {0.f, 2.f}, {1.f, 1.f, 1.f, 1.f}},
+        {{3.f, -1.f}, {2.f, 0.f}, {1.f, 1.f, 1.f, 1.f}},
+    };
+    D3D11_BUFFER_DESC vbd{};
+    vbd.ByteWidth = sizeof(tri);
+    vbd.Usage = D3D11_USAGE_IMMUTABLE;
+    vbd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+    D3D11_SUBRESOURCE_DATA vinit{tri, 0, 0};
+    CHECK_HR(T, c.device->CreateBuffer(&vbd, &vinit, &vb));
+  }
+
+  auto materialize_srv = [&](ID3D11ShaderResourceView *srv) {
+    D3D11_VIEWPORT vp{0.f, 0.f, 4.f, 4.f, 0.f, 1.f};
+    UINT stride = sizeof(Vertex), off = 0;
+    ID3D11Buffer *vbs[1] = {vb};
+    ID3D11RenderTargetView *rtvs[1] = {dummy_rtv};
+    ID3D11ShaderResourceView *srvs[1] = {srv};
+    ID3D11SamplerState *samps[1] = {samp};
+    c.ctx->IASetInputLayout(il);
+    c.ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    c.ctx->IASetVertexBuffers(0, 1, vbs, &stride, &off);
+    c.ctx->VSSetShader(vs, nullptr, 0);
+    c.ctx->PSSetShader(ps, nullptr, 0);
+    c.ctx->PSSetShaderResources(0, 1, srvs);
+    c.ctx->PSSetSamplers(0, 1, samps);
+    c.ctx->RSSetViewports(1, &vp);
+    c.ctx->OMSetRenderTargets(1, rtvs, nullptr);
+    c.ctx->Draw(3, 0);
+    ID3D11ShaderResourceView *null_srvs[1] = {nullptr};
+    c.ctx->PSSetShaderResources(0, 1, null_srvs);
+    ID3D11RenderTargetView *null_rtvs[1] = {nullptr};
+    c.ctx->OMSetRenderTargets(1, null_rtvs, nullptr);
+  };
+
+  auto expect_invalid_srv = [&](const char *label, ID3D11Resource *res, const D3D11_SHADER_RESOURCE_VIEW_DESC *d) {
+    Com<ID3D11ShaderResourceView> v;
+    HRESULT hr = c.device->CreateShaderResourceView(res, d, &v);
+    HRESULT hr_null = c.device->CreateShaderResourceView(res, d, nullptr);
+    CHECK(label, hr == E_INVALIDARG && !v && hr_null == E_INVALIDARG);
+  };
+  auto expect_invalid_rtv = [&](const char *label, ID3D11Resource *res, const D3D11_RENDER_TARGET_VIEW_DESC *d) {
+    Com<ID3D11RenderTargetView> v;
+    HRESULT hr = c.device->CreateRenderTargetView(res, d, &v);
+    HRESULT hr_null = c.device->CreateRenderTargetView(res, d, nullptr);
+    CHECK(label, hr == E_INVALIDARG && !v && hr_null == E_INVALIDARG);
+  };
+  auto expect_invalid_dsv = [&](const char *label, ID3D11Resource *res, const D3D11_DEPTH_STENCIL_VIEW_DESC *d) {
+    Com<ID3D11DepthStencilView> v;
+    HRESULT hr = c.device->CreateDepthStencilView(res, d, &v);
+    HRESULT hr_null = c.device->CreateDepthStencilView(res, d, nullptr);
+    CHECK(label, hr == E_INVALIDARG && !v && hr_null == E_INVALIDARG);
+  };
+  auto expect_invalid_uav = [&](const char *label, ID3D11Resource *res, const D3D11_UNORDERED_ACCESS_VIEW_DESC *d) {
+    Com<ID3D11UnorderedAccessView> v;
+    HRESULT hr = c.device->CreateUnorderedAccessView(res, d, &v);
+    HRESULT hr_null = c.device->CreateUnorderedAccessView(res, d, nullptr);
+    CHECK(label, hr == E_INVALIDARG && !v && hr_null == E_INVALIDARG);
+  };
+
+  Com<ID3D11Device3> dev3;
+  CHECK_HR(T, c.device->QueryInterface(__uuidof(ID3D11Device3), (void **)&dev3));
+
+  const FLOAT clear_rgba[4] = {0.25f, 0.5f, 0.75f, 1.0f};
+  const UINT clear_uint[4] = {1u, 2u, 3u, 4u};
+
+  // 1. Texture2D (ArraySize=1, MipLevels=3) -- includes exact Vista SP2 QA trigger (slice range 2 > 1)
+  {
+    const char *L = "view_bounds_tex2d_single";
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = 8;
+    td.Height = 8;
+    td.MipLevels = 3;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET | D3D11_BIND_UNORDERED_ACCESS;
+    Com<ID3D11Texture2D> tex;
+    CHECK_HR(L, c.device->CreateTexture2D(&td, nullptr, &tex));
+
+    // Exact Vista SP2 QA trigger: FirstArraySlice + ArraySize > 1 on ArraySize=1 texture across SRV/RTV/UAV
+    D3D11_SHADER_RESOURCE_VIEW_DESC sd{};
+    sd.Format = td.Format;
+    sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
+    sd.Texture2DArray = {0, 1, 0, 2};
+    expect_invalid_srv("tex2d_srv_slice_2_gt_1", tex, &sd);
+    sd.Texture2DArray = {0, 1, 1, 1};
+    expect_invalid_srv("tex2d_srv_first_slice_oob", tex, &sd);
+    sd.Texture2DArray = {0, 1, 1, ~0u};
+    expect_invalid_srv("tex2d_srv_slice_neg1_underflow", tex, &sd);
+    sd.Texture2DArray = {0, 1, 2, ~0u};
+    expect_invalid_srv("tex2d_srv_slice_neg1_underflow2", tex, &sd);
+    sd.Texture2DArray = {0, 1, 0, 0};
+    expect_invalid_srv("tex2d_srv_slice_zero", tex, &sd);
+    sd.Texture2DArray = {0, 1, 0xFFFFFFFFu, 1};
+    expect_invalid_srv("tex2d_srv_slice_wraparound", tex, &sd);
+    sd.Texture2DArray = {0, 1, 0, 0xFFFFFFFEu};
+    expect_invalid_srv("tex2d_srv_slice_near_neg1", tex, &sd);
+
+    // Mip OOB + wraparound + underflow on SRV
+    sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    sd.Texture2D = {3, 1};
+    expect_invalid_srv("tex2d_srv_mip_oob", tex, &sd);
+    sd.Texture2D = {3, ~0u};
+    expect_invalid_srv("tex2d_srv_mip_neg1_eq_count", tex, &sd);
+    sd.Texture2D = {4, ~0u};
+    expect_invalid_srv("tex2d_srv_mip_neg1_underflow", tex, &sd);
+    sd.Texture2D = {0, 0};
+    expect_invalid_srv("tex2d_srv_mip_zero", tex, &sd);
+    sd.Texture2D = {0, 4};
+    expect_invalid_srv("tex2d_srv_mip_exceed", tex, &sd);
+    sd.Texture2D = {2, 2};
+    expect_invalid_srv("tex2d_srv_mip_sum_exceed", tex, &sd);
+    sd.Texture2D = {2, 0xFFFFFFFEu};
+    expect_invalid_srv("tex2d_srv_mip_wraparound", tex, &sd);
+    sd.Texture2D = {0xFFFFFFFFu, 1};
+    expect_invalid_srv("tex2d_srv_mip_max_wraparound", tex, &sd);
+
+    // Cross-dimension + missing MISC_TEXTURECUBE + bad format + bad enum
+    sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE1D;
+    sd.Texture1D = {0, 1};
+    expect_invalid_srv("tex2d_srv_wrong_dim_1d", tex, &sd);
+    sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE3D;
+    sd.Texture3D = {0, 1};
+    expect_invalid_srv("tex2d_srv_wrong_dim_3d", tex, &sd);
+    sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURECUBE;
+    sd.TextureCube = {0, 1};
+    expect_invalid_srv("tex2d_srv_cube_without_flag", tex, &sd);
+    sd.ViewDimension = (D3D11_SRV_DIMENSION)999;
+    expect_invalid_srv("tex2d_srv_garbage_dim", tex, &sd);
+
+    // PlaneSlice != 0 via ID3D11Device3 (must return E_INVALIDARG, not abort)
+    {
+      D3D11_SHADER_RESOURCE_VIEW_DESC1 sd1{};
+      sd1.Format = td.Format;
+      sd1.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+      sd1.Texture2D = {0, 1, 1};
+      Com<ID3D11ShaderResourceView1> srv1;
+      CHECK(L, dev3->CreateShaderResourceView1(tex, &sd1, &srv1) == E_INVALIDARG && !srv1);
+
+      D3D11_RENDER_TARGET_VIEW_DESC1 rd1{};
+      rd1.Format = td.Format;
+      rd1.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+      rd1.Texture2D = {0, 1};
+      Com<ID3D11RenderTargetView1> rtv1;
+      CHECK(L, dev3->CreateRenderTargetView1(tex, &rd1, &rtv1) == E_INVALIDARG && !rtv1);
+
+      D3D11_UNORDERED_ACCESS_VIEW_DESC1 ud1{};
+      ud1.Format = td.Format;
+      ud1.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
+      ud1.Texture2D = {0, 1};
+      Com<ID3D11UnorderedAccessView1> uav1;
+      CHECK(L, dev3->CreateUnorderedAccessView1(tex, &ud1, &uav1) == E_INVALIDARG && !uav1);
+    }
+
+    // RTV bounds checks
+    D3D11_RENDER_TARGET_VIEW_DESC rd{};
+    rd.Format = td.Format;
+    rd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2DARRAY;
+    rd.Texture2DArray = {0, 0, 2};
+    expect_invalid_rtv("tex2d_rtv_slice_2_gt_1", tex, &rd);
+    rd.Texture2DArray = {0, 1, 1};
+    expect_invalid_rtv("tex2d_rtv_first_slice_oob", tex, &rd);
+    rd.Texture2DArray = {0, 1, ~0u};
+    expect_invalid_rtv("tex2d_rtv_slice_neg1_underflow", tex, &rd);
+    rd.Texture2DArray = {0, 0, 0};
+    expect_invalid_rtv("tex2d_rtv_slice_zero", tex, &rd);
+    rd.Texture2DArray = {0, 0xFFFFFFFFu, 1};
+    expect_invalid_rtv("tex2d_rtv_slice_wraparound", tex, &rd);
+    rd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+    rd.Texture2D = {3};
+    expect_invalid_rtv("tex2d_rtv_mip_oob", tex, &rd);
+    rd.Texture2D = {0xFFFFFFFFu};
+    expect_invalid_rtv("tex2d_rtv_mip_max", tex, &rd);
+    rd.Format = DXGI_FORMAT_D32_FLOAT;
+    rd.Texture2D = {0};
+    expect_invalid_rtv("tex2d_rtv_depth_format", tex, &rd);
+
+    // UAV bounds checks
+    D3D11_UNORDERED_ACCESS_VIEW_DESC ud{};
+    ud.Format = td.Format;
+    ud.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2DARRAY;
+    ud.Texture2DArray = {0, 0, 2};
+    expect_invalid_uav("tex2d_uav_slice_2_gt_1", tex, &ud);
+    ud.Texture2DArray = {0, 1, ~0u};
+    expect_invalid_uav("tex2d_uav_slice_neg1_underflow", tex, &ud);
+    ud.Texture2DArray = {0, 0xFFFFFFFFu, 1};
+    expect_invalid_uav("tex2d_uav_slice_wraparound", tex, &ud);
+    ud.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
+    ud.Texture2D = {3};
+    expect_invalid_uav("tex2d_uav_mip_oob", tex, &ud);
+    ud.Texture2D = {0xFFFFFFFFu};
+    expect_invalid_uav("tex2d_uav_mip_max", tex, &ud);
+
+    // Non-typeless non-UAV texture format mismatch check
+    {
+      D3D11_TEXTURE2D_DESC td_no_uav = td;
+      td_no_uav.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+      Com<ID3D11Texture2D> tex_no_uav;
+      CHECK_HR(L, c.device->CreateTexture2D(&td_no_uav, nullptr, &tex_no_uav));
+      D3D11_SHADER_RESOURCE_VIEW_DESC bad_fmt{};
+      bad_fmt.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+      bad_fmt.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+      bad_fmt.Texture2D = {0, 1};
+      expect_invalid_srv("tex2d_srv_non_typeless_fmt_mismatch", tex_no_uav, &bad_fmt);
+    }
+
+    // Valid views on the SAME texture + -1 expansion verification + Metal materialization under MTL_DEBUG_LAYER=1
+    sd.Format = td.Format;
+    sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    sd.Texture2D = {1, ~0u};
+    CHECK(L, c.device->CreateShaderResourceView(tex, &sd, nullptr) == S_FALSE);
+    Com<ID3D11ShaderResourceView> srv_valid;
+    CHECK_HR(L, c.device->CreateShaderResourceView(tex, &sd, &srv_valid));
+    D3D11_SHADER_RESOURCE_VIEW_DESC sd_out{};
+    srv_valid->GetDesc(&sd_out);
+    CHECK(L, sd_out.Texture2D.MostDetailedMip == 1 && sd_out.Texture2D.MipLevels == 2);
+
+    sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
+    sd.Texture2DArray = {1, ~0u, 0, ~0u};
+    Com<ID3D11ShaderResourceView> srv_arr_valid;
+    CHECK_HR(L, c.device->CreateShaderResourceView(tex, &sd, &srv_arr_valid));
+    srv_arr_valid->GetDesc(&sd_out);
+    CHECK(L, sd_out.Texture2DArray.MipLevels == 2 && sd_out.Texture2DArray.ArraySize == 1);
+
+    rd.Format = td.Format;
+    rd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2DARRAY;
+    rd.Texture2DArray = {2, 0, ~0u};
+    Com<ID3D11RenderTargetView> rtv_valid;
+    CHECK_HR(L, c.device->CreateRenderTargetView(tex, &rd, &rtv_valid));
+    D3D11_RENDER_TARGET_VIEW_DESC rd_out{};
+    rtv_valid->GetDesc(&rd_out);
+    CHECK(L, rd_out.Texture2DArray.ArraySize == 1);
+
+    ud.Format = td.Format;
+    ud.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2DARRAY;
+    ud.Texture2DArray = {1, 0, ~0u};
+    Com<ID3D11UnorderedAccessView> uav_valid;
+    CHECK_HR(L, c.device->CreateUnorderedAccessView(tex, &ud, &uav_valid));
+    D3D11_UNORDERED_ACCESS_VIEW_DESC ud_out{};
+    uav_valid->GetDesc(&ud_out);
+    CHECK(L, ud_out.Texture2DArray.ArraySize == 1);
+
+    c.ctx->ClearRenderTargetView(rtv_valid, clear_rgba);
+    c.ctx->ClearUnorderedAccessViewUint(uav_valid, clear_uint);
+    materialize_srv(srv_valid);
+    c.ctx->Flush();
+  }
+
+  // 2. Texture2DArray (ArraySize=4, MipLevels=3) across SRV, RTV, DSV, UAV
+  {
+    const char *L = "view_bounds_tex2d_array";
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = 8;
+    td.Height = 8;
+    td.MipLevels = 3;
+    td.ArraySize = 4;
+    td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET | D3D11_BIND_UNORDERED_ACCESS;
+    Com<ID3D11Texture2D> tex;
+    CHECK_HR(L, c.device->CreateTexture2D(&td, nullptr, &tex));
+
+    D3D11_SHADER_RESOURCE_VIEW_DESC sd{};
+    sd.Format = td.Format;
+    sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
+    sd.Texture2DArray = {0, 1, 2, 3};
+    expect_invalid_srv("tex2da_srv_sum_oob", tex, &sd);
+    sd.Texture2DArray = {0, 1, 4, 1};
+    expect_invalid_srv("tex2da_srv_first_oob", tex, &sd);
+    sd.Texture2DArray = {0, 1, 4, ~0u};
+    expect_invalid_srv("tex2da_srv_neg1_eq", tex, &sd);
+    sd.Texture2DArray = {0, 1, 2, 0xFFFFFFFEu};
+    expect_invalid_srv("tex2da_srv_wraparound", tex, &sd);
+    sd.Texture2DArray = {0, 1, 0x80000000u, 0x80000001u};
+    expect_invalid_srv("tex2da_srv_highbit_wraparound", tex, &sd);
+    sd.Texture2DArray = {0, 1, 2, ~0u};
+    Com<ID3D11ShaderResourceView> srv;
+    CHECK_HR(L, c.device->CreateShaderResourceView(tex, &sd, &srv));
+    D3D11_SHADER_RESOURCE_VIEW_DESC sd_out{};
+    srv->GetDesc(&sd_out);
+    CHECK(L, sd_out.Texture2DArray.FirstArraySlice == 2 && sd_out.Texture2DArray.ArraySize == 2);
+
+    D3D11_RENDER_TARGET_VIEW_DESC rd{};
+    rd.Format = td.Format;
+    rd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2DARRAY;
+    rd.Texture2DArray = {0, 2, 3};
+    expect_invalid_rtv("tex2da_rtv_sum_oob", tex, &rd);
+    rd.Texture2DArray = {0, 2, 0xFFFFFFFEu};
+    expect_invalid_rtv("tex2da_rtv_wraparound", tex, &rd);
+    rd.Texture2DArray = {2, 2, ~0u};
+    Com<ID3D11RenderTargetView> rtv;
+    CHECK_HR(L, c.device->CreateRenderTargetView(tex, &rd, &rtv));
+    c.ctx->ClearRenderTargetView(rtv, clear_rgba);
+
+    D3D11_UNORDERED_ACCESS_VIEW_DESC ud{};
+    ud.Format = td.Format;
+    ud.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2DARRAY;
+    ud.Texture2DArray = {0, 2, 3};
+    expect_invalid_uav("tex2da_uav_sum_oob", tex, &ud);
+    ud.Texture2DArray = {0, 2, 0xFFFFFFFEu};
+    expect_invalid_uav("tex2da_uav_wraparound", tex, &ud);
+    ud.Texture2DArray = {1, 2, ~0u};
+    Com<ID3D11UnorderedAccessView> uav;
+    CHECK_HR(L, c.device->CreateUnorderedAccessView(tex, &ud, &uav));
+    c.ctx->ClearUnorderedAccessViewUint(uav, clear_uint);
+    materialize_srv(srv);
+    c.ctx->Flush();
+
+    // Depth-stencil 2DArray + default DSV Flags == 0 regression guard
+    D3D11_TEXTURE2D_DESC dtd = td;
+    dtd.Format = DXGI_FORMAT_D32_FLOAT;
+    dtd.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+    Com<ID3D11Texture2D> dtex;
+    CHECK_HR(L, c.device->CreateTexture2D(&dtd, nullptr, &dtex));
+
+    D3D11_DEPTH_STENCIL_VIEW_DESC dd{};
+    dd.Format = DXGI_FORMAT_D32_FLOAT;
+    dd.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2DARRAY;
+    dd.Texture2DArray = {0, 2, 3};
+    expect_invalid_dsv("tex2da_dsv_sum_oob", dtex, &dd);
+    dd.Texture2DArray = {0, 2, 0xFFFFFFFEu};
+    expect_invalid_dsv("tex2da_dsv_wraparound", dtex, &dd);
+    dd.Texture2DArray = {3, 0, 1};
+    expect_invalid_dsv("tex2da_dsv_mip_oob", dtex, &dd);
+    dd.Format = DXGI_FORMAT_R32_FLOAT;
+    dd.Texture2DArray = {0, 0, 1};
+    expect_invalid_dsv("tex2da_dsv_non_depth_fmt", dtex, &dd);
+
+    Com<ID3D11DepthStencilView> dsv_default;
+    CHECK_HR(L, c.device->CreateDepthStencilView(dtex, nullptr, &dsv_default));
+    D3D11_DEPTH_STENCIL_VIEW_DESC dd_out{};
+    dsv_default->GetDesc(&dd_out);
+    CHECK(L, dd_out.Flags == 0 && dd_out.Texture2DArray.ArraySize == 4);
+    c.ctx->ClearDepthStencilView(dsv_default, D3D11_CLEAR_DEPTH, 1.0f, 0);
+
+    dd.Format = DXGI_FORMAT_D32_FLOAT;
+    dd.Texture2DArray = {1, 2, ~0u};
+    Com<ID3D11DepthStencilView> dsv_sub;
+    CHECK_HR(L, c.device->CreateDepthStencilView(dtex, &dd, &dsv_sub));
+    dsv_sub->GetDesc(&dd_out);
+    CHECK(L, dd_out.Texture2DArray.ArraySize == 2);
+    c.ctx->ClearDepthStencilView(dsv_sub, D3D11_CLEAR_DEPTH, 0.5f, 0);
+    c.ctx->Flush();
+  }
+
+  // 3. Texture1D (ArraySize=1) & Texture1DArray (ArraySize=6) across SRV, RTV, DSV, UAV
+  {
+    const char *L = "view_bounds_tex1d";
+    D3D11_TEXTURE1D_DESC td1{};
+    td1.Width = 8;
+    td1.MipLevels = 3;
+    td1.ArraySize = 1;
+    td1.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    td1.Usage = D3D11_USAGE_DEFAULT;
+    td1.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET | D3D11_BIND_UNORDERED_ACCESS;
+    Com<ID3D11Texture1D> t1;
+    CHECK_HR(L, c.device->CreateTexture1D(&td1, nullptr, &t1));
+
+    D3D11_SHADER_RESOURCE_VIEW_DESC sd{};
+    sd.Format = td1.Format;
+    sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE1DARRAY;
+    sd.Texture1DArray = {0, 1, 0, 2};
+    expect_invalid_srv("tex1d_srv_slice_2_gt_1", t1, &sd);
+    sd.Texture1DArray = {2, 0xFFFFFFFEu, 0, 1};
+    expect_invalid_srv("tex1d_srv_mip_wraparound", t1, &sd);
+    sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    sd.Texture2D = {0, 1};
+    expect_invalid_srv("tex1d_srv_wrong_dim_2d", t1, &sd);
+
+    D3D11_RENDER_TARGET_VIEW_DESC rd{};
+    rd.Format = td1.Format;
+    rd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE1DARRAY;
+    rd.Texture1DArray = {0, 0, 2};
+    expect_invalid_rtv("tex1d_rtv_slice_2_gt_1", t1, &rd);
+    rd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE1D;
+    rd.Texture1D = {3};
+    expect_invalid_rtv("tex1d_rtv_mip_oob", t1, &rd);
+
+    D3D11_UNORDERED_ACCESS_VIEW_DESC ud{};
+    ud.Format = td1.Format;
+    ud.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE1DARRAY;
+    ud.Texture1DArray = {0, 1, ~0u};
+    expect_invalid_uav("tex1d_uav_slice_underflow", t1, &ud);
+    ud.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE1D;
+    ud.Texture1D = {3};
+    expect_invalid_uav("tex1d_uav_mip_oob", t1, &ud);
+
+    // 1DArray with ArraySize=6 must still reject TEXTURECUBE (even though backing is WMTTextureType2DArray!)
+    td1.ArraySize = 6;
+    Com<ID3D11Texture1D> t1a;
+    CHECK_HR(L, c.device->CreateTexture1D(&td1, nullptr, &t1a));
+    sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURECUBE;
+    sd.TextureCube = {0, 1};
+    expect_invalid_srv("tex1da_srv_reject_cube", t1a, &sd);
+    sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE1DARRAY;
+    sd.Texture1DArray = {0, 1, 2, 0xFFFFFFFEu};
+    expect_invalid_srv("tex1da_srv_slice_wraparound", t1a, &sd);
+
+    sd.Texture1DArray = {1, ~0u, 2, ~0u};
+    Com<ID3D11ShaderResourceView> srv1a;
+    CHECK_HR(L, c.device->CreateShaderResourceView(t1a, &sd, &srv1a));
+    D3D11_SHADER_RESOURCE_VIEW_DESC sd_out{};
+    srv1a->GetDesc(&sd_out);
+    CHECK(L, sd_out.Texture1DArray.MipLevels == 2 && sd_out.Texture1DArray.ArraySize == 4);
+
+    rd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE1DARRAY;
+    rd.Texture1DArray = {1, 2, ~0u};
+    Com<ID3D11RenderTargetView> rtv1a;
+    CHECK_HR(L, c.device->CreateRenderTargetView(t1a, &rd, &rtv1a));
+    c.ctx->ClearRenderTargetView(rtv1a, clear_rgba);
+
+    ud.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE1DARRAY;
+    ud.Texture1DArray = {2, 3, ~0u};
+    Com<ID3D11UnorderedAccessView> uav1a;
+    CHECK_HR(L, c.device->CreateUnorderedAccessView(t1a, &ud, &uav1a));
+    c.ctx->ClearUnorderedAccessViewUint(uav1a, clear_uint);
+
+    // Texture1D DSV
+    D3D11_TEXTURE1D_DESC td1d = td1;
+    td1d.Format = DXGI_FORMAT_D32_FLOAT;
+    td1d.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+    Com<ID3D11Texture1D> t1d;
+    CHECK_HR(L, c.device->CreateTexture1D(&td1d, nullptr, &t1d));
+    D3D11_DEPTH_STENCIL_VIEW_DESC dd1{};
+    dd1.Format = DXGI_FORMAT_D32_FLOAT;
+    dd1.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE1DARRAY;
+    dd1.Texture1DArray = {0, 4, 3};
+    expect_invalid_dsv("tex1da_dsv_sum_oob", t1d, &dd1);
+    dd1.Texture1DArray = {1, 2, ~0u};
+    Com<ID3D11DepthStencilView> dsv1a;
+    CHECK_HR(L, c.device->CreateDepthStencilView(t1d, &dd1, &dsv1a));
+    c.ctx->ClearDepthStencilView(dsv1a, D3D11_CLEAR_DEPTH, 1.0f, 0);
+    c.ctx->Flush();
+  }
+
+  // 4. Texture2DMS (ArraySize=1) & Texture2DMSArray (ArraySize=4) across SRV, RTV, DSV
+  {
+    const char *L = "view_bounds_tex2dms";
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = 8;
+    td.Height = 8;
+    td.MipLevels = 2;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    td.SampleDesc.Count = 4;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+    Com<ID3D11Texture2D> bad_ms;
+    CHECK(L, c.device->CreateTexture2D(&td, nullptr, &bad_ms) == E_INVALIDARG && !bad_ms);
+
+    td.MipLevels = 1;
+    Com<ID3D11Texture2D> ms1;
+    CHECK_HR(L, c.device->CreateTexture2D(&td, nullptr, &ms1));
+
+    // OOB 2DMSArray on ArraySize=1 MSAA texture (previously bypassed because FirstArraySlice/ArraySize were ignored!)
+    D3D11_SHADER_RESOURCE_VIEW_DESC sd{};
+    sd.Format = td.Format;
+    sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DMSARRAY;
+    sd.Texture2DMSArray = {0, 2};
+    expect_invalid_srv("tex2dms_srv_slice_2_gt_1", ms1, &sd);
+    sd.Texture2DMSArray = {1, 1};
+    expect_invalid_srv("tex2dms_srv_first_oob", ms1, &sd);
+    sd.Texture2DMSArray = {1, ~0u};
+    expect_invalid_srv("tex2dms_srv_neg1_underflow", ms1, &sd);
+    sd.Texture2DMSArray = {0, 0};
+    expect_invalid_srv("tex2dms_srv_zero", ms1, &sd);
+    sd.Texture2DMSArray = {0xFFFFFFFFu, 1};
+    expect_invalid_srv("tex2dms_srv_wraparound", ms1, &sd);
+    sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    sd.Texture2D = {0, 1};
+    expect_invalid_srv("tex2dms_srv_non_ms_dim", ms1, &sd);
+
+    D3D11_RENDER_TARGET_VIEW_DESC rd{};
+    rd.Format = td.Format;
+    rd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2DMSARRAY;
+    rd.Texture2DMSArray = {0, 2};
+    expect_invalid_rtv("tex2dms_rtv_slice_2_gt_1", ms1, &rd);
+    rd.Texture2DMSArray = {1, ~0u};
+    expect_invalid_rtv("tex2dms_rtv_neg1_underflow", ms1, &rd);
+
+    // Valid 2DMS and 2DMSArray (0, -1 -> 1) on ArraySize=1 MSAA texture, materialized on Metal
+    sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DMSARRAY;
+    sd.Texture2DMSArray = {0, ~0u};
+    Com<ID3D11ShaderResourceView> ms1_srv;
+    CHECK_HR(L, c.device->CreateShaderResourceView(ms1, &sd, &ms1_srv));
+    D3D11_SHADER_RESOURCE_VIEW_DESC sd_out{};
+    ms1_srv->GetDesc(&sd_out);
+    CHECK(L, sd_out.Texture2DMSArray.ArraySize == 1);
+
+    rd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2DMSARRAY;
+    rd.Texture2DMSArray = {0, ~0u};
+    Com<ID3D11RenderTargetView> ms1_rtv;
+    CHECK_HR(L, c.device->CreateRenderTargetView(ms1, &rd, &ms1_rtv));
+    c.ctx->ClearRenderTargetView(ms1_rtv, clear_rgba);
+
+    // ArraySize=4 MSAA array + DSV MSAA array
+    td.ArraySize = 4;
+    Com<ID3D11Texture2D> ms4;
+    CHECK_HR(L, c.device->CreateTexture2D(&td, nullptr, &ms4));
+    sd.Texture2DMSArray = {2, 3};
+    expect_invalid_srv("tex2dmsa_srv_sum_oob", ms4, &sd);
+    sd.Texture2DMSArray = {2, 0xFFFFFFFEu};
+    expect_invalid_srv("tex2dmsa_srv_wraparound", ms4, &sd);
+    sd.Texture2DMSArray = {1, ~0u};
+    Com<ID3D11ShaderResourceView> ms4_srv;
+    CHECK_HR(L, c.device->CreateShaderResourceView(ms4, &sd, &ms4_srv));
+    rd.Texture2DMSArray = {2, 3};
+    expect_invalid_rtv("tex2dmsa_rtv_sum_oob", ms4, &rd);
+    rd.Texture2DMSArray = {1, ~0u};
+    Com<ID3D11RenderTargetView> ms4_rtv;
+    CHECK_HR(L, c.device->CreateRenderTargetView(ms4, &rd, &ms4_rtv));
+    c.ctx->ClearRenderTargetView(ms4_rtv, clear_rgba);
+
+    D3D11_TEXTURE2D_DESC dms = td;
+    dms.Format = DXGI_FORMAT_D32_FLOAT;
+    dms.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+    dms.ArraySize = 1;
+    Com<ID3D11Texture2D> dms1;
+    CHECK_HR(L, c.device->CreateTexture2D(&dms, nullptr, &dms1));
+    D3D11_DEPTH_STENCIL_VIEW_DESC ddd{};
+    ddd.Format = DXGI_FORMAT_D32_FLOAT;
+    ddd.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2DMSARRAY;
+    ddd.Texture2DMSArray = {0, 2};
+    expect_invalid_dsv("tex2dms_dsv_slice_2_gt_1", dms1, &ddd);
+    ddd.Texture2DMSArray = {0, ~0u};
+    Com<ID3D11DepthStencilView> dms1_dsv;
+    CHECK_HR(L, c.device->CreateDepthStencilView(dms1, &ddd, &dms1_dsv));
+    c.ctx->ClearDepthStencilView(dms1_dsv, D3D11_CLEAR_DEPTH, 1.0f, 0);
+
+    dms.ArraySize = 4;
+    Com<ID3D11Texture2D> dms4;
+    CHECK_HR(L, c.device->CreateTexture2D(&dms, nullptr, &dms4));
+    ddd.Texture2DMSArray = {2, 3};
+    expect_invalid_dsv("tex2dmsa_dsv_sum_oob", dms4, &ddd);
+    ddd.Texture2DMSArray = {2, 0xFFFFFFFEu};
+    expect_invalid_dsv("tex2dmsa_dsv_wraparound", dms4, &ddd);
+    ddd.Texture2DMSArray = {1, ~0u};
+    Com<ID3D11DepthStencilView> dms4_dsv;
+    CHECK_HR(L, c.device->CreateDepthStencilView(dms4, &ddd, &dms4_dsv));
+    c.ctx->ClearDepthStencilView(dms4_dsv, D3D11_CLEAR_DEPTH, 1.0f, 0);
+
+    // SampleCount=1 non-MS texture viewed as 2DMS / 2DMSArray (DXMT compat path):
+    // must still enforce slice bounds while allowing valid FirstArraySlice=0, ArraySize=1/-1
+    D3D11_TEXTURE2D_DESC non_ms = td;
+    non_ms.SampleDesc.Count = 1;
+    non_ms.ArraySize = 1;
+    Com<ID3D11Texture2D> non_ms1;
+    CHECK_HR(L, c.device->CreateTexture2D(&non_ms, nullptr, &non_ms1));
+    sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DMSARRAY;
+    sd.Texture2DMSArray = {0, 2};
+    expect_invalid_srv("non_ms1_srv_2dmsa_oob", non_ms1, &sd);
+    sd.Texture2DMSArray = {0, ~0u};
+    Com<ID3D11ShaderResourceView> non_ms1_srv;
+    CHECK_HR(L, c.device->CreateShaderResourceView(non_ms1, &sd, &non_ms1_srv));
+    rd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2DMSARRAY;
+    rd.Texture2DMSArray = {0, 2};
+    expect_invalid_rtv("non_ms1_rtv_2dmsa_oob", non_ms1, &rd);
+    rd.Texture2DMSArray = {0, ~0u};
+    Com<ID3D11RenderTargetView> non_ms1_rtv;
+    CHECK_HR(L, c.device->CreateRenderTargetView(non_ms1, &rd, &non_ms1_rtv));
+    c.ctx->ClearRenderTargetView(non_ms1_rtv, clear_rgba);
+
+    c.ctx->Flush();
+  }
+
+  // 5. TextureCube & TextureCubeArray (including uint32 * 6 overflow & non-square rejection)
+  {
+    const char *L = "view_bounds_cube";
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = 8;
+    td.Height = 4; // non-square cube must fail CreateTexture2D
+    td.MipLevels = 1;
+    td.ArraySize = 6;
+    td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    td.MiscFlags = D3D11_RESOURCE_MISC_TEXTURECUBE;
+    Com<ID3D11Texture2D> bad_cube;
+    CHECK(L, c.device->CreateTexture2D(&td, nullptr, &bad_cube) == E_INVALIDARG && !bad_cube);
+
+    td.Height = 8;
+    td.MipLevels = 3;
+    td.ArraySize = 12;
+    Com<ID3D11Texture2D> cube;
+    CHECK_HR(L, c.device->CreateTexture2D(&td, nullptr, &cube));
+
+    D3D11_SHADER_RESOURCE_VIEW_DESC sd{};
+    sd.Format = td.Format;
+    sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURECUBE;
+    sd.TextureCube = {3, 1};
+    expect_invalid_srv("cube_srv_mip_oob", cube, &sd);
+    sd.TextureCube = {3, ~0u};
+    expect_invalid_srv("cube_srv_mip_neg1_eq", cube, &sd);
+    sd.TextureCube = {0, 0};
+    expect_invalid_srv("cube_srv_mip_zero", cube, &sd);
+    sd.TextureCube = {2, 2};
+    expect_invalid_srv("cube_srv_mip_sum_oob", cube, &sd);
+    sd.TextureCube = {2, 0xFFFFFFFEu};
+    expect_invalid_srv("cube_srv_mip_wraparound", cube, &sd);
+
+    sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURECUBEARRAY;
+    sd.TextureCubeArray = {0, 1, 0, 0};
+    expect_invalid_srv("cubearr_srv_zero_cubes", cube, &sd);
+    sd.TextureCubeArray = {0, 1, 0, 3};
+    expect_invalid_srv("cubearr_srv_too_many_cubes", cube, &sd);
+    sd.TextureCubeArray = {0, 1, 7, 1};
+    expect_invalid_srv("cubearr_srv_face_oob", cube, &sd);
+    sd.TextureCubeArray = {0, 1, 7, ~0u};
+    expect_invalid_srv("cubearr_srv_face_neg1_zero", cube, &sd);
+    // uint32_t multiplication (* 6) and addition wraparound attacks!
+    sd.TextureCubeArray = {0, 1, 0, 0x2AAAAAABu}; // * 6 == 2 in uint32!
+    expect_invalid_srv("cubearr_srv_mul6_wrap_1", cube, &sd);
+    sd.TextureCubeArray = {0, 1, 0, 0x2AAAAAACu}; // * 6 == 8 in uint32!
+    expect_invalid_srv("cubearr_srv_mul6_wrap_2", cube, &sd);
+    sd.TextureCubeArray = {0, 1, 6, 0x55555555u}; // 6 + (* 6) == 4 in uint32!
+    expect_invalid_srv("cubearr_srv_add_mul6_wrap", cube, &sd);
+    // Mip OOB on CubeArray
+    sd.TextureCubeArray = {3, 1, 0, 1};
+    expect_invalid_srv("cubearr_srv_mip_oob", cube, &sd);
+    sd.TextureCubeArray = {2, 0xFFFFFFFEu, 0, 1};
+    expect_invalid_srv("cubearr_srv_mip_wraparound", cube, &sd);
+
+    // Valid Cube + CubeArray views with -1 expansion, materialized on Metal
+    sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURECUBE;
+    sd.TextureCube = {1, ~0u};
+    Com<ID3D11ShaderResourceView> srv_cube;
+    CHECK_HR(L, c.device->CreateShaderResourceView(cube, &sd, &srv_cube));
+    D3D11_SHADER_RESOURCE_VIEW_DESC sd_out{};
+    srv_cube->GetDesc(&sd_out);
+    CHECK(L, sd_out.TextureCube.MipLevels == 2);
+
+    sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURECUBEARRAY;
+    sd.TextureCubeArray = {1, ~0u, 6, ~0u};
+    Com<ID3D11ShaderResourceView> srv_cubearr;
+    CHECK_HR(L, c.device->CreateShaderResourceView(cube, &sd, &srv_cubearr));
+    srv_cubearr->GetDesc(&sd_out);
+    CHECK(L, sd_out.TextureCubeArray.MipLevels == 2 && sd_out.TextureCubeArray.NumCubes == 1);
+
+    // Bind valid 2DArray SRV to trigger Metal prepareAllocationViews for ALL views on `cube`
+    sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
+    sd.Texture2DArray = {0, ~0u, 0, ~0u};
+    Com<ID3D11ShaderResourceView> srv_2da;
+    CHECK_HR(L, c.device->CreateShaderResourceView(cube, &sd, &srv_2da));
+    materialize_srv(srv_2da);
+    c.ctx->Flush();
+  }
+
+  // 6. Texture3D (8x8x8, MipLevels=4 -> mip depths 8, 4, 2, 1) across SRV, RTV, UAV, DSV
+  {
+    const char *L = "view_bounds_tex3d";
+    D3D11_TEXTURE3D_DESC td3{};
+    td3.Width = 8;
+    td3.Height = 8;
+    td3.Depth = 8;
+    td3.MipLevels = 4;
+    td3.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    td3.Usage = D3D11_USAGE_DEFAULT;
+    td3.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET | D3D11_BIND_UNORDERED_ACCESS;
+    Com<ID3D11Texture3D> t3;
+    CHECK_HR(L, c.device->CreateTexture3D(&td3, nullptr, &t3));
+
+    D3D11_SHADER_RESOURCE_VIEW_DESC sd{};
+    sd.Format = td3.Format;
+    sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE3D;
+    sd.Texture3D = {4, 1};
+    expect_invalid_srv("tex3d_srv_mip_oob", t3, &sd);
+    sd.Texture3D = {4, ~0u};
+    expect_invalid_srv("tex3d_srv_mip_neg1_eq", t3, &sd);
+    sd.Texture3D = {0, 0};
+    expect_invalid_srv("tex3d_srv_mip_zero", t3, &sd);
+    sd.Texture3D = {2, 3};
+    expect_invalid_srv("tex3d_srv_mip_sum_oob", t3, &sd);
+    sd.Texture3D = {2, 0xFFFFFFFEu};
+    expect_invalid_srv("tex3d_srv_mip_wraparound", t3, &sd);
+    sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    sd.Texture2D = {0, 1};
+    expect_invalid_srv("tex3d_srv_wrong_dim_2d", t3, &sd);
+
+    D3D11_RENDER_TARGET_VIEW_DESC rd{};
+    rd.Format = td3.Format;
+    rd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE3D;
+    rd.Texture3D = {4, 0, 1};
+    expect_invalid_rtv("tex3d_rtv_mip_oob", t3, &rd);
+    rd.Texture3D = {32, 0, 1};
+    expect_invalid_rtv("tex3d_rtv_mip_shift_ub", t3, &rd);
+    rd.Texture3D = {0xFFFFFFFFu, 0, 1};
+    expect_invalid_rtv("tex3d_rtv_mip_max", t3, &rd);
+    rd.Texture3D = {0, 8, 1};
+    expect_invalid_rtv("tex3d_rtv_w_oob_mip0", t3, &rd);
+    rd.Texture3D = {0, 8, ~0u};
+    expect_invalid_rtv("tex3d_rtv_w_neg1_underflow", t3, &rd);
+    rd.Texture3D = {0, 0, 9};
+    expect_invalid_rtv("tex3d_rtv_wsize_oob_mip0", t3, &rd);
+    rd.Texture3D = {0, 0, 0};
+    expect_invalid_rtv("tex3d_rtv_wsize_zero", t3, &rd);
+    rd.Texture3D = {0, 2, 0xFFFFFFFEu};
+    expect_invalid_rtv("tex3d_rtv_w_wraparound", t3, &rd);
+    // Mip 1 has depth = 4 (valid at mip 0, OOB at mip 1!)
+    rd.Texture3D = {1, 4, 1};
+    expect_invalid_rtv("tex3d_rtv_w_oob_mip1", t3, &rd);
+    rd.Texture3D = {1, 0, 5};
+    expect_invalid_rtv("tex3d_rtv_wsize_oob_mip1", t3, &rd);
+    rd.Texture3D = {1, 3, 2};
+    expect_invalid_rtv("tex3d_rtv_wsum_oob_mip1", t3, &rd);
+    // Mip 3 has depth = 1
+    rd.Texture3D = {3, 1, 1};
+    expect_invalid_rtv("tex3d_rtv_w_oob_mip3", t3, &rd);
+    rd.Texture3D = {3, 0, 2};
+    expect_invalid_rtv("tex3d_rtv_wsize_oob_mip3", t3, &rd);
+
+    D3D11_UNORDERED_ACCESS_VIEW_DESC ud{};
+    ud.Format = td3.Format;
+    ud.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE3D;
+    ud.Texture3D = {4, 0, 1};
+    expect_invalid_uav("tex3d_uav_mip_oob", t3, &ud);
+    ud.Texture3D = {35, 0, 1};
+    expect_invalid_uav("tex3d_uav_mip_shift_ub", t3, &ud);
+    ud.Texture3D = {1, 0, 5};
+    expect_invalid_uav("tex3d_uav_wsize_oob_mip1", t3, &ud);
+    ud.Texture3D = {1, 4, ~0u};
+    expect_invalid_uav("tex3d_uav_w_neg1_oob_mip1", t3, &ud);
+    ud.Texture3D = {0, 2, 0xFFFFFFFEu};
+    expect_invalid_uav("tex3d_uav_w_wraparound", t3, &ud);
+    ud.Texture3D = {0, 0, 0};
+    expect_invalid_uav("tex3d_uav_wsize_zero", t3, &ud);
+
+    // DSV on Texture3D must return E_INVALIDARG
+    expect_invalid_dsv("tex3d_dsv_null_desc", t3, nullptr);
+
+    // Valid 3D SRV, RTV (single depth plane & -1 full mip1), UAV (-1 full mip1), materialized on Metal
+    sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE3D;
+    sd.Texture3D = {1, ~0u};
+    Com<ID3D11ShaderResourceView> srv3;
+    CHECK_HR(L, c.device->CreateShaderResourceView(t3, &sd, &srv3));
+    D3D11_SHADER_RESOURCE_VIEW_DESC sd_out{};
+    srv3->GetDesc(&sd_out);
+    CHECK(L, sd_out.Texture3D.MipLevels == 3);
+
+    rd.Texture3D = {1, 3, 1}; // last depth slice of mip 1 (depth=4)
+    Com<ID3D11RenderTargetView> rtv3_plane;
+    CHECK_HR(L, c.device->CreateRenderTargetView(t3, &rd, &rtv3_plane));
+    c.ctx->ClearRenderTargetView(rtv3_plane, clear_rgba);
+
+    rd.Texture3D = {1, 0, ~0u};
+    Com<ID3D11RenderTargetView> rtv3_all;
+    CHECK_HR(L, c.device->CreateRenderTargetView(t3, &rd, &rtv3_all));
+    D3D11_RENDER_TARGET_VIEW_DESC rd_out{};
+    rtv3_all->GetDesc(&rd_out);
+    CHECK(L, rd_out.Texture3D.WSize == 4);
+    c.ctx->ClearRenderTargetView(rtv3_all, clear_rgba);
+
+    ud.Texture3D = {1, 0, ~0u};
+    Com<ID3D11UnorderedAccessView> uav3_all;
+    CHECK_HR(L, c.device->CreateUnorderedAccessView(t3, &ud, &uav3_all));
+    D3D11_UNORDERED_ACCESS_VIEW_DESC ud_out{};
+    uav3_all->GetDesc(&ud_out);
+    CHECK(L, ud_out.Texture3D.WSize == 4);
+    c.ctx->ClearUnorderedAccessViewUint(uav3_all, clear_uint);
+    c.ctx->Flush();
+
+    // 3D texture with Depth > max(Width, Height) and MipLevels=0 computes full mip count including Depth
+    D3D11_TEXTURE3D_DESC td3_deep = td3;
+    td3_deep.Width = 2;
+    td3_deep.Height = 2;
+    td3_deep.Depth = 8;
+    td3_deep.MipLevels = 0;
+    Com<ID3D11Texture3D> t3_deep;
+    CHECK_HR(L, c.device->CreateTexture3D(&td3_deep, nullptr, &t3_deep));
+    D3D11_TEXTURE3D_DESC td3_out{};
+    t3_deep->GetDesc(&td3_out);
+    CHECK(L, td3_out.MipLevels == 4);
+  }
+
+  // 7. Dynamic linear textures (1D & 2D, USAGE_DYNAMIC, MipLevels=1, ArraySize=1)
+  {
+    const char *L = "view_bounds_dyn_linear";
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = 16;
+    td.Height = 16;
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DYNAMIC;
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    td.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    Com<ID3D11Texture2D> d2;
+    CHECK_HR(L, c.device->CreateTexture2D(&td, nullptr, &d2));
+
+    D3D11_SHADER_RESOURCE_VIEW_DESC sd{};
+    sd.Format = td.Format;
+    sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    sd.Texture2D = {1, 1};
+    expect_invalid_srv("dyn2d_srv_mip_oob", d2, &sd);
+    sd.Texture2D = {1, ~0u};
+    expect_invalid_srv("dyn2d_srv_mip_neg1_oob", d2, &sd);
+    sd.Texture2D = {0, 2};
+    expect_invalid_srv("dyn2d_srv_miplevels_oob", d2, &sd);
+    sd.Texture2D = {0, 0};
+    expect_invalid_srv("dyn2d_srv_miplevels_zero", d2, &sd);
+    sd.Texture2D = {0xFFFFFFFFu, 1};
+    expect_invalid_srv("dyn2d_srv_mip_wrap", d2, &sd);
+    sd.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    sd.Texture2D = {0, 1};
+    expect_invalid_srv("dyn2d_srv_fmt_mismatch", d2, &sd);
+    sd.Format = td.Format;
+    sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE1D;
+    sd.Texture1D = {0, 1};
+    expect_invalid_srv("dyn2d_srv_wrong_dim", d2, &sd);
+
+    sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    sd.Texture2D = {0, ~0u};
+    CHECK(L, c.device->CreateShaderResourceView(d2, &sd, nullptr) == S_FALSE);
+    Com<ID3D11ShaderResourceView> d2_srv;
+    CHECK_HR(L, c.device->CreateShaderResourceView(d2, &sd, &d2_srv));
+    materialize_srv(d2_srv);
+
+    D3D11_TEXTURE1D_DESC td1{};
+    td1.Width = 16;
+    td1.MipLevels = 1;
+    td1.ArraySize = 1;
+    td1.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    td1.Usage = D3D11_USAGE_DYNAMIC;
+    td1.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    td1.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    Com<ID3D11Texture1D> d1;
+    CHECK_HR(L, c.device->CreateTexture1D(&td1, nullptr, &d1));
+    sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE1D;
+    sd.Texture1D = {1, ~0u};
+    expect_invalid_srv("dyn1d_srv_mip_neg1_oob", d1, &sd);
+    sd.Texture1D = {0, ~0u};
+    CHECK(L, c.device->CreateShaderResourceView(d1, &sd, nullptr) == S_FALSE);
+    Com<ID3D11ShaderResourceView> d1_srv;
+    CHECK_HR(L, c.device->CreateShaderResourceView(d1, &sd, &d1_srv));
+
+    // Non-linear DynamicTexture (ArraySize=2, MipLevels=3) -> exercises DynamicTexture::CreateShaderResourceView
+    D3D11_TEXTURE2D_DESC d2a_desc = td;
+    d2a_desc.MipLevels = 3;
+    d2a_desc.ArraySize = 2;
+    Com<ID3D11Texture2D> d2a;
+    CHECK_HR(L, c.device->CreateTexture2D(&d2a_desc, nullptr, &d2a));
+    sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
+    sd.Texture2DArray = {0, 1, 0, 3};
+    expect_invalid_srv("dyn2da_srv_slice_oob", d2a, &sd);
+    sd.Texture2DArray = {2, 2, 0, 1};
+    expect_invalid_srv("dyn2da_srv_mip_oob", d2a, &sd);
+    sd.Texture2DArray = {1, ~0u, 1, ~0u};
+    Com<ID3D11ShaderResourceView> d2a_srv;
+    CHECK_HR(L, c.device->CreateShaderResourceView(d2a, &sd, &d2a_srv));
+    materialize_srv(d2a_srv);
+
+    c.ctx->Flush();
+  }
+
+  // 8. Buffer SRV & UAV (Typed, Structured, Raw) bounds, wraparound, flags, BindFlags
+  {
+    const char *L = "view_bounds_buffer";
+
+    // Typed buffer (64 bytes = 16 R32_FLOAT elements)
+    D3D11_BUFFER_DESC bd{};
+    bd.ByteWidth = 64;
+    bd.Usage = D3D11_USAGE_DEFAULT;
+    bd.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+    Com<ID3D11Buffer> tbuf;
+    CHECK_HR(L, c.device->CreateBuffer(&bd, nullptr, &tbuf));
+
+    D3D11_SHADER_RESOURCE_VIEW_DESC sd{};
+    sd.Format = DXGI_FORMAT_R32_FLOAT;
+    sd.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+    sd.Buffer.FirstElement = 0;
+    sd.Buffer.NumElements = 0;
+    expect_invalid_srv("buf_typed_srv_zero", tbuf, &sd);
+    sd.Buffer.FirstElement = 16;
+    sd.Buffer.NumElements = 1;
+    expect_invalid_srv("buf_typed_srv_first_oob", tbuf, &sd);
+    sd.Buffer.FirstElement = 10;
+    sd.Buffer.NumElements = 7;
+    expect_invalid_srv("buf_typed_srv_sum_oob", tbuf, &sd);
+    sd.Buffer.FirstElement = 2;
+    sd.Buffer.NumElements = 0xFFFFFFFEu;
+    expect_invalid_srv("buf_typed_srv_add_wrap", tbuf, &sd);
+    sd.Buffer.FirstElement = 0x40000000u; // * 4 == 0 in uint32!
+    sd.Buffer.NumElements = 1;
+    expect_invalid_srv("buf_typed_srv_mul_wrap", tbuf, &sd);
+    sd.Format = DXGI_FORMAT_R32_TYPELESS;
+    sd.Buffer.FirstElement = 0;
+    sd.Buffer.NumElements = 16;
+    expect_invalid_srv("buf_typed_srv_typeless", tbuf, &sd);
+    sd.Format = DXGI_FORMAT_R32_FLOAT;
+    sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    expect_invalid_srv("buf_typed_srv_wrong_dim", tbuf, &sd);
+    sd.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+    sd.Buffer.FirstElement = 4;
+    sd.Buffer.NumElements = 12;
+    CHECK(L, c.device->CreateShaderResourceView(tbuf, &sd, nullptr) == S_FALSE);
+    Com<ID3D11ShaderResourceView> tbuf_srv;
+    CHECK_HR(L, c.device->CreateShaderResourceView(tbuf, &sd, &tbuf_srv));
+
+    D3D11_UNORDERED_ACCESS_VIEW_DESC ud{};
+    ud.Format = DXGI_FORMAT_R32_FLOAT;
+    ud.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+    ud.Buffer = {0, 0, 0};
+    expect_invalid_uav("buf_typed_uav_zero", tbuf, &ud);
+    ud.Buffer = {10, 7, 0};
+    expect_invalid_uav("buf_typed_uav_sum_oob", tbuf, &ud);
+    ud.Buffer = {2, 0xFFFFFFFEu, 0};
+    expect_invalid_uav("buf_typed_uav_wrap", tbuf, &ud);
+    ud.Buffer = {0, 4, D3D11_BUFFER_UAV_FLAG_APPEND};
+    expect_invalid_uav("buf_typed_uav_append_disallowed", tbuf, &ud);
+    ud.Buffer = {4, 12, 0};
+    Com<ID3D11UnorderedAccessView> tbuf_uav;
+    CHECK_HR(L, c.device->CreateUnorderedAccessView(tbuf, &ud, &tbuf_uav));
+
+    // Buffer without BIND_UNORDERED_ACCESS must reject UAV
+    D3D11_BUFFER_DESC bd_srv_only = bd;
+    bd_srv_only.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    Com<ID3D11Buffer> srv_only_buf;
+    CHECK_HR(L, c.device->CreateBuffer(&bd_srv_only, nullptr, &srv_only_buf));
+    expect_invalid_uav("buf_uav_missing_bind_flag", srv_only_buf, &ud);
+
+    // Structured buffer (64 bytes, stride=16 -> 4 elements)
+    D3D11_BUFFER_DESC sbd = bd;
+    sbd.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+    sbd.StructureByteStride = 16;
+    Com<ID3D11Buffer> sbuf;
+    CHECK_HR(L, c.device->CreateBuffer(&sbd, nullptr, &sbuf));
+
+    sd.Format = DXGI_FORMAT_UNKNOWN;
+    sd.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+    sd.Buffer.FirstElement = 0;
+    sd.Buffer.NumElements = 0;
+    expect_invalid_srv("buf_struct_srv_zero", sbuf, &sd);
+    sd.Buffer.FirstElement = 2;
+    sd.Buffer.NumElements = 3;
+    expect_invalid_srv("buf_struct_srv_sum_oob", sbuf, &sd);
+    sd.Buffer.FirstElement = 1;
+    sd.Buffer.NumElements = 0xFFFFFFFFu;
+    expect_invalid_srv("buf_struct_srv_wrap", sbuf, &sd);
+    sd.ViewDimension = D3D11_SRV_DIMENSION_BUFFEREX;
+    sd.BufferEx = {0, 4, D3D11_BUFFEREX_SRV_FLAG_RAW};
+    expect_invalid_srv("buf_struct_srv_raw_flag", sbuf, &sd);
+    sd.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+    sd.Buffer.FirstElement = 1;
+    sd.Buffer.NumElements = 3;
+    Com<ID3D11ShaderResourceView> sbuf_srv;
+    CHECK_HR(L, c.device->CreateShaderResourceView(sbuf, &sd, &sbuf_srv));
+
+    ud.Format = DXGI_FORMAT_UNKNOWN;
+    ud.Buffer = {0, 4, D3D11_BUFFER_UAV_FLAG_APPEND | D3D11_BUFFER_UAV_FLAG_COUNTER};
+    expect_invalid_uav("buf_struct_uav_append_and_counter", sbuf, &ud);
+    ud.Buffer = {2, 3, 0};
+    expect_invalid_uav("buf_struct_uav_sum_oob", sbuf, &ud);
+    ud.Buffer = {1, 3, D3D11_BUFFER_UAV_FLAG_COUNTER};
+    Com<ID3D11UnorderedAccessView> sbuf_uav;
+    CHECK_HR(L, c.device->CreateUnorderedAccessView(sbuf, &ud, &sbuf_uav));
+
+    // Structured buffer with StructureByteStride == 0 must fail cleanly without divide-by-zero
+    D3D11_BUFFER_DESC sbd_zero = sbd;
+    sbd_zero.StructureByteStride = 0;
+    Com<ID3D11Buffer> sbuf_zero;
+    if (SUCCEEDED(c.device->CreateBuffer(&sbd_zero, nullptr, &sbuf_zero)) && sbuf_zero) {
+      expect_invalid_srv("buf_struct_zero_stride_null_desc", sbuf_zero, nullptr);
+      expect_invalid_uav("buf_struct_zero_stride_uav_null_desc", sbuf_zero, nullptr);
+      sd.Format = DXGI_FORMAT_UNKNOWN;
+      sd.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+      sd.Buffer.FirstElement = 0;
+      sd.Buffer.NumElements = 1;
+      expect_invalid_srv("buf_struct_zero_stride_explicit", sbuf_zero, &sd);
+    }
+
+    // Raw buffer (64 bytes = 16 uint32 elements)
+    D3D11_BUFFER_DESC rbd = bd;
+    rbd.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS;
+    Com<ID3D11Buffer> rbuf;
+    CHECK_HR(L, c.device->CreateBuffer(&rbd, nullptr, &rbuf));
+
+    sd.Format = DXGI_FORMAT_R32_TYPELESS;
+    sd.ViewDimension = D3D11_SRV_DIMENSION_BUFFEREX;
+    sd.BufferEx = {0, 0, D3D11_BUFFEREX_SRV_FLAG_RAW};
+    expect_invalid_srv("buf_raw_srv_zero", rbuf, &sd);
+    sd.BufferEx = {10, 7, D3D11_BUFFEREX_SRV_FLAG_RAW};
+    expect_invalid_srv("buf_raw_srv_sum_oob", rbuf, &sd);
+    sd.BufferEx = {1, 0xFFFFFFFFu, D3D11_BUFFEREX_SRV_FLAG_RAW};
+    expect_invalid_srv("buf_raw_srv_wrap", rbuf, &sd);
+    sd.BufferEx = {4, 12, D3D11_BUFFEREX_SRV_FLAG_RAW};
+    Com<ID3D11ShaderResourceView> rbuf_srv;
+    CHECK_HR(L, c.device->CreateShaderResourceView(rbuf, &sd, &rbuf_srv));
+
+    ud.Format = DXGI_FORMAT_R32_TYPELESS;
+    ud.Buffer = {10, 7, D3D11_BUFFER_UAV_FLAG_RAW};
+    expect_invalid_uav("buf_raw_uav_sum_oob", rbuf, &ud);
+    ud.Buffer = {0, 4, D3D11_BUFFER_UAV_FLAG_RAW | D3D11_BUFFER_UAV_FLAG_COUNTER};
+    expect_invalid_uav("buf_raw_uav_counter_disallowed", rbuf, &ud);
+    ud.Buffer = {4, 12, D3D11_BUFFER_UAV_FLAG_RAW};
+    Com<ID3D11UnorderedAccessView> rbuf_uav;
+    CHECK_HR(L, c.device->CreateUnorderedAccessView(rbuf, &ud, &rbuf_uav));
+  }
+
+  // 9. Typeless + depth-stencil valid non-regression & staging ppView==nullptr validation
+  {
+    const char *L = "view_bounds_typeless_and_staging";
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = 8;
+    td.Height = 8;
+    td.MipLevels = 2;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_R32_TYPELESS;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE;
+    Com<ID3D11Texture2D> d32t;
+    CHECK_HR(L, c.device->CreateTexture2D(&td, nullptr, &d32t));
+
+    D3D11_DEPTH_STENCIL_VIEW_DESC dsvd{};
+    dsvd.Format = DXGI_FORMAT_D32_FLOAT;
+    dsvd.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
+    dsvd.Texture2D.MipSlice = 0;
+    Com<ID3D11DepthStencilView> d32_dsv;
+    CHECK_HR(L, c.device->CreateDepthStencilView(d32t, &dsvd, &d32_dsv));
+
+    D3D11_SHADER_RESOURCE_VIEW_DESC srvd{};
+    srvd.Format = DXGI_FORMAT_R32_FLOAT;
+    srvd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    srvd.Texture2D = {0, ~0u};
+    Com<ID3D11ShaderResourceView> d32_srv;
+    CHECK_HR(L, c.device->CreateShaderResourceView(d32t, &srvd, &d32_srv));
+
+    // Wrong DSV format on R32_TYPELESS (D24_UNORM_S8_UINT != Depth32Float) must fail cleanly
+    dsvd.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+    expect_invalid_dsv("r32_typeless_wrong_dsv_fmt", d32t, &dsvd);
+
+    c.ctx->ClearDepthStencilView(d32_dsv, D3D11_CLEAR_DEPTH, 1.0f, 0);
+    materialize_srv(d32_srv);
+
+    // R24G8_TYPELESS -> D24_UNORM_S8_UINT DSV + R24_UNORM_X8_TYPELESS depth SRV + X24_TYPELESS_G8_UINT stencil SRV
+    td.Format = DXGI_FORMAT_R24G8_TYPELESS;
+    Com<ID3D11Texture2D> d24t;
+    CHECK_HR(L, c.device->CreateTexture2D(&td, nullptr, &d24t));
+    dsvd.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+    Com<ID3D11DepthStencilView> d24_dsv;
+    CHECK_HR(L, c.device->CreateDepthStencilView(d24t, &dsvd, &d24_dsv));
+    srvd.Format = DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+    Com<ID3D11ShaderResourceView> d24_dsrv;
+    CHECK_HR(L, c.device->CreateShaderResourceView(d24t, &srvd, &d24_dsrv));
+    srvd.Format = DXGI_FORMAT_X24_TYPELESS_G8_UINT;
+    Com<ID3D11ShaderResourceView> d24_ssrv;
+    CHECK_HR(L, c.device->CreateShaderResourceView(d24t, &srvd, &d24_ssrv));
+    c.ctx->ClearDepthStencilView(d24_dsv, D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.0f, 0);
+    materialize_srv(d24_dsrv);
+
+    // R32G8X24_TYPELESS -> D32_FLOAT_S8X24_UINT DSV + R32_FLOAT_X8X24_TYPELESS depth SRV + X32_TYPELESS_G8X24_UINT stencil SRV
+    td.Format = DXGI_FORMAT_R32G8X24_TYPELESS;
+    Com<ID3D11Texture2D> d32s8t;
+    CHECK_HR(L, c.device->CreateTexture2D(&td, nullptr, &d32s8t));
+    dsvd.Format = DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+    Com<ID3D11DepthStencilView> d32s8_dsv;
+    CHECK_HR(L, c.device->CreateDepthStencilView(d32s8t, &dsvd, &d32s8_dsv));
+    srvd.Format = DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+    Com<ID3D11ShaderResourceView> d32s8_dsrv;
+    CHECK_HR(L, c.device->CreateShaderResourceView(d32s8t, &srvd, &d32s8_dsrv));
+    srvd.Format = DXGI_FORMAT_X32_TYPELESS_G8X24_UINT;
+    Com<ID3D11ShaderResourceView> d32s8_ssrv;
+    CHECK_HR(L, c.device->CreateShaderResourceView(d32s8t, &srvd, &d32s8_ssrv));
+    c.ctx->ClearDepthStencilView(d32s8_dsv, D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.0f, 0);
+    materialize_srv(d32s8_dsrv);
+
+    // R8G8B8A8_TYPELESS -> sRGB RTV + UNORM SRV + UINT UAV
+    td.Format = DXGI_FORMAT_R8G8B8A8_TYPELESS;
+    td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+    Com<ID3D11Texture2D> rgba_t;
+    CHECK_HR(L, c.device->CreateTexture2D(&td, nullptr, &rgba_t));
+    D3D11_RENDER_TARGET_VIEW_DESC rtvd{};
+    rtvd.Format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+    rtvd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+    Com<ID3D11RenderTargetView> rgba_rtv;
+    CHECK_HR(L, c.device->CreateRenderTargetView(rgba_t, &rtvd, &rgba_rtv));
+    srvd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    Com<ID3D11ShaderResourceView> rgba_srv;
+    CHECK_HR(L, c.device->CreateShaderResourceView(rgba_t, &srvd, &rgba_srv));
+    D3D11_UNORDERED_ACCESS_VIEW_DESC uavd{};
+    uavd.Format = DXGI_FORMAT_R8G8B8A8_UINT;
+    uavd.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
+    Com<ID3D11UnorderedAccessView> rgba_uav;
+    CHECK_HR(L, c.device->CreateUnorderedAccessView(rgba_t, &uavd, &rgba_uav));
+    c.ctx->ClearRenderTargetView(rgba_rtv, clear_rgba);
+    c.ctx->ClearUnorderedAccessViewUint(rgba_uav, clear_uint);
+    materialize_srv(rgba_srv);
+
+    // Staging resource must return E_INVALIDARG even when ppView == nullptr
+    td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    td.Usage = D3D11_USAGE_STAGING;
+    td.BindFlags = 0;
+    td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    Com<ID3D11Texture2D> stg;
+    CHECK_HR(L, c.device->CreateTexture2D(&td, nullptr, &stg));
+    CHECK(L, c.device->CreateShaderResourceView(stg, nullptr, nullptr) == E_INVALIDARG);
+    CHECK(L, c.device->CreateRenderTargetView(stg, nullptr, nullptr) == E_INVALIDARG);
+    CHECK(L, c.device->CreateDepthStencilView(stg, nullptr, nullptr) == E_INVALIDARG);
+    CHECK(L, c.device->CreateUnorderedAccessView(stg, nullptr, nullptr) == E_INVALIDARG);
+
+    c.ctx->Flush();
+  }
+
+  // 10. Adversarial format-family, pure-typeless, sRGB/depth/BC UAV, depth-SRV, and BindFlags gates
+  {
+    const char *L = "view_bounds_format_and_bind";
+
+    // 10a. Typeless texture cross-bitwidth / cross-family / pure-typeless view rejection
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = 8;
+    td.Height = 8;
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_R8G8B8A8_TYPELESS;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET | D3D11_BIND_UNORDERED_ACCESS;
+    Com<ID3D11Texture2D> rgba_tl;
+    CHECK_HR(L, c.device->CreateTexture2D(&td, nullptr, &rgba_tl));
+
+    // Pure typeless nullptr / explicit views must all return E_INVALIDARG
+    expect_invalid_srv("typeless_srv_null_desc", rgba_tl, nullptr);
+    expect_invalid_rtv("typeless_rtv_null_desc", rgba_tl, nullptr);
+    expect_invalid_uav("typeless_uav_null_desc", rgba_tl, nullptr);
+
+    D3D11_SHADER_RESOURCE_VIEW_DESC sd{};
+    sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    sd.Texture2D = {0, 1};
+    sd.Format = DXGI_FORMAT_R8G8B8A8_TYPELESS;
+    expect_invalid_srv("typeless_srv_explicit_typeless", rgba_tl, &sd);
+    sd.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+    expect_invalid_srv("typeless_srv_cross_bitwidth", rgba_tl, &sd);
+    sd.Format = DXGI_FORMAT_R32_FLOAT;
+    expect_invalid_srv("typeless_srv_cross_family_same_bpp", rgba_tl, &sd);
+
+    // Cross-bitwidth RTV on R8G8B8A8_TYPELESS (reproduced Metal SIGABRT before P0-1 fix!)
+    D3D11_RENDER_TARGET_VIEW_DESC rd{};
+    rd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+    rd.Format = DXGI_FORMAT_R8G8B8A8_TYPELESS;
+    expect_invalid_rtv("typeless_rtv_explicit_typeless", rgba_tl, &rd);
+    rd.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+    expect_invalid_rtv("typeless_rtv_cross_bitwidth", rgba_tl, &rd);
+    rd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    expect_invalid_rtv("typeless_rtv_cross_family", rgba_tl, &rd);
+
+    // UAV with pure typeless, cross-bitwidth, or sRGB must fail
+    D3D11_UNORDERED_ACCESS_VIEW_DESC ud{};
+    ud.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
+    ud.Format = DXGI_FORMAT_R8G8B8A8_TYPELESS;
+    expect_invalid_uav("typeless_uav_explicit_typeless", rgba_tl, &ud);
+    ud.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+    expect_invalid_uav("typeless_uav_cross_bitwidth", rgba_tl, &ud);
+    ud.Format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+    expect_invalid_uav("typeless_uav_srgb_disallowed", rgba_tl, &ud);
+
+    // Materialize a valid RTV on rgba_tl to prove no poisoned Metal views exist
+    rd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    Com<ID3D11RenderTargetView> rgba_tl_rtv;
+    CHECK_HR(L, c.device->CreateRenderTargetView(rgba_tl, &rd, &rgba_tl_rtv));
+    c.ctx->ClearRenderTargetView(rgba_tl_rtv, clear_rgba);
+
+    // 10b. Non-typeless texture WITH BIND_UNORDERED_ACCESS (has PixelFormatView for UAV clear)
+    // must STILL reject mismatched view formats (reproduced Metal SIGABRT before P0-1 fix!)
+    td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    Com<ID3D11Texture2D> rgba_uav_tex;
+    CHECK_HR(L, c.device->CreateTexture2D(&td, nullptr, &rgba_uav_tex));
+    rd.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+    expect_invalid_rtv("non_typeless_uav_tex_rtv_16b", rgba_uav_tex, &rd);
+    rd.Format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+    expect_invalid_rtv("non_typeless_uav_tex_rtv_srgb", rgba_uav_tex, &rd);
+    ud.Format = DXGI_FORMAT_R8G8B8A8_UINT;
+    expect_invalid_uav("non_typeless_uav_tex_uav_uint", rgba_uav_tex, &ud);
+    sd.Format = DXGI_FORMAT_R8G8B8A8_UINT;
+    expect_invalid_srv("non_typeless_uav_tex_srv_uint", rgba_uav_tex, &sd);
+    rd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    Com<ID3D11RenderTargetView> ok_rtv;
+    CHECK_HR(L, c.device->CreateRenderTargetView(rgba_uav_tex, &rd, &ok_rtv));
+    c.ctx->ClearRenderTargetView(ok_rtv, clear_rgba);
+
+    // 10c. Depth-stencil typeless SRV/DSV/UAV validation (before FixDepthStencilFormat!)
+    td.Format = DXGI_FORMAT_R32_TYPELESS;
+    td.BindFlags = D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE;
+    Com<ID3D11Texture2D> d32_tl;
+    CHECK_HR(L, c.device->CreateTexture2D(&td, nullptr, &d32_tl));
+    expect_invalid_dsv("d32_typeless_dsv_null_desc", d32_tl, nullptr);
+    sd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    expect_invalid_srv("d32_typeless_srv_rgba8", d32_tl, &sd);
+    sd.Format = DXGI_FORMAT_R32_UINT;
+    expect_invalid_srv("d32_typeless_srv_r32_uint", d32_tl, &sd);
+    sd.Format = DXGI_FORMAT_D32_FLOAT;
+    expect_invalid_srv("d32_typeless_srv_d32_disallowed", d32_tl, &sd);
+    sd.Format = DXGI_FORMAT_R32_FLOAT;
+    Com<ID3D11ShaderResourceView> d32_ok_srv;
+    CHECK_HR(L, c.device->CreateShaderResourceView(d32_tl, &sd, &d32_ok_srv));
+    materialize_srv(d32_ok_srv);
+
+    td.Format = DXGI_FORMAT_R16_TYPELESS;
+    Com<ID3D11Texture2D> d16_tl;
+    CHECK_HR(L, c.device->CreateTexture2D(&td, nullptr, &d16_tl));
+    sd.Format = DXGI_FORMAT_R8G8_UNORM;
+    expect_invalid_srv("d16_typeless_srv_rg8", d16_tl, &sd);
+    sd.Format = DXGI_FORMAT_R16_UINT;
+    expect_invalid_srv("d16_typeless_srv_r16_uint", d16_tl, &sd);
+    sd.Format = DXGI_FORMAT_D16_UNORM;
+    expect_invalid_srv("d16_typeless_srv_d16_disallowed", d16_tl, &sd);
+    sd.Format = DXGI_FORMAT_R16_UNORM;
+    Com<ID3D11ShaderResourceView> d16_ok_srv;
+    CHECK_HR(L, c.device->CreateShaderResourceView(d16_tl, &sd, &d16_ok_srv));
+    D3D11_DEPTH_STENCIL_VIEW_DESC dsvd16{};
+    dsvd16.Format = DXGI_FORMAT_D16_UNORM;
+    dsvd16.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
+    Com<ID3D11DepthStencilView> d16_ok_dsv;
+    CHECK_HR(L, c.device->CreateDepthStencilView(d16_tl, &dsvd16, &d16_ok_dsv));
+    c.ctx->ClearDepthStencilView(d16_ok_dsv, D3D11_CLEAR_DEPTH, 1.0f, 0);
+    materialize_srv(d16_ok_srv);
+
+    td.Format = DXGI_FORMAT_R24G8_TYPELESS;
+    Com<ID3D11Texture2D> d24_tl;
+    CHECK_HR(L, c.device->CreateTexture2D(&td, nullptr, &d24_tl));
+    expect_invalid_dsv("d24_typeless_dsv_null_desc", d24_tl, nullptr);
+    sd.Format = DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+    expect_invalid_srv("d24_typeless_srv_wrong_ds_family", d24_tl, &sd);
+
+    // 10d. BC1_TYPELESS cross-family rejection (both native BC & DXMT_FORCE_BC_EMULATION=1)
+    td.Format = DXGI_FORMAT_BC1_TYPELESS;
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    Com<ID3D11Texture2D> bc1_tl;
+    CHECK_HR(L, c.device->CreateTexture2D(&td, nullptr, &bc1_tl));
+    expect_invalid_srv("bc1_typeless_srv_null_desc", bc1_tl, nullptr);
+    sd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    expect_invalid_srv("bc1_typeless_srv_rgba8", bc1_tl, &sd);
+    sd.Format = DXGI_FORMAT_BC3_UNORM;
+    expect_invalid_srv("bc1_typeless_srv_bc3", bc1_tl, &sd);
+    sd.Format = DXGI_FORMAT_BC1_UNORM;
+    Com<ID3D11ShaderResourceView> bc1_ok_srv;
+    CHECK_HR(L, c.device->CreateShaderResourceView(bc1_tl, &sd, &bc1_ok_srv));
+    materialize_srv(bc1_ok_srv);
+
+    // 10e. DynamicLinearTexture typeless cross-bitwidth / pure-typeless rejection
+    D3D11_TEXTURE2D_DESC dtl{};
+    dtl.Width = 8;
+    dtl.Height = 8;
+    dtl.MipLevels = 1;
+    dtl.ArraySize = 1;
+    dtl.Format = DXGI_FORMAT_R8G8B8A8_TYPELESS;
+    dtl.SampleDesc.Count = 1;
+    dtl.Usage = D3D11_USAGE_DYNAMIC;
+    dtl.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    dtl.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    Com<ID3D11Texture2D> dyn_tl;
+    CHECK_HR(L, c.device->CreateTexture2D(&dtl, nullptr, &dyn_tl));
+    expect_invalid_srv("dyn_typeless_srv_null_desc", dyn_tl, nullptr);
+    sd.Format = DXGI_FORMAT_R8G8B8A8_TYPELESS;
+    expect_invalid_srv("dyn_typeless_srv_explicit_typeless", dyn_tl, &sd);
+    sd.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+    expect_invalid_srv("dyn_typeless_srv_16b", dyn_tl, &sd);
+    sd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    Com<ID3D11ShaderResourceView> dyn_tl_ok;
+    CHECK_HR(L, c.device->CreateShaderResourceView(dyn_tl, &sd, &dyn_tl_ok));
+    materialize_srv(dyn_tl_ok);
+
+    // 10f. Buffer SRV & DynamicTexture SRV require D3D11_BIND_SHADER_RESOURCE;
+    // UAV rejects depth / BC / emulated RGB32 formats
+    D3D11_BUFFER_DESC vbd_only{};
+    vbd_only.ByteWidth = 64;
+    vbd_only.Usage = D3D11_USAGE_DEFAULT;
+    vbd_only.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+    Com<ID3D11Buffer> vb_only;
+    CHECK_HR(L, c.device->CreateBuffer(&vbd_only, nullptr, &vb_only));
+    D3D11_SHADER_RESOURCE_VIEW_DESC bsd{};
+    bsd.Format = DXGI_FORMAT_R32_FLOAT;
+    bsd.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+    bsd.Buffer.FirstElement = 0;
+    bsd.Buffer.NumElements = 16;
+    expect_invalid_srv("buf_srv_missing_bind_flag", vb_only, &bsd);
+
+    {
+      D3D11_TEXTURE2D_DESC dyn_no_srv = dtl;
+      dyn_no_srv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+      dyn_no_srv.BindFlags = 0;
+      Com<ID3D11Texture2D> d_nosrv;
+      if (SUCCEEDED(c.device->CreateTexture2D(&dyn_no_srv, nullptr, &d_nosrv)) && d_nosrv) {
+        expect_invalid_srv("dyn_linear_srv_missing_bind_flag", d_nosrv, nullptr);
+      }
+      dyn_no_srv.ArraySize = 2;
+      Com<ID3D11Texture2D> d_nosrv_arr;
+      if (SUCCEEDED(c.device->CreateTexture2D(&dyn_no_srv, nullptr, &d_nosrv_arr)) && d_nosrv_arr) {
+        expect_invalid_srv("dyn_tex_srv_missing_bind_flag", d_nosrv_arr, nullptr);
+      }
+    }
+
+    for (DXGI_FORMAT bad_uav_fmt : {DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_R32G32B32_FLOAT}) {
+      D3D11_TEXTURE2D_DESC utd = td;
+      utd.Format = bad_uav_fmt;
+      utd.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
+      Com<ID3D11Texture2D> utex;
+      if (SUCCEEDED(c.device->CreateTexture2D(&utd, nullptr, &utex)) && utex) {
+        expect_invalid_uav("tex_uav_disallowed_format", utex, nullptr);
+      }
+    }
+
+    // 10g. RT-only DeviceTexture (no D3D11_BIND_SHADER_RESOURCE) must remain SRV-readable
+    // for Triton's tritonDxgiBltStretch on DXGI BIND_PRESENT swapchain backbuffers
+    D3D11_TEXTURE2D_DESC rto{};
+    rto.Width = 8;
+    rto.Height = 8;
+    rto.MipLevels = 1;
+    rto.ArraySize = 1;
+    rto.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    rto.SampleDesc.Count = 1;
+    rto.Usage = D3D11_USAGE_DEFAULT;
+    rto.BindFlags = D3D11_BIND_RENDER_TARGET;
+    Com<ID3D11Texture2D> rt_only_tex;
+    CHECK_HR(L, c.device->CreateTexture2D(&rto, nullptr, &rt_only_tex));
+    Com<ID3D11ShaderResourceView> rt_only_srv;
+    CHECK_HR(L, c.device->CreateShaderResourceView(rt_only_tex, nullptr, &rt_only_srv));
+    materialize_srv(rt_only_srv);
+
+    c.ctx->Flush();
+  }
+}
+
+/* Regression test for attachmentless SO-only / UAV-only render pass scissor
+ * clamping and render-pass merging invariants under MTL_DEBUG_LAYER=1:
+ *  - SO-only passes (OMSetRenderTargets(0, nullptr, nullptr) + SOSetTargets)
+ *    create a 1x1 Metal render pass; emitting viewport-sized (e.g. 1280x1024)
+ *    or oversized scissor rects previously SIGABRTed Metal API validation in
+ *    -[MTLDebugRenderCommandEncoder setScissorRects:count:] (3DMark Vantage GT1).
+ *  - UAV-only passes resizing via RSSetViewports mid-pass, or transitioning
+ *    between UAV-only and SO-only in the same command buffer, must neither
+ *    emit out-of-bounds scissors nor merge mismatched-dimension render passes.
+ *  - Deferred command lists replayed multiple times must clamp cleanly on
+ *    every execution without mutating recorded command-list data. */
+static void
+test_attachmentless_scissor_clamping(Ctx &c) {
+  const char *T = "attachmentless_scissor_clamping";
+
+  Com<ID3D11VertexShader> vs;
+  Com<ID3D11PixelShader> ps;
+  Com<ID3D11InputLayout> il;
+  CHECK_HR(T, c.device->CreateVertexShader(dxbc_vs_pass, sizeof(dxbc_vs_pass), nullptr, &vs));
+  CHECK_HR(T, c.device->CreatePixelShader(dxbc_ps_color, sizeof(dxbc_ps_color), nullptr, &ps));
+  CHECK_HR(T, c.device->CreateInputLayout(kLayout, 3, dxbc_vs_pass, sizeof(dxbc_vs_pass), &il));
+
+  /* VS-only stream-output layout capturing SV_Position (4 floats) + COLOR (4 floats) */
+  const D3D11_SO_DECLARATION_ENTRY so_decl[] = {
+      {0, "SV_Position", 0, 0, 4, 0},
+      {0, "COLOR", 0, 0, 4, 0},
+  };
+  const UINT so_stride = 8 * sizeof(float);
+  Com<ID3D11GeometryShader> gs_so;
+  CHECK_HR(
+      T, c.device->CreateGeometryShaderWithStreamOutput(
+             dxbc_vs_pass, sizeof(dxbc_vs_pass), so_decl, 2, &so_stride, 1, D3D11_SO_NO_RASTERIZED_STREAM, nullptr,
+             &gs_so
+         )
+  );
+
+  const Vertex verts[3] = {
+      {{-0.5f, -0.25f}, {0.0f, 0.0f}, {0.25f, 0.5f, 0.75f, 1.0f}},
+      {{0.5f, -0.25f}, {1.0f, 0.0f}, {1.0f, 0.25f, 0.5f, 1.0f}},
+      {{0.0f, 0.75f}, {0.5f, 1.0f}, {0.1f, 0.9f, 0.3f, 1.0f}},
+  };
+  D3D11_BUFFER_DESC vbd{};
+  vbd.ByteWidth = sizeof(verts);
+  vbd.Usage = D3D11_USAGE_DEFAULT;
+  vbd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+  D3D11_SUBRESOURCE_DATA vinit{verts, 0, 0};
+  Com<ID3D11Buffer> vb;
+  CHECK_HR(T, c.device->CreateBuffer(&vbd, &vinit, &vb));
+
+  D3D11_BUFFER_DESC sobd{};
+  sobd.ByteWidth = 3 * so_stride;
+  sobd.Usage = D3D11_USAGE_DEFAULT;
+  sobd.BindFlags = D3D11_BIND_STREAM_OUTPUT;
+  Com<ID3D11Buffer> so_buf;
+  CHECK_HR(T, c.device->CreateBuffer(&sobd, nullptr, &so_buf));
+
+  D3D11_BUFFER_DESC stgbd{};
+  stgbd.ByteWidth = sobd.ByteWidth;
+  stgbd.Usage = D3D11_USAGE_STAGING;
+  stgbd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+  Com<ID3D11Buffer> so_stg;
+  CHECK_HR(T, c.device->CreateBuffer(&stgbd, nullptr, &so_stg));
+
+  D3D11_RASTERIZER_DESC rs_desc{};
+  rs_desc.FillMode = D3D11_FILL_SOLID;
+  rs_desc.CullMode = D3D11_CULL_NONE;
+  rs_desc.DepthClipEnable = TRUE;
+  rs_desc.ScissorEnable = TRUE;
+  Com<ID3D11RasterizerState> rs_scissor;
+  CHECK_HR(T, c.device->CreateRasterizerState(&rs_desc, &rs_scissor));
+
+  auto readback_so = [&]() -> std::vector<float> {
+    c.ctx->CopyResource(so_stg, so_buf);
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    std::vector<float> out;
+    if (SUCCEEDED(c.ctx->Map(so_stg, 0, D3D11_MAP_READ, 0, &mapped)) && mapped.pData) {
+      out.resize(3 * 8);
+      memcpy(out.data(), mapped.pData, out.size() * sizeof(float));
+      c.ctx->Unmap(so_stg, 0);
+    }
+    return out;
+  };
+
+  auto check_so_vertices = [&](const char *label, const std::vector<float> &out) {
+    CHECK(T, out.size() == 24, return);
+    bool ok = fabsf(out[0] - (-0.5f)) < 1e-4f && fabsf(out[1] - (-0.25f)) < 1e-4f &&
+              fabsf(out[4] - 0.25f) < 1e-4f && fabsf(out[5] - 0.5f) < 1e-4f &&
+              fabsf(out[8] - 0.5f) < 1e-4f && fabsf(out[16] - 0.0f) < 1e-4f &&
+              fabsf(out[17] - 0.75f) < 1e-4f && fabsf(out[21] - 0.9f) < 1e-4f;
+    CHECK(
+        T, ok,
+        emit(
+            "  [%s] got v0=(%.3f,%.3f c=%.3f,%.3f) v1=(%.3f) v2=(%.3f,%.3f c=%.3f)", label, out[0], out[1], out[4],
+            out[5], out[8], out[16], out[17], out[21]
+        )
+    );
+  };
+
+  /* 1. Exact 3DMark Vantage GT1 pattern: attachmentless SO-only + 1280x1024
+   *    viewport with ScissorEnable=FALSE (default RS) and ScissorEnable=TRUE
+   *    with oversized, fully out-of-bounds, negative, inverted, and partial
+   *    multi-viewport scissor rect arrays. */
+  {
+    c.ctx->ClearState();
+    UINT stride = sizeof(Vertex), offset = 0, so_offset = 0;
+    ID3D11Buffer *vbs[] = {vb};
+    ID3D11Buffer *sos[] = {so_buf};
+    c.ctx->IASetInputLayout(il);
+    c.ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    c.ctx->IASetVertexBuffers(0, 1, vbs, &stride, &offset);
+    c.ctx->VSSetShader(vs, nullptr, 0);
+    c.ctx->GSSetShader(gs_so, nullptr, 0);
+    c.ctx->PSSetShader(nullptr, nullptr, 0);
+    c.ctx->OMSetRenderTargets(0, nullptr, nullptr);
+    c.ctx->SOSetTargets(1, sos, &so_offset);
+
+    D3D11_VIEWPORT vp1280 = {0.0f, 0.0f, 1280.0f, 1024.0f, 0.0f, 1.0f};
+    c.ctx->RSSetViewports(1, &vp1280);
+
+    /* 1a. Default RS (ScissorEnable=FALSE) — exact Vantage GT1 crash */
+    c.ctx->Draw(3, 0);
+
+    /* 1b. ScissorEnable=TRUE + oversized rect */
+    c.ctx->RSSetState(rs_scissor);
+    D3D11_RECT r_big = {0, 0, 1280, 1024};
+    c.ctx->RSSetScissorRects(1, &r_big);
+    c.ctx->Draw(3, 0);
+
+    /* 1c. ScissorEnable=TRUE + completely out-of-bounds rect */
+    D3D11_RECT r_oob = {100, 100, 500, 500};
+    c.ctx->RSSetScissorRects(1, &r_oob);
+    c.ctx->Draw(3, 0);
+
+    /* 1d. ScissorEnable=TRUE + negative-to-oversized rect */
+    D3D11_RECT r_neg = {-10, -20, 2000, 2000};
+    c.ctx->RSSetScissorRects(1, &r_neg);
+    c.ctx->Draw(3, 0);
+
+    /* 1e. ScissorEnable=TRUE + inverted rect */
+    D3D11_RECT r_inv = {50, 50, 10, 10};
+    c.ctx->RSSetScissorRects(1, &r_inv);
+    c.ctx->Draw(3, 0);
+
+    /* 1f. Multi-viewport (2 viewports, 1 scissor rect) */
+    D3D11_VIEWPORT vps2[2] = {vp1280, {0.0f, 0.0f, 640.0f, 480.0f, 0.0f, 1.0f}};
+    c.ctx->RSSetViewports(2, vps2);
+    c.ctx->RSSetScissorRects(1, &r_big);
+    c.ctx->Draw(3, 0);
+
+    /* 1g. Zero viewports bound on SO-only pass */
+    c.ctx->RSSetViewports(0, nullptr);
+    c.ctx->RSSetScissorRects(0, nullptr);
+    c.ctx->Draw(3, 0);
+
+    /* 1h. DrawInstanced + DrawInstancedIndirect + DrawIndexed on SO-only TRIANGLELIST */
+    c.ctx->RSSetViewports(1, &vp1280);
+    c.ctx->RSSetState(nullptr);
+    c.ctx->DrawInstanced(3, 1, 0, 0);
+
+    const UINT indirect_args[4] = {3, 1, 0, 0};
+    D3D11_BUFFER_DESC iabd{};
+    iabd.ByteWidth = sizeof(indirect_args);
+    iabd.Usage = D3D11_USAGE_DEFAULT;
+    iabd.MiscFlags = D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS;
+    D3D11_SUBRESOURCE_DATA iainit{indirect_args, 0, 0};
+    Com<ID3D11Buffer> indirect_buf;
+    CHECK_HR(T, c.device->CreateBuffer(&iabd, &iainit, &indirect_buf));
+    c.ctx->DrawInstancedIndirect(indirect_buf, 0);
+
+    const uint16_t indices[3] = {0, 1, 2};
+    D3D11_BUFFER_DESC ibd{};
+    ibd.ByteWidth = sizeof(indices);
+    ibd.Usage = D3D11_USAGE_DEFAULT;
+    ibd.BindFlags = D3D11_BIND_INDEX_BUFFER;
+    D3D11_SUBRESOURCE_DATA iinit{indices, 0, 0};
+    Com<ID3D11Buffer> ib;
+    CHECK_HR(T, c.device->CreateBuffer(&ibd, &iinit, &ib));
+    c.ctx->IASetIndexBuffer(ib, DXGI_FORMAT_R16_UINT, 0);
+    c.ctx->DrawIndexed(3, 0, 0);
+
+    /* Unbind SO before copy/readback */
+    ID3D11Buffer *null_so[1] = {nullptr};
+    c.ctx->SOSetTargets(1, null_so, &so_offset);
+    c.ctx->Flush();
+    check_so_vertices("so_only_immediate", readback_so());
+  }
+
+  /* 2. Attachmentless UAV-only pass:
+   *    - mid-pass RSSetViewports resize (64x64 -> 256x256)
+   *    - UAV-only (256x256) <-> SO-only (1x1) transitions in the SAME command
+   *      buffer without Flush() (tests pass invalidation + isEncoderSignatureMatched)
+   *    - NumViewports == 0 and empty/negative viewports (must not assert/crash) */
+  {
+    D3D11_BUFFER_DESC ubd{};
+    ubd.ByteWidth = 64;
+    ubd.Usage = D3D11_USAGE_DEFAULT;
+    ubd.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
+    ubd.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS;
+    Com<ID3D11Buffer> uav_buf;
+    CHECK_HR(T, c.device->CreateBuffer(&ubd, nullptr, &uav_buf));
+
+    D3D11_UNORDERED_ACCESS_VIEW_DESC udesc{};
+    udesc.Format = DXGI_FORMAT_R32_TYPELESS;
+    udesc.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+    udesc.Buffer.FirstElement = 0;
+    udesc.Buffer.NumElements = 16;
+    udesc.Buffer.Flags = D3D11_BUFFER_UAV_FLAG_RAW;
+    Com<ID3D11UnorderedAccessView> uav;
+    CHECK_HR(T, c.device->CreateUnorderedAccessView(uav_buf, &udesc, &uav));
+
+    c.ctx->ClearState();
+    UINT stride = sizeof(Vertex), offset = 0, so_offset = 0;
+    ID3D11Buffer *vbs[] = {vb};
+    ID3D11Buffer *sos[] = {so_buf};
+    ID3D11UnorderedAccessView *uavs[] = {uav};
+    ID3D11UnorderedAccessView *null_uavs[] = {nullptr};
+    c.ctx->IASetInputLayout(il);
+    c.ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    c.ctx->IASetVertexBuffers(0, 1, vbs, &stride, &offset);
+    c.ctx->VSSetShader(vs, nullptr, 0);
+    c.ctx->PSSetShader(ps, nullptr, 0);
+
+    /* 2a. UAV-only 64x64 -> resize to 256x256 in same command buffer */
+    c.ctx->OMSetRenderTargetsAndUnorderedAccessViews(0, nullptr, nullptr, 0, 1, uavs, nullptr);
+    D3D11_VIEWPORT vp64 = {0.0f, 0.0f, 64.0f, 64.0f, 0.0f, 1.0f};
+    D3D11_VIEWPORT vp256 = {0.0f, 0.0f, 256.0f, 256.0f, 0.0f, 1.0f};
+    c.ctx->RSSetViewports(1, &vp64);
+    c.ctx->Draw(3, 0);
+    c.ctx->RSSetViewports(1, &vp256);
+    c.ctx->Draw(3, 0);
+
+    /* 2b. Transition UAV-only (256x256) -> SO-only (1x1) with KEEP_RTVs in same command buffer */
+    c.ctx->OMSetRenderTargetsAndUnorderedAccessViews(
+        D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL, nullptr, nullptr, 0, 1, null_uavs, nullptr
+    );
+    c.ctx->GSSetShader(gs_so, nullptr, 0);
+    c.ctx->PSSetShader(nullptr, nullptr, 0);
+    c.ctx->SOSetTargets(1, sos, &so_offset);
+    D3D11_VIEWPORT vp1280 = {0.0f, 0.0f, 1280.0f, 1024.0f, 0.0f, 1.0f};
+    c.ctx->RSSetViewports(1, &vp1280);
+    c.ctx->Draw(3, 0);
+
+    /* 2c. Reverse transition SO-only (1x1) -> UAV-only (256x256) in same command buffer */
+    ID3D11Buffer *null_so[1] = {nullptr};
+    c.ctx->SOSetTargets(1, null_so, &so_offset);
+    c.ctx->GSSetShader(nullptr, nullptr, 0);
+    c.ctx->PSSetShader(ps, nullptr, 0);
+    c.ctx->OMSetRenderTargetsAndUnorderedAccessViews(
+        D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL, nullptr, nullptr, 0, 1, uavs, nullptr
+    );
+    c.ctx->RSSetViewports(1, &vp256);
+    c.ctx->Draw(3, 0);
+
+    /* 2d. UAV-only with 0 viewports and empty/negative viewports (must cleanly skip, no assert) */
+    c.ctx->RSSetViewports(0, nullptr);
+    c.ctx->Draw(3, 0);
+    D3D11_VIEWPORT vp_zero = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f};
+    c.ctx->RSSetViewports(1, &vp_zero);
+    c.ctx->Draw(3, 0);
+    D3D11_VIEWPORT vp_neg = {0.0f, 0.0f, -16.0f, -16.0f, 0.0f, 1.0f};
+    c.ctx->RSSetViewports(1, &vp_neg);
+    c.ctx->Draw(3, 0);
+
+    c.ctx->ClearState();
+    c.ctx->Flush();
+    g_passes++;
+    emit("[PASS] %s: uav_only_and_so_only_transitions_no_metal_abort", T);
+  }
+
+  /* 3. Normal 16x16 RTV draw with scissor clamping edge cases (out-of-bounds,
+   *    negative-to-oversized, inverted, and NumViewports 1->2 while scissor enabled) */
+  {
+    const UINT W = 16, H = 16;
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = W;
+    td.Height = H;
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_RENDER_TARGET;
+    Com<ID3D11Texture2D> rt;
+    Com<ID3D11RenderTargetView> rtv;
+    CHECK_HR(T, c.device->CreateTexture2D(&td, nullptr, &rt));
+    CHECK_HR(T, c.device->CreateRenderTargetView(rt, nullptr, &rtv));
+
+    D3D11_BUFFER_DESC qbd{};
+    qbd.ByteWidth = sizeof(kQuadFull);
+    qbd.Usage = D3D11_USAGE_DEFAULT;
+    qbd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+    D3D11_SUBRESOURCE_DATA qinit{kQuadFull, 0, 0};
+    Com<ID3D11Buffer> qvb;
+    CHECK_HR(T, c.device->CreateBuffer(&qbd, &qinit, &qvb));
+
+    const float clear_black[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    UINT stride = sizeof(Vertex), offset = 0;
+    ID3D11Buffer *qvbs[] = {qvb};
+    ID3D11RenderTargetView *rtvs[] = {rtv};
+    D3D11_VIEWPORT vp16 = {0.0f, 0.0f, (float)W, (float)H, 0.0f, 1.0f};
+
+    /* 3a. Completely out-of-bounds scissor {100,100,200,200}: must clip all pixels */
+    c.ctx->ClearState();
+    c.ctx->ClearRenderTargetView(rtv, clear_black);
+    c.ctx->IASetInputLayout(il);
+    c.ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    c.ctx->IASetVertexBuffers(0, 1, qvbs, &stride, &offset);
+    c.ctx->VSSetShader(vs, nullptr, 0);
+    c.ctx->PSSetShader(ps, nullptr, 0);
+    c.ctx->OMSetRenderTargets(1, rtvs, nullptr);
+    c.ctx->RSSetViewports(1, &vp16);
+    c.ctx->RSSetState(rs_scissor);
+    D3D11_RECT r_oob = {100, 100, 200, 200};
+    c.ctx->RSSetScissorRects(1, &r_oob);
+    c.ctx->Draw(6, 0);
+    /* Inverted scissor {10,10,5,5}: must also clip all pixels */
+    D3D11_RECT r_inv = {10, 10, 5, 5};
+    c.ctx->RSSetScissorRects(1, &r_inv);
+    c.ctx->Draw(6, 0);
+    c.ctx->ClearState();
+    auto img_clipped = readback_tex2d(c, rt, 0, 4);
+    CHECK(T, img_clipped.size() == W * H * 4 && px_eq(img_clipped, W, 8, 8, 0, 0, 0, 255, 0));
+
+    /* 3b. Negative-to-oversized scissor {-10,-10,50,50} + NumViewports 1->2 while ScissorEnable=TRUE */
+    c.ctx->ClearState();
+    c.ctx->ClearRenderTargetView(rtv, clear_black);
+    c.ctx->IASetInputLayout(il);
+    c.ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    c.ctx->IASetVertexBuffers(0, 1, qvbs, &stride, &offset);
+    c.ctx->VSSetShader(vs, nullptr, 0);
+    c.ctx->PSSetShader(ps, nullptr, 0);
+    c.ctx->OMSetRenderTargets(1, rtvs, nullptr);
+    c.ctx->RSSetViewports(1, &vp16);
+    c.ctx->RSSetState(rs_scissor);
+    D3D11_RECT r_neg_big[2] = {{-10, -10, 50, 50}, {0, 0, 8, 8}};
+    c.ctx->RSSetScissorRects(2, r_neg_big);
+    c.ctx->Draw(6, 0);
+    D3D11_VIEWPORT vps2[2] = {vp16, vp16};
+    c.ctx->RSSetViewports(2, vps2);
+    c.ctx->Draw(6, 0);
+    c.ctx->ClearState();
+    auto img_drawn = readback_tex2d(c, rt, 0, 4);
+    CHECK(T, img_drawn.size() == W * H * 4 && px_eq(img_drawn, W, 8, 8, 255, 255, 255, 255, 1));
+  }
+
+  /* 4. Deferred context SO-only 1280x1024 draw replayed TWICE */
+  {
+    Com<ID3D11DeviceContext> def;
+    CHECK_HR(T, c.device->CreateDeferredContext(0, &def));
+
+    UINT stride = sizeof(Vertex), offset = 0, so_offset = 0;
+    ID3D11Buffer *vbs[] = {vb};
+    ID3D11Buffer *sos[] = {so_buf};
+    D3D11_VIEWPORT vp1280 = {0.0f, 0.0f, 1280.0f, 1024.0f, 0.0f, 1.0f};
+    D3D11_RECT r_oob = {100, 100, 500, 500};
+
+    def->IASetInputLayout(il);
+    def->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    def->IASetVertexBuffers(0, 1, vbs, &stride, &offset);
+    def->VSSetShader(vs, nullptr, 0);
+    def->GSSetShader(gs_so, nullptr, 0);
+    def->PSSetShader(nullptr, nullptr, 0);
+    def->OMSetRenderTargets(0, nullptr, nullptr);
+    def->SOSetTargets(1, sos, &so_offset);
+    def->RSSetViewports(1, &vp1280);
+    def->Draw(3, 0);
+    def->RSSetState(rs_scissor);
+    def->RSSetScissorRects(1, &r_oob);
+    def->Draw(3, 0);
+
+    Com<ID3D11CommandList> cl;
+    CHECK_HR(T, def->FinishCommandList(FALSE, &cl));
+
+    c.ctx->ClearState();
+    c.ctx->ExecuteCommandList(cl, FALSE);
+    c.ctx->Flush();
+    c.ctx->ExecuteCommandList(cl, FALSE);
+    c.ctx->Flush();
+    check_so_vertices("so_only_deferred_replay", readback_so());
+    c.ctx->ClearState();
+    c.ctx->Flush();
+  }
+}
+
 int
 main(int argc, char **argv) {
   g_out = stdout;
@@ -2232,6 +3975,8 @@ main(int argc, char **argv) {
   test_generate_mips_validation(c);
   test_clear_uav_non_typeless(c);
   test_clear_buffer_uav_formats(c);
+  test_resource_view_bounds_validation(c);
+  test_attachmentless_scissor_clamping(c);
 
   emit("[SUMMARY] passed=%d failed=%d", g_passes, g_fails);
   if (g_out != stdout)

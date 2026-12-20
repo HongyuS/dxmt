@@ -68,6 +68,11 @@ public:
   STDMETHODCALLTYPE
   CreateShaderResourceView(const D3D11_SHADER_RESOURCE_VIEW_DESC1 *pDesc,
                            ID3D11ShaderResourceView1 **ppView) override {
+    if (!(this->desc.BindFlags & D3D11_BIND_SHADER_RESOURCE)) {
+      WARN("DynamicTexture: CreateShaderResourceView on texture without D3D11_BIND_SHADER_RESOURCE (BindFlags=",
+           this->desc.BindFlags, ")");
+      return E_INVALIDARG;
+    }
     D3D11_SHADER_RESOURCE_VIEW_DESC1 finalDesc;
     if (FAILED(ExtractEntireResourceViewDescription(&this->desc, pDesc,
                                                     &finalDesc))) {
@@ -81,11 +86,13 @@ public:
     } else {
       arraySize = this->desc.ArraySize;
     }
-    if (FAILED(InitializeAndNormalizeViewDescriptor(
-            this->m_parent, this->desc.MipLevels, arraySize, this->texture_.ptr(), finalDesc, descriptor
-        ))) {
-      ERR("DynamicTexture: Failed to create texture SRV");
-      return E_FAIL;
+    HRESULT hr = InitializeAndNormalizeViewDescriptor(
+        this->m_parent, tag_texture::dimension, this->desc.Format, this->desc.MiscFlags, this->desc.MipLevels,
+        arraySize, this->texture_.ptr(), finalDesc, descriptor
+    );
+    if (FAILED(hr)) {
+      WARN("DynamicTexture: Failed to create texture SRV (hr=0x", std::hex, uint32_t(hr), std::dec, ")");
+      return hr;
     }
     if (!ppView) {
       return S_FALSE;

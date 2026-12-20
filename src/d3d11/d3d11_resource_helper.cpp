@@ -12,14 +12,17 @@ HRESULT ExtractEntireResourceViewDescription<D3D11_BUFFER_DESC,
                                              D3D11_SHADER_RESOURCE_VIEW_DESC1>(
     const D3D11_BUFFER_DESC *pResourceDesc,
     D3D11_SHADER_RESOURCE_VIEW_DESC1 *pViewDescOut) {
+  *pViewDescOut = {};
   if (pResourceDesc->MiscFlags & D3D11_RESOURCE_MISC_BUFFER_STRUCTURED) {
+    if (pResourceDesc->StructureByteStride == 0)
+      return E_INVALIDARG;
     pViewDescOut->Format = DXGI_FORMAT_UNKNOWN;
     pViewDescOut->ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
     pViewDescOut->Buffer.FirstElement = 0;
     pViewDescOut->Buffer.NumElements =
         pResourceDesc->ByteWidth / pResourceDesc->StructureByteStride;
   } else {
-    return E_FAIL;
+    return E_INVALIDARG;
   }
   return S_OK;
 }
@@ -29,7 +32,10 @@ HRESULT ExtractEntireResourceViewDescription<D3D11_BUFFER_DESC,
                                              D3D11_UNORDERED_ACCESS_VIEW_DESC1>(
     const D3D11_BUFFER_DESC *pResourceDesc,
     D3D11_UNORDERED_ACCESS_VIEW_DESC1 *pViewDescOut) {
+  *pViewDescOut = {};
   if (pResourceDesc->MiscFlags & D3D11_RESOURCE_MISC_BUFFER_STRUCTURED) {
+    if (pResourceDesc->StructureByteStride == 0)
+      return E_INVALIDARG;
     pViewDescOut->Format = DXGI_FORMAT_UNKNOWN;
     pViewDescOut->ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
     pViewDescOut->Buffer.FirstElement = 0;
@@ -37,7 +43,7 @@ HRESULT ExtractEntireResourceViewDescription<D3D11_BUFFER_DESC,
         pResourceDesc->ByteWidth / pResourceDesc->StructureByteStride;
     pViewDescOut->Buffer.Flags = 0;
   } else {
-    return E_FAIL;
+    return E_INVALIDARG;
   }
   return S_OK;
 }
@@ -47,6 +53,7 @@ HRESULT ExtractEntireResourceViewDescription<D3D11_TEXTURE1D_DESC,
                                              D3D11_SHADER_RESOURCE_VIEW_DESC1>(
     const D3D11_TEXTURE1D_DESC *pResourceDesc,
     D3D11_SHADER_RESOURCE_VIEW_DESC1 *pViewDescOut) {
+  *pViewDescOut = {};
   pViewDescOut->Format = pResourceDesc->Format;
 
   if (pResourceDesc->ArraySize == 1) {
@@ -68,6 +75,7 @@ HRESULT ExtractEntireResourceViewDescription<D3D11_TEXTURE1D_DESC,
                                              D3D11_UNORDERED_ACCESS_VIEW_DESC1>(
     const D3D11_TEXTURE1D_DESC *pResourceDesc,
     D3D11_UNORDERED_ACCESS_VIEW_DESC1 *pViewDescOut) {
+  *pViewDescOut = {};
   pViewDescOut->Format = pResourceDesc->Format;
 
   if (pResourceDesc->ArraySize == 1) {
@@ -87,6 +95,7 @@ HRESULT ExtractEntireResourceViewDescription<D3D11_TEXTURE1D_DESC,
                                              D3D11_RENDER_TARGET_VIEW_DESC1>(
     const D3D11_TEXTURE1D_DESC *pResourceDesc,
     D3D11_RENDER_TARGET_VIEW_DESC1 *pViewDescOut) {
+  *pViewDescOut = {};
   pViewDescOut->Format = pResourceDesc->Format;
   if (pResourceDesc->ArraySize == 1) {
     pViewDescOut->ViewDimension = D3D11_RTV_DIMENSION_TEXTURE1D;
@@ -105,6 +114,7 @@ HRESULT ExtractEntireResourceViewDescription<D3D11_TEXTURE1D_DESC,
                                              D3D11_DEPTH_STENCIL_VIEW_DESC>(
     const D3D11_TEXTURE1D_DESC *pResourceDesc,
     D3D11_DEPTH_STENCIL_VIEW_DESC *pViewDescOut) {
+  *pViewDescOut = {};
   pViewDescOut->Format = pResourceDesc->Format;
 
   if (pResourceDesc->ArraySize == 1) {
@@ -124,6 +134,7 @@ HRESULT ExtractEntireResourceViewDescription<D3D11_TEXTURE2D_DESC1,
                                              D3D11_SHADER_RESOURCE_VIEW_DESC1>(
     const D3D11_TEXTURE2D_DESC1 *pResourceDesc,
     D3D11_SHADER_RESOURCE_VIEW_DESC1 *pViewDescOut) {
+  *pViewDescOut = {};
   pViewDescOut->Format = pResourceDesc->Format;
 
   if (pResourceDesc->SampleDesc.Count == 1) {
@@ -170,6 +181,7 @@ HRESULT ExtractEntireResourceViewDescription<D3D11_TEXTURE2D_DESC1,
                                              D3D11_UNORDERED_ACCESS_VIEW_DESC1>(
     const D3D11_TEXTURE2D_DESC1 *pResourceDesc,
     D3D11_UNORDERED_ACCESS_VIEW_DESC1 *pViewDescOut) {
+  *pViewDescOut = {};
   pViewDescOut->Format = pResourceDesc->Format;
 
   if (pResourceDesc->SampleDesc.Count == 1) {
@@ -185,8 +197,8 @@ HRESULT ExtractEntireResourceViewDescription<D3D11_TEXTURE2D_DESC1,
       pViewDescOut->Texture2DArray.PlaneSlice = 0;
     }
   } else {
-    ERR("Invalid to create DSV from muiltisampled texture");
-    return E_FAIL;
+    WARN("Invalid to create UAV from multisampled texture");
+    return E_INVALIDARG;
   }
   return S_OK;
 }
@@ -196,6 +208,7 @@ HRESULT ExtractEntireResourceViewDescription<D3D11_TEXTURE2D_DESC1,
                                              D3D11_DEPTH_STENCIL_VIEW_DESC>(
     const D3D11_TEXTURE2D_DESC1 *pResourceDesc,
     D3D11_DEPTH_STENCIL_VIEW_DESC *pViewDescOut) {
+  *pViewDescOut = {};
   pViewDescOut->Format = pResourceDesc->Format;
   if (pResourceDesc->SampleDesc.Count == 1) {
     if (pResourceDesc->ArraySize == 1) {
@@ -224,6 +237,7 @@ HRESULT ExtractEntireResourceViewDescription<D3D11_TEXTURE2D_DESC1,
                                              D3D11_RENDER_TARGET_VIEW_DESC1>(
     const D3D11_TEXTURE2D_DESC1 *pResourceDesc,
     D3D11_RENDER_TARGET_VIEW_DESC1 *pViewDescOut) {
+  *pViewDescOut = {};
   pViewDescOut->Format = pResourceDesc->Format;
   if (pResourceDesc->SampleDesc.Count == 1) {
     if (pResourceDesc->ArraySize == 1) {
@@ -254,6 +268,7 @@ HRESULT ExtractEntireResourceViewDescription<D3D11_TEXTURE3D_DESC1,
                                              D3D11_SHADER_RESOURCE_VIEW_DESC1>(
     const D3D11_TEXTURE3D_DESC1 *pResourceDesc,
     D3D11_SHADER_RESOURCE_VIEW_DESC1 *pViewDescOut) {
+  *pViewDescOut = {};
   pViewDescOut->Format = pResourceDesc->Format;
 
   pViewDescOut->ViewDimension = D3D11_SRV_DIMENSION_TEXTURE3D;
@@ -267,6 +282,7 @@ HRESULT ExtractEntireResourceViewDescription<D3D11_TEXTURE3D_DESC1,
                                              D3D11_UNORDERED_ACCESS_VIEW_DESC1>(
     const D3D11_TEXTURE3D_DESC1 *pResourceDesc,
     D3D11_UNORDERED_ACCESS_VIEW_DESC1 *pViewDescOut) {
+  *pViewDescOut = {};
   pViewDescOut->Format = pResourceDesc->Format;
   pViewDescOut->ViewDimension = D3D11_UAV_DIMENSION_TEXTURE3D;
   pViewDescOut->Texture3D.MipSlice = 0;
@@ -280,8 +296,9 @@ HRESULT ExtractEntireResourceViewDescription<D3D11_TEXTURE3D_DESC1,
                                              D3D11_DEPTH_STENCIL_VIEW_DESC>(
     const D3D11_TEXTURE3D_DESC1 *pResourceDesc,
     D3D11_DEPTH_STENCIL_VIEW_DESC *pViewDescOut) {
-  ERR("Invalid to create DSV from Texture3D");
-  return E_FAIL;
+  *pViewDescOut = {};
+  WARN("Invalid to create DSV from Texture3D");
+  return E_INVALIDARG;
 }
 
 template <>
@@ -289,6 +306,7 @@ HRESULT ExtractEntireResourceViewDescription<D3D11_TEXTURE3D_DESC1,
                                              D3D11_RENDER_TARGET_VIEW_DESC1>(
     const D3D11_TEXTURE3D_DESC1 *pResourceDesc,
     D3D11_RENDER_TARGET_VIEW_DESC1 *pViewDescOut) {
+  *pViewDescOut = {};
   pViewDescOut->Format = pResourceDesc->Format;
   pViewDescOut->ViewDimension = D3D11_RTV_DIMENSION_TEXTURE3D;
   pViewDescOut->Texture3D.MipSlice = 0;
@@ -403,8 +421,19 @@ CreateMTLTextureDescriptorInternal(
 
   pDescOut->options = options;
 
-  if (MipLevels == 0) {
-    pDescOut->mipmap_level_count = 32 - __builtin_clz(Width | Height);
+  const uint32_t max_mips = 32 - __builtin_clz(Width | Height | Depth);
+  if (SampleCount > 1) {
+    if (MipLevels > 1) {
+      WARN("CreateMTLTextureDescriptorInternal: multisampled texture MipLevels ", MipLevels, " > 1");
+      return E_INVALIDARG;
+    }
+    pDescOut->mipmap_level_count = 1;
+  } else if (MipLevels == 0) {
+    pDescOut->mipmap_level_count = max_mips;
+  } else if (MipLevels > max_mips) {
+    WARN("CreateMTLTextureDescriptorInternal: MipLevels ", MipLevels, " exceeds max ", max_mips,
+         " for ", Width, "x", Height, "x", Depth);
+    return E_INVALIDARG;
   } else {
     pDescOut->mipmap_level_count = MipLevels;
   }
@@ -427,8 +456,9 @@ CreateMTLTextureDescriptorInternal(
     break;
   case D3D11_RESOURCE_DIMENSION_TEXTURE2D:
     if (MiscFlags & D3D11_RESOURCE_MISC_TEXTURECUBE) {
-      if (ArraySize < 6) {
-        ERR("CreateMTLTextureDescriptorInternal: cube texture ArraySize ", ArraySize, " < 6");
+      if (ArraySize < 6 || Width != Height || SampleCount != 1) {
+        WARN("CreateMTLTextureDescriptorInternal: invalid cube texture (Width=", Width,
+             " Height=", Height, " ArraySize=", ArraySize, " SampleCount=", SampleCount, ")");
         return E_INVALIDARG;
       }
       // D3D11 allows MISC_TEXTURECUBE with any ArraySize >= 6 (not required to be
