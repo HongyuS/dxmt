@@ -91,6 +91,11 @@ public:
     return (bound.qword(0) & mask) != 0;
   }
 
+  constexpr uint64_t
+  bound_mask_qword(size_t index) const noexcept {
+    return bound.qword(index);
+  }
+
   constexpr uint32_t
   max_binding_64() const noexcept {
     uint64_t qword = dirty.qword(0);
@@ -136,12 +141,29 @@ public:
       }
     } else {
       bound.set(slot, true);
-      this->hazard.set(slot, hazard);
     }
+    this->hazard.set(slot, hazard);
     // new (storage.data() + slot) Element(std::forward<Element>(element));
     // std::construct_at(storage.data() + slot, std::forward<Element>(element));
     // idk why placement construction kills performance
     storage[slot] = std::forward<Element>(element);
+    dirty.set(slot, true);
+    replacement = true;
+    return storage[slot];
+  };
+
+  template <typename RawPtr>
+  inline Element &
+  bind_raw(size_t slot, RawPtr raw_ptr, bool &replacement, bool hazard = true) {
+    if (bound.get(slot)) {
+      if (storage[slot].RawPointer == raw_ptr) {
+        return storage[slot];
+      }
+    } else {
+      bound.set(slot, true);
+    }
+    this->hazard.set(slot, hazard);
+    storage[slot].RawPointer = raw_ptr;
     dirty.set(slot, true);
     replacement = true;
     return storage[slot];

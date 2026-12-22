@@ -148,12 +148,16 @@ struct D3D11ResourceCommon : ID3D11Resource {
 
   Rc<Buffer> buffer_{};
   Rc<Texture> texture_{};
+  DynamicBuffer *dynamic_buffer_{};
   uint32_t bind_flags_{};
   uint32_t misc_flags_{};
   Rc<KeyedMutex> keyed_mutex_{};
 
   const Rc<Buffer> &buffer() const {
     return buffer_;
+  }
+  DynamicBuffer *dynamicBufferPtr() const noexcept {
+    return dynamic_buffer_;
   }
   const Rc<Texture> &texture() const {
     return texture_;

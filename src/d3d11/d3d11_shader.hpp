@@ -33,16 +33,27 @@ public:
   NullD3D10Shader(IUnknown *discard) {}
 };
 
-template <typename Interface, typename D3D10Interface = NullD3D10Shader>
-class TShaderBase : public MTLD3D11DeviceChild<Interface, IMTLD3D11Shader> {
-private:
+template <typename Interface>
+class TShaderCommon : public MTLD3D11DeviceChild<Interface, IMTLD3D11Shader> {
+protected:
   ManagedShader shader;
+
+public:
+  TShaderCommon(MTLD3D11Device *device, ManagedShader shader)
+      : MTLD3D11DeviceChild<Interface, IMTLD3D11Shader>(device),
+        shader(shader) {}
+
+  ManagedShader GetManagedShader() override { return shader; }
+};
+
+template <typename Interface, typename D3D10Interface = NullD3D10Shader>
+class TShaderBase : public TShaderCommon<Interface> {
+private:
   D3D10Interface d3d10;
 
 public:
   TShaderBase(MTLD3D11Device *device, ManagedShader shader)
-      : MTLD3D11DeviceChild<Interface, IMTLD3D11Shader>(device),
-        shader(shader),
+      : TShaderCommon<Interface>(device, shader),
         d3d10(static_cast<Interface *>(this)) {}
 
   ~TShaderBase() {}
@@ -82,8 +93,6 @@ public:
 
     return E_NOINTERFACE;
   }
-
-  ManagedShader GetManagedShader() { return shader; }
 };
 
 struct ShaderVariantVertex {

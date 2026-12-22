@@ -154,6 +154,10 @@ namespace dxmt {
 class D3D11SamplerState : public ID3D11SamplerState {
 public:
   virtual Rc<Sampler> sampler() = 0;
+  const Rc<Sampler> &samplerRef() const noexcept { return sampler_; }
+
+protected:
+  Rc<Sampler> sampler_;
 };
 
 template <typename DESC, typename Object> class StateObjectCache {

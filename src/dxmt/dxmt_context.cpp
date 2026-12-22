@@ -100,29 +100,29 @@ ArgumentEncodingContext::encodeVertexBuffers(uint32_t slot_mask, uint64_t offset
     uint32_t stride;
     uint32_t length;
   };
-  uint32_t max_slot = 32 - __builtin_clz(slot_mask);
-
   VERTEX_BUFFER_ENTRY *entries = getMappedArgumentBuffer<VERTEX_BUFFER_ENTRY>(offset);
 
-  for (unsigned slot = 0, index = 0; slot < max_slot; slot++) {
-    if (!(slot_mask & (1 << slot)))
-      continue;
+  unsigned index = 0;
+  uint32_t mask = slot_mask;
+  while (mask) {
+    unsigned slot = __builtin_ctz(mask);
+    mask &= mask - 1;
     auto &state = vbuf_[slot];
-    auto &buffer = state.buffer;
-    if (!buffer.ptr()) {
+    auto *buffer = state.buffer;
+    if (unlikely(!buffer)) {
       entries[index].buffer_handle = 0;
       entries[index].stride = 0;
       entries[index++].length = 0;
       continue;
     }
     auto valid_length = buffer->length() > state.offset ? buffer->length() - state.offset : 0;
-    auto [buffer_alloc, buffer_offset] =
-        access<PipelineStage::Vertex>(buffer, state.offset, valid_length, ResourceAccess::Read);
-    entries[index].buffer_handle = buffer_alloc->gpuAddress() + buffer_offset + state.offset;
+    auto *buffer_alloc = buffer->current();
+    trackBuffer<PipelineStage::Vertex>(buffer_alloc, ResourceAccess::Read);
+    entries[index].buffer_handle = buffer_alloc->gpuAddress() + buffer_alloc->currentSuballocationOffset() + state.offset;
     entries[index].stride = state.stride;
     entries[index++].length = valid_length;
     // FIXME: did we intended to use the whole buffer?
-    makeResident<PipelineStage::Vertex, kind>(buffer.ptr());
+    makeResident<PipelineStage::Vertex, kind>(buffer);
   };
   {
     auto &cmd = encodeRenderCommand<wmtcmd_render_setbufferoffset>();
@@ -255,16 +255,17 @@ ArgumentEncodingContext::encodeConstantBuffers(const MTL_SHADER_REFLECTION *refl
     switch (arg.Type) {
     case SM50BindingType::ConstantBuffer: {
       auto &cbuf = cbuf_[slot];
-      if (!cbuf.buffer.ptr()) {
+      auto *argbuf = cbuf.buffer;
+      if (!argbuf) {
         encoded_buffer[arg.StructurePtrOffset] = dummy_cbuffer_info_.gpu_address;
         makeResident<stage, kind>(dummy_cbuffer_, GetResidencyMask<kind>(stage, true, false));
         continue;
       }
-      auto argbuf = cbuf.buffer;
-      auto valid_length = argbuf->length() > cbuf.offset ? argbuf->length() - cbuf.offset : 0;
-      auto [argbuf_alloc, argbuf_offset] = access<stage>(argbuf, cbuf.offset, valid_length, ResourceAccess::Read);
-      encoded_buffer[arg.StructurePtrOffset] = argbuf_alloc->gpuAddress() + argbuf_offset + cbuf.offset;
-      makeResident<stage, kind>(argbuf.ptr());
+      auto *argbuf_alloc = argbuf->current();
+      trackBuffer<stage>(argbuf_alloc, ResourceAccess::Read);
+      encoded_buffer[arg.StructurePtrOffset] =
+          argbuf_alloc->gpuAddress() + argbuf_alloc->currentSuballocationOffset() + cbuf.offset;
+      makeResident<stage, kind>(argbuf);
       break;
     }
     default:
@@ -374,24 +375,24 @@ ArgumentEncodingContext::encodeShaderResources(
       auto &srv = resview_[slot];
 
       if (arg.Flags & MTL_SM50_SHADER_ARGUMENT_BUFFER) {
-        if (srv.buffer.ptr()) {
+        if (srv.buffer) {
           auto [srv_alloc, offset] = access<stage>(srv.buffer, srv.slice.byteOffset, srv.slice.byteLength, ResourceAccess::Read);
           encoded_buffer[arg.StructurePtrOffset] = srv_alloc->gpuAddress() + offset + srv.slice.byteOffset;
           encoded_buffer[arg.StructurePtrOffset + 1] = srv.slice.byteLength;
-          makeResident<stage, kind>(srv.buffer.ptr());
+          makeResident<stage, kind>(srv.buffer);
         } else {
           encoded_buffer[arg.StructurePtrOffset] = 0;
           encoded_buffer[arg.StructurePtrOffset + 1] = 0;
         }
       } else if (arg.Flags & MTL_SM50_SHADER_ARGUMENT_TEXTURE) {
-        if (srv.buffer.ptr()) {
+        if (srv.buffer) {
           assert(arg.Flags & MTL_SM50_SHADER_ARGUMENT_TBUFFER_OFFSET);
           auto [view, offset] = access<stage>(srv.buffer, srv.viewId, ResourceAccess::Read);
           encoded_buffer[arg.StructurePtrOffset] = view.gpu_resource_id;
           encoded_buffer[arg.StructurePtrOffset + 1] =
               ((uint64_t)srv.slice.elementCount << 32) | (uint64_t)(srv.slice.firstElement + offset);
-          makeResident<stage, kind>(srv.buffer.ptr(), srv.viewId);
-        } else if (srv.texture.ptr()) {
+          makeResident<stage, kind>(srv.buffer, srv.viewId);
+        } else if (srv.texture) {
           assert(arg.Flags & MTL_SM50_SHADER_ARGUMENT_TEXTURE_MINLOD_CLAMP);
           auto viewIdChecked = srv.texture->checkViewUseArray(srv.viewId, arg.Flags & MTL_SM50_SHADER_ARGUMENT_TEXTURE_ARRAY);
           auto *alloc = srv.texture->current();
@@ -402,7 +403,7 @@ ArgumentEncodingContext::encodeShaderResources(
           encoded_buffer[arg.StructurePtrOffset] =
               access<stage>(srv.texture, viewIdChecked, ResourceAccess::Read).gpuResourceID;
           encoded_buffer[arg.StructurePtrOffset + 1] = TextureMetadata(srv.texture->arrayLength(viewIdChecked), 0);
-          makeResident<stage, kind>(srv.texture.ptr(), viewIdChecked);
+          makeResident<stage, kind>(srv.texture, viewIdChecked);
         } else {
           encoded_buffer[arg.StructurePtrOffset] = 0;
           encoded_buffer[arg.StructurePtrOffset + 1] = 0;
@@ -907,7 +908,7 @@ ArgumentEncodingContext::endVisibilityResultQuery(Rc<VisibilityResultQuery> &&qu
   active_visibility_query_count_--;
 }
 void
-ArgumentEncodingContext::bumpVisibilityResultOffset() {
+ArgumentEncodingContext::bumpVisibilityResultOffsetSlow() {
   auto render_encoder = currentRenderEncoder();
   render_encoder->use_visibility_result = render_encoder->use_visibility_result || bool(active_visibility_query_count_);
 
@@ -950,7 +951,7 @@ ArgumentEncodingContext::sampleTimestamp(Rc<TimestampQuery> &&query) {
 }
 
 void
-ArgumentEncodingContext::resolveComputePassBarrier() {
+ArgumentEncodingContext::resolveComputePassBarrierSlow() {
   assert(encoder_current);
   assert(encoder_current->type == EncoderType::Compute);
   auto &barrier_state = encoder_current->barrier_state;
@@ -963,7 +964,7 @@ ArgumentEncodingContext::resolveComputePassBarrier() {
 }
 
 void
-ArgumentEncodingContext::resolveRenderPassBarrier() {
+ArgumentEncodingContext::resolveRenderPassBarrierSlow() {
   assert(encoder_current);
   assert(encoder_current->type == EncoderType::Render);
   auto &barrier_state = encoder_current->barrier_state;

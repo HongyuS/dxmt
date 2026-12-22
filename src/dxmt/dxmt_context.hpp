@@ -71,25 +71,25 @@ constexpr unsigned kVertexBufferSlots = 32;
 constexpr unsigned kStreamOutputSlots = 4;
 
 struct VertexBufferBinding {
-  Rc<Buffer> buffer;
-  unsigned offset;
-  unsigned stride;
+  Buffer *buffer = nullptr;
+  unsigned offset = 0;
+  unsigned stride = 0;
 };
 
 struct ConstantBufferBinding {
-  Rc<Buffer> buffer;
-  unsigned offset;
+  Buffer *buffer = nullptr;
+  unsigned offset = 0;
 };
 
 struct SamplerBinding {
-  Rc<Sampler> sampler;
+  Sampler *sampler = nullptr;
 };
 
 struct ResourceViewBinding {
-  uint64_t viewId;
-  Rc<Buffer> buffer;
-  Rc<Texture> texture;
-  BufferSlice slice;
+  uint64_t viewId = 0;
+  Buffer *buffer = nullptr;
+  Texture *texture = nullptr;
+  BufferSlice slice{};
 };
 
 struct UnorderedAccessViewBinding {
@@ -218,6 +218,7 @@ struct RenderEncoderData : EncoderData {
   bool use_emulated_so = 0;
   TileBarrierPSOKey tile_barrier_pso_key = {};
   WMT::RenderPipelineState last_pso = {};
+  BufferAllocation *last_ib_alloc = nullptr;
   /* Set when a pipeline finalize yielded no PipelineState (Metal
    * rejected the PSO); draw commands are diverted to scratch until a
    * later finalize binds a valid pipeline and clears this.  Internal
@@ -360,26 +361,40 @@ public:
     retainAllocation(allocation);
     if (allocation->flags().test(BufferAllocationFlag::GpuReadonly))
       return;
-    auto &tracker = allocation->fenceTrackers[allocation->currentSuballocation()];
+    auto &tracker = likely(allocation->fenceTrackers.size() == 1)
+                        ? allocation->fenceTrackers[0]
+                        : allocation->fenceTrackers[allocation->currentSuballocation()];
     track<stage>(tracker, flags);
   }
 
 public:
   template<PipelineStage stage = PipelineStage::Compute>
   std::pair<BufferAllocation *, uint64_t>
-  access(Rc<Buffer> const &buffer, unsigned offset, unsigned length, int flags) {
+  access(Buffer *buffer, unsigned offset, unsigned length, int flags) {
     auto allocation = buffer->current();
     trackBuffer<stage>(allocation, flags);
     return {allocation, allocation->currentSuballocationOffset()};
   }
 
   template<PipelineStage stage = PipelineStage::Compute>
+  std::pair<BufferAllocation *, uint64_t>
+  access(Rc<Buffer> const &buffer, unsigned offset, unsigned length, int flags) {
+    return access<stage>(buffer.ptr(), offset, length, flags);
+  }
+
+  template<PipelineStage stage = PipelineStage::Compute>
   std::pair<BufferView const &, uint32_t>
-  access(Rc<Buffer> const &buffer, uint64_t viewId, int flags) {
+  access(Buffer *buffer, uint64_t viewId, int flags) {
     auto allocation = buffer->current();
     trackBuffer<stage>(allocation, flags);
     auto &view = buffer->view_(viewId, allocation);
     return {view, allocation->currentSuballocationOffset(view.suballocation_texel)};
+  }
+
+  template<PipelineStage stage = PipelineStage::Compute>
+  std::pair<BufferView const &, uint32_t>
+  access(Rc<Buffer> const &buffer, uint64_t viewId, int flags) {
+    return access<stage>(buffer.ptr(), viewId, flags);
   }
 
   template<PipelineStage stage = PipelineStage::Compute>
@@ -401,7 +416,7 @@ public:
 
   template<PipelineStage stage = PipelineStage::Compute>
   TextureView &
-  access(Rc<Texture> const &texture, uint64_t viewId, int flags) {
+  access(Texture *texture, uint64_t viewId, int flags) {
     assert(viewId);
     auto allocation = texture->current();
     retainAllocation(allocation);
@@ -421,6 +436,12 @@ public:
       }
     }
     return view;
+  }
+
+  template<PipelineStage stage = PipelineStage::Compute>
+  TextureView &
+  access(Rc<Texture> const &texture, uint64_t viewId, int flags) {
+    return access<stage>(texture.ptr(), viewId, flags);
   }
 
   CounterAllocation *getCounterAllocation(Rc<Counter> const &counter);
@@ -446,11 +467,11 @@ public:
 
   template <PipelineStage stage>
   void
-  bindConstantBuffer(unsigned slot, unsigned offset, Rc<Buffer> &&buffer) {
+  bindConstantBuffer(unsigned slot, unsigned offset, Buffer *buffer) {
     unsigned idx = slot + 14 * unsigned(stage);
     auto &entry = cbuf_[idx];
     entry.offset = offset;
-    entry.buffer = std::move(buffer);
+    entry.buffer = buffer;
   }
 
   template <PipelineStage stage>
@@ -463,7 +484,7 @@ public:
 
   template <PipelineStage stage>
   void
-  bindSampler(unsigned slot, Rc<Sampler> sampler) {
+  bindSampler(unsigned slot, Sampler *sampler) {
     unsigned idx = slot + 16 * unsigned(stage);
     auto &entry = sampler_[idx];
     entry.sampler = sampler;
@@ -471,22 +492,22 @@ public:
 
   template <PipelineStage stage>
   void
-  bindBuffer(unsigned slot, Rc<Buffer> &&buffer, uint64_t viewId, BufferSlice slice) {
+  bindBuffer(unsigned slot, Buffer *buffer, uint64_t viewId, BufferSlice slice) {
     unsigned idx = slot + kSRVBindings * unsigned(stage);
     auto &entry = resview_[idx];
-    entry.texture = {};
-    entry.buffer = std::move(buffer);
+    entry.texture = nullptr;
+    entry.buffer = buffer;
     entry.viewId = viewId;
     entry.slice = slice;
   }
 
   template <PipelineStage stage>
   void
-  bindTexture(unsigned slot, Rc<Texture> &&texture, uint64_t viewId) {
+  bindTexture(unsigned slot, Texture *texture, uint64_t viewId) {
     unsigned idx = slot + kSRVBindings * unsigned(stage);
     auto &entry = resview_[idx];
-    entry.buffer = {};
-    entry.texture = std::move(texture);
+    entry.buffer = nullptr;
+    entry.texture = texture;
     entry.viewId = viewId;
   }
 
@@ -508,9 +529,9 @@ public:
   }
 
   void
-  bindVertexBuffer(unsigned slot, unsigned offset, unsigned stride, Rc<Buffer> &&buffer) {
+  bindVertexBuffer(unsigned slot, unsigned offset, unsigned stride, Buffer *buffer) {
     auto &entry = vbuf_[slot];
-    entry.buffer = std::move(buffer);
+    entry.buffer = buffer;
     entry.offset = offset;
     entry.stride = stride;
   }
@@ -523,23 +544,30 @@ public:
   }
 
   void
-  bindIndexBuffer(Rc<Buffer> &&buffer) {
-    ibuf_ = std::move(buffer);
+  bindIndexBuffer(Buffer *buffer) {
+    ibuf_ = buffer;
   }
 
   std::pair<WMT::Buffer, uint64_t>
   currentIndexBuffer() {
-    // because of indirect draw, we can't predicate the accessed buffer range
-    auto [ibuf_alloc, offset] = access<PipelineStage::Vertex>(ibuf_, 0, ibuf_->length(), ResourceAccess::Read);
-    return {ibuf_alloc->buffer(), offset};
+    auto *ibuf_alloc = ibuf_->current();
+    auto *encoder = currentRenderEncoder();
+    if (likely(ibuf_alloc == encoder->last_ib_alloc && !encoder->use_emulated_so)) {
+      return {ibuf_alloc->buffer(), ibuf_alloc->currentSuballocationOffset()};
+    }
+    trackBuffer<PipelineStage::Vertex>(ibuf_alloc, ResourceAccess::Read);
+    if (likely(!ibuf_alloc->flags().test(BufferAllocationFlag::ShaderWritable) && !encoder->use_emulated_so)) {
+      encoder->last_ib_alloc = ibuf_alloc;
+    }
+    return {ibuf_alloc->buffer(), ibuf_alloc->currentSuballocationOffset()};
   };
 
   void clearState() {
-    vbuf_ = {{}};
-    ibuf_ = {};
-    cbuf_ = {{}};
-    sampler_ = {{}};
-    resview_ = {{}};
+    vbuf_ = {};
+    ibuf_ = nullptr;
+    cbuf_ = {};
+    sampler_ = {};
+    resview_ = {};
     om_uav_ = {{}};
     cs_uav_ = {{}};
   }
@@ -853,7 +881,13 @@ public:
   void
   $$setEncodingContext(uint64_t seq_id, uint64_t frame_id);
 
-  void bumpVisibilityResultOffset();
+  inline void
+  bumpVisibilityResultOffset() {
+    if (likely(active_visibility_query_count_ == 0 && vro_state_.isIdle()))
+      return;
+    bumpVisibilityResultOffsetSlow();
+  }
+  void bumpVisibilityResultOffsetSlow();
   void beginVisibilityResultQuery(Rc<VisibilityResultQuery> &&query);
   void endVisibilityResultQuery(Rc<VisibilityResultQuery> &&query);
   void
@@ -879,9 +913,26 @@ public:
     cmdbuf.encodeWaitForEvent(barrier_event_, barrier_index_);
   };
 
-  void resolveComputePassBarrier();
+  inline void
+  resolveComputePassBarrier() {
+    assert(encoder_current && encoder_current->type == EncoderType::Compute);
+    if (likely((encoder_current->barrier_state.barrierSet & ~intrapass_barrier_control_bits_) == 0))
+      return;
+    resolveComputePassBarrierSlow();
+  }
+  void resolveComputePassBarrierSlow();
 
-  void resolveRenderPassBarrier();
+  inline void
+  resolveRenderPassBarrier() {
+    assert(encoder_current && encoder_current->type == EncoderType::Render);
+    auto &b = encoder_current->barrier_state;
+    if (likely(((b.barrierSet | b.barrierPreRasterSet | b.barrierFragmentAfterPreRasterSet |
+                 b.barrierPreRasterAfterFragmentSet) &
+                ~intrapass_barrier_control_bits_) == 0))
+      return;
+    resolveRenderPassBarrierSlow();
+  }
+  void resolveRenderPassBarrierSlow();
 
   FrameStatistics&
   currentFrameStatistics();
@@ -953,12 +1004,12 @@ private:
   };
   ResolveSignatureMatchResult isResolveSignatureMatched(RenderEncoderData *former, ResolveEncoderData *latter);
 
-  std::array<VertexBufferBinding, kVertexBufferSlots> vbuf_;
-  Rc<Buffer> ibuf_;
+  std::array<VertexBufferBinding, kVertexBufferSlots> vbuf_{};
+  Buffer *ibuf_ = nullptr;
 
-  std::array<ConstantBufferBinding, 14 * kStages> cbuf_;
-  std::array<SamplerBinding, 16 * kStages> sampler_;
-  std::array<ResourceViewBinding, kSRVBindings * kStages> resview_;
+  std::array<ConstantBufferBinding, 14 * kStages> cbuf_{};
+  std::array<SamplerBinding, 16 * kStages> sampler_{};
+  std::array<ResourceViewBinding, kSRVBindings * kStages> resview_{};
 
   std::array<UnorderedAccessViewBinding, kUAVBindings> om_uav_;
   std::array<UnorderedAccessViewBinding, kUAVBindings> cs_uav_;

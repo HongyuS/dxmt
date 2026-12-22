@@ -204,9 +204,10 @@ public:
   friend class MTLD3D11DeviceContext;
   MTLD3D11SamplerState(MTLD3D11Device *device, Rc<Sampler> &&sampler, const D3D11_SAMPLER_DESC &desc) :
       ManagedDeviceChild<D3D11SamplerState>(device),
-      sampler_(std::move(sampler)),
       desc_(desc),
-      d3d10_(this) {}
+      d3d10_(this) {
+    this->sampler_ = std::move(sampler);
+  }
   ~MTLD3D11SamplerState() {}
 
   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid,
@@ -239,10 +240,9 @@ public:
     *pDesc = desc_;
   }
 
-  virtual Rc<Sampler> sampler() { return sampler_; }
+  virtual Rc<Sampler> sampler() { return this->sampler_; }
 
 private:
-  Rc<Sampler> sampler_;
   const D3D11_SAMPLER_DESC desc_;
   MTLD3D10SamplerState d3d10_;
 };

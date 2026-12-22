@@ -33,6 +33,7 @@ struct D3D11ComputeStageState {
 struct CONSTANT_BUFFER_B {
   IUnknown *RawPointer = 0;
   Com<D3D11ResourceCommon, false> Buffer;
+  dxmt::Buffer *BufferPtr = nullptr;
   UINT FirstConstant;
   UINT NumConstants;
 };
@@ -77,11 +78,18 @@ struct D3D11ShaderStageState {
   SamplerBindingSet Samplers;
   ConstantBufferBindingSet ConstantBuffers;
   Com<IMTLD3D11Shader> Shader;
+  IUnknown *RawShader = nullptr;
+  IMTLD3D11StreamOutputLayout *SOLayout = nullptr;
+  ManagedShader CachedManagedShader = nullptr;
+  const MTL_SHADER_REFLECTION *CachedReflection = nullptr;
+  const MTL_SM50_SHADER_ARGUMENT *CachedCBInfo = nullptr;
+  const MTL_SM50_SHADER_ARGUMENT *CachedArgInfo = nullptr;
 };
 
 struct VERTEX_BUFFER_B {
   IUnknown *RawPointer = 0;
   Com<D3D11ResourceCommon, false> Buffer;
+  dxmt::Buffer *BufferPtr = nullptr;
   UINT Stride;
   UINT Offset;
 };
@@ -95,6 +103,8 @@ template <> struct redundant_binding_trait<VERTEX_BUFFER_B> {
 
 struct D3D11InputAssemblerStageState {
   Com<IMTLD3D11InputLayout> InputLayout;
+  ManagedInputLayout CachedManagedIL = nullptr;
+  uint32_t CachedInputSlotMask = 0;
   BindingSet<VERTEX_BUFFER_B, D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT> VertexBuffers;
   Com<D3D11ResourceCommon, false> IndexBuffer;
   /**
