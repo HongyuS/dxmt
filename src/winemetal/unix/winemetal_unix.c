@@ -899,6 +899,7 @@ _MTLComputeCommandEncoder_encodeCommands(void *obj) {
   const struct wmtcmd_base *next = params->cmd_head.ptr;
   id<MTLComputeCommandEncoder> encoder = (id<MTLComputeCommandEncoder>)params->encoder;
   MTLSize threadgroup_size = {0, 0, 0};
+  obj_handle_t cur_pso = 0;
   while (next) {
     switch ((enum WMTComputeCommandType)next->type) {
     default:
@@ -925,7 +926,10 @@ _MTLComputeCommandEncoder_encodeCommands(void *obj) {
     }
     case WMTComputeCommandSetPSO: {
       struct wmtcmd_compute_setpso *body = (struct wmtcmd_compute_setpso *)next;
-      [encoder setComputePipelineState:(id<MTLComputePipelineState>)body->pso];
+      if (body->pso != cur_pso) {
+        [encoder setComputePipelineState:(id<MTLComputePipelineState>)body->pso];
+        cur_pso = body->pso;
+      }
       threadgroup_size.width = body->threadgroup_size.width;
       threadgroup_size.height = body->threadgroup_size.height;
       threadgroup_size.depth = body->threadgroup_size.depth;
@@ -975,6 +979,7 @@ _MTLComputeCommandEncoder_encodeCommands(void *obj) {
       struct wmtcmd_compute_executecommands *body = (struct wmtcmd_compute_executecommands *)next;
       [encoder executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)body->indirect_command_buffer
                              withRange:NSMakeRange(body->location, body->length)];
+      cur_pso = 0;
       break;
     }
     }
@@ -989,6 +994,18 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
   struct unixcall_generic_obj_cmd_noret *params = obj;
   const struct wmtcmd_base *next = params->cmd_head.ptr;
   id<MTLRenderCommandEncoder> encoder = (id<MTLRenderCommandEncoder>)params->encoder;
+  obj_handle_t cur_pso = 0;
+  obj_handle_t cur_dsso = 0;
+  uint8_t cur_dsso_valid = 0;
+  uint32_t cur_stencil_ref = 0;
+  uint8_t cur_stencil_valid = 0;
+  float cur_blend[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  uint8_t cur_blend_valid = 0;
+  struct wmtcmd_render_setrasterizerstate cur_rast;
+  uint8_t cur_rast_valid = 0;
+  uint64_t cur_vis_mode = 0;
+  uint64_t cur_vis_offset = 0;
+  uint8_t cur_vis_valid = 0;
   while (next) {
     switch ((enum WMTRenderCommandType)next->type) {
     default:
@@ -1055,11 +1072,40 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
     }
     case WMTRenderCommandSetRasterizerState: {
       struct wmtcmd_render_setrasterizerstate *body = (struct wmtcmd_render_setrasterizerstate *)next;
-      [encoder setTriangleFillMode:(MTLTriangleFillMode)body->fill_mode];
-      [encoder setCullMode:(MTLCullMode)body->cull_mode];
-      [encoder setDepthClipMode:(MTLDepthClipMode)body->depth_clip_mode];
-      [encoder setDepthBias:body->depth_bias slopeScale:body->scole_scale clamp:body->depth_bias_clamp];
-      [encoder setFrontFacingWinding:(MTLWinding)body->winding];
+      if (!cur_rast_valid) {
+        [encoder setTriangleFillMode:(MTLTriangleFillMode)body->fill_mode];
+        [encoder setCullMode:(MTLCullMode)body->cull_mode];
+        [encoder setDepthClipMode:(MTLDepthClipMode)body->depth_clip_mode];
+        [encoder setDepthBias:body->depth_bias slopeScale:body->scole_scale clamp:body->depth_bias_clamp];
+        [encoder setFrontFacingWinding:(MTLWinding)body->winding];
+        cur_rast = *body;
+        cur_rast_valid = 1;
+      } else {
+        if (body->fill_mode != cur_rast.fill_mode) {
+          [encoder setTriangleFillMode:(MTLTriangleFillMode)body->fill_mode];
+          cur_rast.fill_mode = body->fill_mode;
+        }
+        if (body->cull_mode != cur_rast.cull_mode) {
+          [encoder setCullMode:(MTLCullMode)body->cull_mode];
+          cur_rast.cull_mode = body->cull_mode;
+        }
+        if (body->depth_clip_mode != cur_rast.depth_clip_mode) {
+          [encoder setDepthClipMode:(MTLDepthClipMode)body->depth_clip_mode];
+          cur_rast.depth_clip_mode = body->depth_clip_mode;
+        }
+        if (memcmp(&body->depth_bias, &cur_rast.depth_bias, sizeof(float)) != 0 ||
+            memcmp(&body->scole_scale, &cur_rast.scole_scale, sizeof(float)) != 0 ||
+            memcmp(&body->depth_bias_clamp, &cur_rast.depth_bias_clamp, sizeof(float)) != 0) {
+          [encoder setDepthBias:body->depth_bias slopeScale:body->scole_scale clamp:body->depth_bias_clamp];
+          cur_rast.depth_bias = body->depth_bias;
+          cur_rast.scole_scale = body->scole_scale;
+          cur_rast.depth_bias_clamp = body->depth_bias_clamp;
+        }
+        if (body->winding != cur_rast.winding) {
+          [encoder setFrontFacingWinding:(MTLWinding)body->winding];
+          cur_rast.winding = body->winding;
+        }
+      }
       break;
     }
     case WMTRenderCommandSetViewports: {
@@ -1080,39 +1126,77 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
       struct wmtcmd_render_setpso *body = (struct wmtcmd_render_setpso *)next;
       if (!body->pso)
         break; /* never bind a nil pipeline state */
-      [encoder setRenderPipelineState:(id<MTLRenderPipelineState>)body->pso];
+      if (body->pso != cur_pso) {
+        [encoder setRenderPipelineState:(id<MTLRenderPipelineState>)body->pso];
+        cur_pso = body->pso;
+      }
       break;
     }
     case WMTRenderCommandSetDSSO: {
       struct wmtcmd_render_setdsso *body = (struct wmtcmd_render_setdsso *)next;
-      [encoder setDepthStencilState:(id<MTLDepthStencilState>)body->dsso];
-      [encoder setStencilReferenceValue:body->stencil_ref];
+      if (!cur_dsso_valid || body->dsso != cur_dsso) {
+        [encoder setDepthStencilState:(id<MTLDepthStencilState>)body->dsso];
+        cur_dsso = body->dsso;
+        cur_dsso_valid = 1;
+      }
+      if (!cur_stencil_valid || body->stencil_ref != cur_stencil_ref) {
+        [encoder setStencilReferenceValue:body->stencil_ref];
+        cur_stencil_ref = body->stencil_ref;
+        cur_stencil_valid = 1;
+      }
       break;
     }
     case WMTRenderCommandSetDepthStencilState: {
       struct wmtcmd_render_setdepthstencilstate *body = (struct wmtcmd_render_setdepthstencilstate *)next;
-      [encoder setDepthStencilState:(id<MTLDepthStencilState>)body->depth_stencil_state];
+      if (!cur_dsso_valid || body->depth_stencil_state != cur_dsso) {
+        [encoder setDepthStencilState:(id<MTLDepthStencilState>)body->depth_stencil_state];
+        cur_dsso = body->depth_stencil_state;
+        cur_dsso_valid = 1;
+      }
       break;
     }
     case WMTRenderCommandSetBlendFactorAndStencilRef: {
       struct wmtcmd_render_setblendcolor *body = (struct wmtcmd_render_setblendcolor *)next;
-      [encoder setBlendColorRed:body->red green:body->green blue:body->blue alpha:body->alpha];
-      [encoder setStencilReferenceValue:body->stencil_ref];
+      float next_blend[4] = {body->red, body->green, body->blue, body->alpha};
+      if (!cur_blend_valid || memcmp(next_blend, cur_blend, sizeof(cur_blend)) != 0) {
+        [encoder setBlendColorRed:body->red green:body->green blue:body->blue alpha:body->alpha];
+        memcpy(cur_blend, next_blend, sizeof(cur_blend));
+        cur_blend_valid = 1;
+      }
+      if (!cur_stencil_valid || body->stencil_ref != cur_stencil_ref) {
+        [encoder setStencilReferenceValue:body->stencil_ref];
+        cur_stencil_ref = body->stencil_ref;
+        cur_stencil_valid = 1;
+      }
       break;
     }
     case WMTRenderCommandSetBlendFactor: {
       struct wmtcmd_render_setblendcolor *body = (struct wmtcmd_render_setblendcolor *)next;
-      [encoder setBlendColorRed:body->red green:body->green blue:body->blue alpha:body->alpha];
+      float next_blend[4] = {body->red, body->green, body->blue, body->alpha};
+      if (!cur_blend_valid || memcmp(next_blend, cur_blend, sizeof(cur_blend)) != 0) {
+        [encoder setBlendColorRed:body->red green:body->green blue:body->blue alpha:body->alpha];
+        memcpy(cur_blend, next_blend, sizeof(cur_blend));
+        cur_blend_valid = 1;
+      }
       break;
     }
     case WMTRenderCommandSetStencilRef: {
       struct wmtcmd_render_setstencilref *body = (struct wmtcmd_render_setstencilref *)next;
-      [encoder setStencilReferenceValue:body->stencil_ref];
+      if (!cur_stencil_valid || body->stencil_ref != cur_stencil_ref) {
+        [encoder setStencilReferenceValue:body->stencil_ref];
+        cur_stencil_ref = body->stencil_ref;
+        cur_stencil_valid = 1;
+      }
       break;
     }
     case WMTRenderCommandSetVisibilityMode: {
       struct wmtcmd_render_setvisibilitymode *body = (struct wmtcmd_render_setvisibilitymode *)next;
-      [encoder setVisibilityResultMode:(MTLVisibilityResultMode)body->mode offset:body->offset];
+      if (!cur_vis_valid || body->mode != cur_vis_mode || body->offset != cur_vis_offset) {
+        [encoder setVisibilityResultMode:(MTLVisibilityResultMode)body->mode offset:body->offset];
+        cur_vis_mode = body->mode;
+        cur_vis_offset = body->offset;
+        cur_vis_valid = 1;
+      }
       break;
     }
     case WMTRenderCommandDraw: {
@@ -1342,6 +1426,12 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
       struct wmtcmd_render_executecommands *body = (struct wmtcmd_render_executecommands *)next;
       [encoder executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)body->indirect_command_buffer
                              withRange:NSMakeRange(body->location, body->length)];
+      cur_pso = 0;
+      cur_dsso_valid = 0;
+      cur_stencil_valid = 0;
+      cur_blend_valid = 0;
+      cur_rast_valid = 0;
+      cur_vis_valid = 0;
       break;
     }
     }
