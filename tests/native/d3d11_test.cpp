@@ -4744,6 +4744,440 @@ test_shared_mutable_srgb_views(Ctx &c) {
   CHECK(T, c.device->CreateShaderResourceView(non_shared, &srvd, &bad_srv) == E_INVALIDARG && !bad_srv);
 }
 
+/* Regression tests covering hot-path binding/retention invariants:
+ *  - Per-chunk resource retention when CB/VB/IB/SRV/Sampler objects are
+ *    replaced, unbound, ClearState()'d, hazard-unbound, or state-swapped and
+ *    immediately released before Flush (both within one chunk and across chunks).
+ *  - ClearState() followed by rebinding the identical objects.
+ *  - Dynamic Map(WRITE_DISCARD) across >128 suballocations/page rollovers,
+ *    UpdateSubresource1(DISCARD), and DeferredContext replay after caller release.
+ *  - Input-layout slot-mask transitions and CreateInputLayout cache hits.
+ *  - Single-pass render-encoder state deduplication toggling A -> B -> A. */
+static void
+test_hotpath_binding_and_retention(Ctx &c) {
+  const char *T = "hotpath_binding_retention";
+  const UINT W = 16, H = 16;
+
+  D3D11_TEXTURE2D_DESC rtd = {};
+  rtd.Width = W;
+  rtd.Height = H;
+  rtd.MipLevels = 1;
+  rtd.ArraySize = 1;
+  rtd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+  rtd.SampleDesc = {1, 0};
+  rtd.Usage = D3D11_USAGE_DEFAULT;
+  rtd.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+
+  Com<ID3D11Texture2D> rt_a, rt_b;
+  Com<ID3D11RenderTargetView> rtv_a, rtv_b;
+  CHECK_HR(T, c.device->CreateTexture2D(&rtd, nullptr, &rt_a));
+  CHECK_HR(T, c.device->CreateTexture2D(&rtd, nullptr, &rt_b));
+  CHECK_HR(T, c.device->CreateRenderTargetView(rt_a, nullptr, &rtv_a));
+  CHECK_HR(T, c.device->CreateRenderTargetView(rt_b, nullptr, &rtv_b));
+
+  Com<ID3D11VertexShader> vs;
+  Com<ID3D11PixelShader> ps_cb, ps_tex, ps_col;
+  Com<ID3D11InputLayout> il, il_dup, il_two_slots;
+  CHECK_HR(T, c.device->CreateVertexShader(dxbc_vs_pass, sizeof(dxbc_vs_pass), nullptr, &vs));
+  CHECK_HR(T, c.device->CreatePixelShader(dxbc_ps_cbuf, sizeof(dxbc_ps_cbuf), nullptr, &ps_cb));
+  CHECK_HR(T, c.device->CreatePixelShader(dxbc_ps_tex, sizeof(dxbc_ps_tex), nullptr, &ps_tex));
+  CHECK_HR(T, c.device->CreatePixelShader(dxbc_ps_color, sizeof(dxbc_ps_color), nullptr, &ps_col));
+  CHECK_HR(T, c.device->CreateInputLayout(kLayout, 3, dxbc_vs_pass, sizeof(dxbc_vs_pass), &il));
+  CHECK_HR(T, c.device->CreateInputLayout(kLayout, 3, dxbc_vs_pass, sizeof(dxbc_vs_pass), &il_dup));
+  const D3D11_INPUT_ELEMENT_DESC kLayoutTwoSlots[] = {
+      {"POSITION", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},
+      {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 8, D3D11_INPUT_PER_VERTEX_DATA, 0},
+      {"COLOR", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 1, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},
+  };
+  CHECK_HR(T, c.device->CreateInputLayout(kLayoutTwoSlots, 3, dxbc_vs_pass, sizeof(dxbc_vs_pass), &il_two_slots));
+
+  auto make_solid_tex = [&](uint8_t r, uint8_t g, uint8_t b, uint8_t a, ID3D11Texture2D **out_t,
+                            ID3D11ShaderResourceView **out_v, UINT bind_flags = D3D11_BIND_SHADER_RESOURCE) {
+    uint32_t px[4] = {};
+    uint32_t val = (uint32_t)r | ((uint32_t)g << 8) | ((uint32_t)b << 16) | ((uint32_t)a << 24);
+    for (int i = 0; i < 4; i++)
+      px[i] = val;
+    D3D11_TEXTURE2D_DESC td = {};
+    td.Width = 2;
+    td.Height = 2;
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    td.SampleDesc = {1, 0};
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = bind_flags;
+    D3D11_SUBRESOURCE_DATA init = {px, 8, 0};
+    HRESULT hr = c.device->CreateTexture2D(&td, &init, out_t);
+    if (FAILED(hr))
+      return hr;
+    return c.device->CreateShaderResourceView(*out_t, nullptr, out_v);
+  };
+
+  auto make_vb = [&](const Vertex *verts, UINT count, ID3D11Buffer **out_b) {
+    D3D11_BUFFER_DESC bd = {};
+    bd.ByteWidth = count * sizeof(Vertex);
+    bd.Usage = D3D11_USAGE_DEFAULT;
+    bd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+    D3D11_SUBRESOURCE_DATA init = {verts, 0, 0};
+    return c.device->CreateBuffer(&bd, &init, out_b);
+  };
+
+  auto make_ib = [&](ID3D11Buffer **out_b) {
+    uint32_t idx[6] = {0, 1, 2, 3, 4, 5};
+    D3D11_BUFFER_DESC bd = {};
+    bd.ByteWidth = sizeof(idx);
+    bd.Usage = D3D11_USAGE_DEFAULT;
+    bd.BindFlags = D3D11_BIND_INDEX_BUFFER;
+    D3D11_SUBRESOURCE_DATA init = {idx, 0, 0};
+    return c.device->CreateBuffer(&bd, &init, out_b);
+  };
+
+  auto make_cb = [&](float r, float g, float b, float a, D3D11_USAGE usage, UINT cpu_flags, ID3D11Buffer **out_b) {
+    float data[4] = {r, g, b, a};
+    D3D11_BUFFER_DESC bd = {};
+    bd.ByteWidth = 256;
+    bd.Usage = usage;
+    bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    bd.CPUAccessFlags = cpu_flags;
+    D3D11_SUBRESOURCE_DATA init = {data, 0, 0};
+    return c.device->CreateBuffer(&bd, &init, out_b);
+  };
+
+  D3D11_VIEWPORT vp = {0, 0, (float)W, (float)H, 0.0f, 1.0f};
+  const UINT stride = sizeof(Vertex);
+  const UINT zero = 0;
+  const float clear0[4] = {0, 0, 0, 1};
+
+  /* 1. Same-chunk replace + immediate caller release (CB, VB, IB, 6 SRVs, Sampler) */
+  {
+    ID3D11RenderTargetView *r_a = rtv_a;
+    ID3D11RenderTargetView *r_b = rtv_b;
+    c.ctx->ClearRenderTargetView(rtv_a, clear0);
+    c.ctx->ClearRenderTargetView(rtv_b, clear0);
+    c.ctx->RSSetViewports(1, &vp);
+    c.ctx->IASetInputLayout(il);
+    c.ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    c.ctx->VSSetShader(vs, nullptr, 0);
+    c.ctx->PSSetShader(ps_tex, nullptr, 0);
+
+    {
+      Com<ID3D11Buffer> vb1, ib1;
+      Com<ID3D11Texture2D> t1[6];
+      Com<ID3D11ShaderResourceView> srv1[6];
+      Com<ID3D11SamplerState> samp1;
+      CHECK_HR(T, make_vb(kQuadFull, 6, &vb1));
+      CHECK_HR(T, make_ib(&ib1));
+      for (int i = 0; i < 6; i++)
+        CHECK_HR(T, make_solid_tex(0, 255, 0, 255, &t1[i], &srv1[i]));
+      D3D11_SAMPLER_DESC sd = {};
+      sd.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
+      sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+      sd.MaxLOD = D3D11_FLOAT32_MAX;
+      CHECK_HR(T, c.device->CreateSamplerState(&sd, &samp1));
+
+      ID3D11Buffer *vbp = vb1;
+      ID3D11ShaderResourceView *srvs[6] = {srv1[0], srv1[1], srv1[2], srv1[3], srv1[4], srv1[5]};
+      ID3D11SamplerState *sp = samp1;
+      c.ctx->OMSetRenderTargets(1, &r_a, nullptr);
+      c.ctx->IASetVertexBuffers(0, 1, &vbp, &stride, &zero);
+      c.ctx->IASetIndexBuffer(ib1, DXGI_FORMAT_R32_UINT, 0);
+      c.ctx->PSSetShaderResources(0, 6, srvs);
+      c.ctx->PSSetSamplers(0, 1, &sp);
+      c.ctx->DrawIndexed(6, 0, 0);
+
+      /* Replace every slot with a new set in the SAME chunk before scope drops set 1! */
+      Com<ID3D11Buffer> vb2, ib2;
+      Com<ID3D11Texture2D> t2;
+      Com<ID3D11ShaderResourceView> srv2;
+      CHECK_HR(T, make_vb(kQuadFull, 6, &vb2));
+      CHECK_HR(T, make_ib(&ib2));
+      CHECK_HR(T, make_solid_tex(255, 0, 0, 255, &t2, &srv2));
+      ID3D11Buffer *vbp2 = vb2;
+      ID3D11ShaderResourceView *srvs2[6] = {srv2, nullptr, nullptr, nullptr, nullptr, nullptr};
+      c.ctx->OMSetRenderTargets(1, &r_b, nullptr);
+      c.ctx->IASetVertexBuffers(0, 1, &vbp2, &stride, &zero);
+      c.ctx->IASetIndexBuffer(ib2, DXGI_FORMAT_R32_UINT, 0);
+      c.ctx->PSSetShaderResources(0, 6, srvs2);
+      c.ctx->DrawIndexed(6, 0, 0);
+
+      /* Flush chunk 1 while set 2 stays bound in state_ (cross-chunk retention test below) */
+      c.ctx->Flush();
+    } /* <-- set 1 AND set 2 caller COM refs are ALL released here! */
+
+    /* Chunk 2: Draw using set 2 (still bound in state_ from chunk 1), then ClearState()
+     * BEFORE Flush -> drops state_'s last COM ref to set 2 while chunk 2 is unsubmitted! */
+    c.ctx->ClearRenderTargetView(rtv_b, clear0);
+    c.ctx->DrawIndexed(6, 0, 0);
+    c.ctx->ClearState();
+    c.ctx->Flush();
+
+    auto img_a = readback_tex2d(c, rt_a, 0, 4);
+    auto img_b = readback_tex2d(c, rt_b, 0, 4);
+    CHECK("hotpath_same_chunk_release", img_a.size() == W * H * 4 && px_eq(img_a, W, 8, 8, 0, 255, 0, 255, 2));
+    CHECK("hotpath_cross_chunk_clearstate_release", img_b.size() == W * H * 4 && px_eq(img_b, W, 8, 8, 255, 0, 0, 255, 2));
+  }
+
+  /* 2. Hazard-unbind retention (OMSetRenderTargets unbinding RTV-capable SRV) + immediate release */
+  {
+    c.ctx->ClearRenderTargetView(rtv_a, clear0);
+    ID3D11RenderTargetView *r_a = rtv_a;
+    c.ctx->OMSetRenderTargets(1, &r_a, nullptr);
+    c.ctx->RSSetViewports(1, &vp);
+    c.ctx->IASetInputLayout(il);
+    c.ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    c.ctx->VSSetShader(vs, nullptr, 0);
+    c.ctx->PSSetShader(ps_tex, nullptr, 0);
+    {
+      Com<ID3D11Buffer> vb;
+      Com<ID3D11Texture2D> haz_tex;
+      Com<ID3D11ShaderResourceView> haz_srv;
+      Com<ID3D11RenderTargetView> haz_rtv;
+      CHECK_HR(T, make_vb(kQuadFull, 6, &vb));
+      CHECK_HR(T, make_solid_tex(0, 0, 255, 255, &haz_tex, &haz_srv,
+                                 D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET));
+      CHECK_HR(T, c.device->CreateRenderTargetView(haz_tex, nullptr, &haz_rtv));
+      ID3D11Buffer *vbp = vb;
+      ID3D11ShaderResourceView *sp = haz_srv;
+      c.ctx->IASetVertexBuffers(0, 1, &vbp, &stride, &zero);
+      c.ctx->PSSetShaderResources(0, 1, &sp);
+      c.ctx->Draw(6, 0);
+      /* Binding haz_rtv forces ResolveSRVHazard to unbind haz_srv before Flush */
+      ID3D11RenderTargetView *hr = haz_rtv;
+      c.ctx->OMSetRenderTargets(1, &hr, nullptr);
+    } /* <-- haz_srv/haz_tex caller refs dropped before Flush */
+    c.ctx->ClearState();
+    c.ctx->Flush();
+    auto img = readback_tex2d(c, rt_a, 0, 4);
+    CHECK("hotpath_hazard_unbind_release", img.size() == W * H * 4 && px_eq(img, W, 8, 8, 0, 0, 255, 255, 2));
+  }
+
+  /* 3. ClearState() + exact same object rebind + SwapDeviceContextState(..., nullptr) */
+  {
+    Com<ID3D11Buffer> vb, cb_g, cb_r;
+    CHECK_HR(T, make_vb(kQuadFull, 6, &vb));
+    CHECK_HR(T, make_cb(0.0f, 1.0f, 0.0f, 1.0f, D3D11_USAGE_DEFAULT, 0, &cb_g));
+    CHECK_HR(T, make_cb(1.0f, 0.0f, 0.0f, 1.0f, D3D11_USAGE_DEFAULT, 0, &cb_r));
+    ID3D11Buffer *vbp = vb;
+    ID3D11Buffer *cbp = cb_g;
+    ID3D11RenderTargetView *r_a = rtv_a;
+
+    auto bind_all = [&](ID3D11Buffer *cb) {
+      c.ctx->OMSetRenderTargets(1, &r_a, nullptr);
+      c.ctx->RSSetViewports(1, &vp);
+      c.ctx->IASetInputLayout(il);
+      c.ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+      c.ctx->VSSetShader(vs, nullptr, 0);
+      c.ctx->PSSetShader(ps_cb, nullptr, 0);
+      c.ctx->IASetVertexBuffers(0, 1, &vbp, &stride, &zero);
+      c.ctx->PSSetConstantBuffers(0, 1, &cb);
+    };
+
+    c.ctx->ClearRenderTargetView(rtv_a, clear0);
+    bind_all(cb_g);
+    c.ctx->Draw(6, 0);
+    c.ctx->ClearState();
+    c.ctx->ClearRenderTargetView(rtv_a, clear0);
+    /* Rebind exact same objects after ClearState() */
+    bind_all(cb_g);
+    c.ctx->Draw(6, 0);
+    auto img1 = readback_tex2d(c, rt_a, 0, 4);
+    CHECK("hotpath_clearstate_same_rebind", img1.size() == W * H * 4 && px_eq(img1, W, 8, 8, 0, 255, 0, 255, 2));
+
+    /* SwapDeviceContextState(stateB, nullptr) destroys previous state while chunk is in flight */
+    Com<ID3D11Device1> dev1;
+    Com<ID3D11DeviceContext1> ctx1;
+    if (SUCCEEDED(c.device->QueryInterface(__uuidof(ID3D11Device1), (void **)&dev1)) &&
+        SUCCEEDED(c.ctx->QueryInterface(__uuidof(ID3D11DeviceContext1), (void **)&ctx1))) {
+      D3D_FEATURE_LEVEL fl = c.fl;
+      Com<ID3DDeviceContextState> state_b;
+      CHECK_HR(T, dev1->CreateDeviceContextState(0, &fl, 1, D3D11_SDK_VERSION, __uuidof(ID3D11Device), nullptr, &state_b));
+      c.ctx->ClearRenderTargetView(rtv_a, clear0);
+      c.ctx->ClearRenderTargetView(rtv_b, clear0);
+      {
+        Com<ID3D11Buffer> temp_cb;
+        CHECK_HR(T, make_cb(0.0f, 1.0f, 1.0f, 1.0f, D3D11_USAGE_DEFAULT, 0, &temp_cb));
+        bind_all(temp_cb);
+        c.ctx->Draw(6, 0);
+        ctx1->SwapDeviceContextState(state_b, nullptr);
+      } /* <-- temp_cb destroyed after SwapDeviceContextState(..., nullptr) before Flush */
+      ID3D11RenderTargetView *r_b = rtv_b;
+      c.ctx->OMSetRenderTargets(1, &r_b, nullptr);
+      c.ctx->RSSetViewports(1, &vp);
+      c.ctx->IASetInputLayout(il);
+      c.ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+      c.ctx->VSSetShader(vs, nullptr, 0);
+      c.ctx->PSSetShader(ps_cb, nullptr, 0);
+      c.ctx->IASetVertexBuffers(0, 1, &vbp, &stride, &zero);
+      ID3D11Buffer *cbr = cb_r;
+      c.ctx->PSSetConstantBuffers(0, 1, &cbr);
+      c.ctx->Draw(6, 0);
+      auto img_sw_a = readback_tex2d(c, rt_a, 0, 4);
+      auto img_sw_b = readback_tex2d(c, rt_b, 0, 4);
+      CHECK("hotpath_swap_state_a", img_sw_a.size() == W * H * 4 && px_eq(img_sw_a, W, 8, 8, 0, 255, 255, 255, 2));
+      CHECK("hotpath_swap_state_b", img_sw_b.size() == W * H * 4 && px_eq(img_sw_b, W, 8, 8, 255, 0, 0, 255, 2));
+    }
+    (void)cbp;
+  }
+
+  /* 4. Dynamic Map(DISCARD) >135x in one chunk + UpdateSubresource1(DISCARD) + Deferred replay */
+  {
+    Com<ID3D11Buffer> vb, cb_dyn, cb_def;
+    CHECK_HR(T, make_vb(kQuadFull, 6, &vb));
+    CHECK_HR(T, make_cb(0, 0, 0, 1, D3D11_USAGE_DYNAMIC, D3D11_CPU_ACCESS_WRITE, &cb_dyn));
+    CHECK_HR(T, make_cb(0, 0, 0, 1, D3D11_USAGE_DEFAULT, 0, &cb_def));
+
+    c.ctx->ClearState();
+    c.ctx->ClearRenderTargetView(rtv_a, clear0);
+    ID3D11RenderTargetView *r_a = rtv_a;
+    ID3D11Buffer *vbp = vb;
+    ID3D11Buffer *cbd = cb_dyn;
+    c.ctx->OMSetRenderTargets(1, &r_a, nullptr);
+    c.ctx->RSSetViewports(1, &vp);
+    c.ctx->IASetInputLayout(il);
+    c.ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    c.ctx->VSSetShader(vs, nullptr, 0);
+    c.ctx->PSSetShader(ps_cb, nullptr, 0);
+    c.ctx->IASetVertexBuffers(0, 1, &vbp, &stride, &zero);
+    c.ctx->PSSetConstantBuffers(0, 1, &cbd);
+
+    bool dyn_map_ok = true;
+    for (int i = 0; i < 140; i++) {
+      D3D11_MAPPED_SUBRESOURCE m = {};
+      if (FAILED(c.ctx->Map(cb_dyn, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
+        dyn_map_ok = false;
+        break;
+      }
+      float col[4] = {(i == 139) ? 1.0f : 0.0f, (i == 139) ? 0.5f : 0.0f, 0.25f, 1.0f};
+      memcpy(m.pData, col, sizeof(col));
+      c.ctx->Unmap(cb_dyn, 0);
+      c.ctx->Draw(6, 0);
+    }
+    CHECK("hotpath_dynamic_140_discards_map", dyn_map_ok);
+    auto img_dyn = readback_tex2d(c, rt_a, 0, 4);
+    CHECK("hotpath_dynamic_140_discards", img_dyn.size() == W * H * 4 && px_eq(img_dyn, W, 8, 8, 255, 128, 64, 255, 3));
+
+    /* UpdateSubresource1(DISCARD) fast path on DEFAULT CB */
+    Com<ID3D11DeviceContext1> ctx1;
+    CHECK_HR(T, c.ctx->QueryInterface(__uuidof(ID3D11DeviceContext1), (void **)&ctx1));
+    ID3D11Buffer *cbf = cb_def;
+    c.ctx->PSSetConstantBuffers(0, 1, &cbf);
+    for (int i = 0; i < 70; i++) {
+      float col[4] = {0.25f, (i == 69) ? 1.0f : 0.0f, 0.5f, 1.0f};
+      ctx1->UpdateSubresource1(cb_def, 0, nullptr, col, 0, 0, D3D11_COPY_DISCARD);
+      c.ctx->Draw(6, 0);
+    }
+    auto img_upd = readback_tex2d(c, rt_a, 0, 4);
+    CHECK("hotpath_update_subresource1_70", img_upd.size() == W * H * 4 && px_eq(img_upd, W, 8, 8, 64, 255, 128, 255, 3));
+
+    /* Deferred command list replay after caller releases all bound resources */
+    Com<ID3D11DeviceContext> def_ctx;
+    Com<ID3D11CommandList> cmdlist;
+    CHECK_HR(T, c.device->CreateDeferredContext(0, &def_ctx));
+    {
+      Com<ID3D11Buffer> d_vb, d_ib, d_cb;
+      CHECK_HR(T, make_vb(kQuadFull, 6, &d_vb));
+      CHECK_HR(T, make_ib(&d_ib));
+      CHECK_HR(T, make_cb(0.5f, 0.25f, 1.0f, 1.0f, D3D11_USAGE_DEFAULT, 0, &d_cb));
+      ID3D11Buffer *dv = d_vb, *dc = d_cb;
+      def_ctx->OMSetRenderTargets(1, &r_a, nullptr);
+      def_ctx->RSSetViewports(1, &vp);
+      def_ctx->IASetInputLayout(il);
+      def_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+      def_ctx->VSSetShader(vs, nullptr, 0);
+      def_ctx->PSSetShader(ps_cb, nullptr, 0);
+      def_ctx->IASetVertexBuffers(0, 1, &dv, &stride, &zero);
+      def_ctx->IASetIndexBuffer(d_ib, DXGI_FORMAT_R32_UINT, 0);
+      def_ctx->PSSetConstantBuffers(0, 1, &dc);
+      def_ctx->DrawIndexed(6, 0, 0);
+      CHECK_HR(T, def_ctx->FinishCommandList(FALSE, &cmdlist));
+    } /* <-- d_vb, d_ib, d_cb caller refs released before ExecuteCommandList! */
+    c.ctx->ClearRenderTargetView(rtv_a, clear0);
+    c.ctx->ExecuteCommandList(cmdlist, TRUE);
+    auto img_def1 = readback_tex2d(c, rt_a, 0, 4);
+    c.ctx->ClearRenderTargetView(rtv_a, clear0);
+    c.ctx->ExecuteCommandList(cmdlist, FALSE);
+    auto img_def2 = readback_tex2d(c, rt_a, 0, 4);
+    CHECK("hotpath_deferred_replay_restore_true", img_def1.size() == W * H * 4 && px_eq(img_def1, W, 8, 8, 128, 64, 255, 255, 3));
+    CHECK("hotpath_deferred_replay_restore_false", img_def2.size() == W * H * 4 && px_eq(img_def2, W, 8, 8, 128, 64, 255, 255, 3));
+  }
+
+  /* 5. Input layout slot-mask switching & single-pass Metal state dedup (A -> B -> A) */
+  {
+    Com<ID3D11Buffer> vb_pos, vb_col;
+    CHECK_HR(T, make_vb(kQuadFull, 6, &vb_pos));
+    float cols[6 * 4];
+    for (int i = 0; i < 6; i++) {
+      cols[i * 4 + 0] = 0.0f;
+      cols[i * 4 + 1] = 1.0f;
+      cols[i * 4 + 2] = 0.0f;
+      cols[i * 4 + 3] = 1.0f;
+    }
+    D3D11_BUFFER_DESC bd = {};
+    bd.ByteWidth = sizeof(cols);
+    bd.Usage = D3D11_USAGE_DEFAULT;
+    bd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+    D3D11_SUBRESOURCE_DATA init = {cols, 0, 0};
+    CHECK_HR(T, c.device->CreateBuffer(&bd, &init, &vb_col));
+
+    D3D11_RASTERIZER_DESC rd = {};
+    rd.FillMode = D3D11_FILL_SOLID;
+    rd.CullMode = D3D11_CULL_NONE;
+    rd.DepthClipEnable = TRUE;
+    Com<ID3D11RasterizerState> rs_none, rs_front;
+    CHECK_HR(T, c.device->CreateRasterizerState(&rd, &rs_none));
+    rd.CullMode = D3D11_CULL_FRONT;
+    CHECK_HR(T, c.device->CreateRasterizerState(&rd, &rs_front));
+
+    D3D11_BLEND_DESC bsd = {};
+    bsd.RenderTarget[0].BlendEnable = TRUE;
+    bsd.RenderTarget[0].SrcBlend = D3D11_BLEND_BLEND_FACTOR;
+    bsd.RenderTarget[0].DestBlend = D3D11_BLEND_ZERO;
+    bsd.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+    bsd.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+    bsd.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ZERO;
+    bsd.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+    bsd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+    Com<ID3D11BlendState> bs_factor;
+    CHECK_HR(T, c.device->CreateBlendState(&bsd, &bs_factor));
+
+    c.ctx->ClearState();
+    c.ctx->ClearRenderTargetView(rtv_a, clear0);
+    ID3D11RenderTargetView *r_a = rtv_a;
+    ID3D11Buffer *vbs[2] = {vb_pos, vb_col};
+    UINT strides[2] = {sizeof(Vertex), 16};
+    UINT offs[2] = {0, 0};
+    c.ctx->OMSetRenderTargets(1, &r_a, nullptr);
+    c.ctx->RSSetViewports(1, &vp);
+    c.ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    c.ctx->VSSetShader(vs, nullptr, 0);
+    c.ctx->PSSetShader(ps_col, nullptr, 0);
+    c.ctx->IASetVertexBuffers(0, 2, vbs, strides, offs);
+
+    /* Same-mask switch (il -> il_dup), then different-mask switch (-> il_two_slots) */
+    c.ctx->IASetInputLayout(il);
+    c.ctx->RSSetState(rs_none);
+    const float bf_a[4] = {1.0f, 0.25f, 1.0f, 1.0f};
+    const float bf_b[4] = {0.0f, 1.0f, 0.0f, 1.0f};
+    c.ctx->OMSetBlendState(bs_factor, bf_a, 0xffffffffu);
+    c.ctx->Draw(6, 0);
+    /* Toggle cull & blend factor A -> B -> A inside ONE render pass */
+    c.ctx->IASetInputLayout(il_dup);
+    c.ctx->RSSetState(rs_front);
+    c.ctx->OMSetBlendState(bs_factor, bf_b, 0xffffffffu);
+    c.ctx->Draw(6, 0);
+    c.ctx->IASetInputLayout(il_two_slots);
+    c.ctx->RSSetState(rs_none);
+    c.ctx->OMSetBlendState(bs_factor, bf_a, 0xffffffffu);
+    c.ctx->Draw(6, 0);
+
+    auto img_sd = readback_tex2d(c, rt_a, 0, 4);
+    /* il_two_slots reads green (0,1,0,1) from slot 1 multiplied by bf_a (1,0.25,1,1) => (0, 64, 0, 255) */
+    CHECK("hotpath_il_mask_and_state_dedup", img_sd.size() == W * H * 4 && px_eq(img_sd, W, 8, 8, 0, 64, 0, 255, 3));
+  }
+
+  c.ctx->ClearState();
+}
+
 int
 main(int argc, char **argv) {
   g_out = stdout;
@@ -4816,6 +5250,7 @@ main(int argc, char **argv) {
   test_attachmentless_scissor_clamping(c);
   test_gs50_stream_output(c);
   test_shared_mutable_srgb_views(c);
+  test_hotpath_binding_and_retention(c);
 
   emit("[SUMMARY] passed=%d failed=%d", g_passes, g_fails);
   if (g_out != stdout)
