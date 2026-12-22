@@ -643,7 +643,7 @@ HRESULT InitializeAndNormalizeViewDescriptor(
 
 bool ValidateTextureSRVFormat(
     DXGI_FORMAT ResourceFormat, DXGI_FORMAT ViewFormat, Texture *pTexture,
-    const MTL_DXGI_FORMAT_DESC &ViewMetalFormat
+    const MTL_DXGI_FORMAT_DESC &ViewMetalFormat, uint32_t ResourceMiscFlags = 0
 );
 
 template <typename TEXTURE_DESC>

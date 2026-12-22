@@ -384,12 +384,22 @@ CreateMTLTextureDescriptorInternal(
     // decoder not supported: D3D11_BIND_DECODER, D3D11_BIND_VIDEO_ENCODER
   }
 
+  constexpr uint32_t kSharedMiscMask =
+      D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX | D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
+  const bool isSharedSrgbMutable =
+      (MiscFlags & kSharedMiscMask) &&
+      (Format == DXGI_FORMAT_R8G8B8A8_UNORM || Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ||
+       Format == DXGI_FORMAT_B8G8R8A8_UNORM || Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
+       Format == DXGI_FORMAT_B8G8R8X8_UNORM || Format == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB);
+
   if ((metal_format.Flag &
        (MTL_DXGI_FORMAT_TYPELESS | MTL_DXGI_FORMAT_EMULATED_RGB32 | MTL_DXGI_FORMAT_EMULATED_LINEAR_DEPTH_STENCIL)) ||
       (BindFlags & D3D11_BIND_UNORDERED_ACCESS) ||
+      isSharedSrgbMutable ||
       (metal_format.PixelFormat == WMTPixelFormatA8Unorm && (MiscFlags & D3D11_RESOURCE_MISC_GENERATE_MIPS))) {
     // Necessary for Metal validation whenever views reinterpret the pixel format
     // (typeless casts, ClearUnorderedAccessViewUint's uint view reinterpretation,
+    // shared/presentable UNORM <-> UNORM_SRGB swapchain backbuffer views,
     // and GenerateMips' A8Unorm -> R8Unorm workaround).
     metal_usage |= WMTTextureUsagePixelFormatView;
   }

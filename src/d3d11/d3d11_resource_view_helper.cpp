@@ -287,6 +287,30 @@ AreDXGIResourceAndViewFormatsCompatible(DXGI_FORMAT resourceFormat, DXGI_FORMAT 
 }
 
 bool
+IsSharedMutableSrgbPair(DXGI_FORMAT resourceFormat, DXGI_FORMAT viewFormat, uint32_t resourceMiscFlags) {
+  constexpr uint32_t kSharedMiscMask =
+      D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX | D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
+  if (!(resourceMiscFlags & kSharedMiscMask))
+    return false;
+  switch (resourceFormat) {
+  case DXGI_FORMAT_R8G8B8A8_UNORM:
+    return viewFormat == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+  case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+    return viewFormat == DXGI_FORMAT_R8G8B8A8_UNORM;
+  case DXGI_FORMAT_B8G8R8A8_UNORM:
+    return viewFormat == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+  case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+    return viewFormat == DXGI_FORMAT_B8G8R8A8_UNORM;
+  case DXGI_FORMAT_B8G8R8X8_UNORM:
+    return viewFormat == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB;
+  case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
+    return viewFormat == DXGI_FORMAT_B8G8R8X8_UNORM;
+  default:
+    return false;
+  }
+}
+
+bool
 CheckMetalPixelFormatViewInvariant(Texture *pTexture, WMTPixelFormat viewFormat) {
   if (!(pTexture->usage() & WMTTextureUsagePixelFormatView) &&
       ORIGINAL_FORMAT(viewFormat) != ORIGINAL_FORMAT(pTexture->pixelFormat())) {
@@ -300,13 +324,14 @@ CheckMetalPixelFormatViewInvariant(Texture *pTexture, WMTPixelFormat viewFormat)
 bool
 ValidateTextureSRVFormat(
     DXGI_FORMAT ResourceFormat, DXGI_FORMAT ViewFormat, Texture *pTexture,
-    const MTL_DXGI_FORMAT_DESC &ViewMetalFormat
+    const MTL_DXGI_FORMAT_DESC &ViewMetalFormat, uint32_t ResourceMiscFlags
 ) {
   if (ViewMetalFormat.PixelFormat == WMTPixelFormatInvalid)
     return false;
   if (IsDepthStencilViewFormat(ViewFormat))
     return false;
-  if (!AreDXGIResourceAndViewFormatsCompatible(ResourceFormat, ViewFormat))
+  if (!AreDXGIResourceAndViewFormatsCompatible(ResourceFormat, ViewFormat) &&
+      !IsSharedMutableSrgbPair(ResourceFormat, ViewFormat, ResourceMiscFlags))
     return false;
   switch (pTexture->pixelFormat()) {
   case WMTPixelFormatDepth16Unorm:
@@ -355,7 +380,7 @@ InitializeAndNormalizeViewDescriptor(
 ) {
   MTL_DXGI_FORMAT_DESC metal_format;
   if (FAILED(MTLQueryDXGIFormat(pDevice->GetMTLDevice(), ViewDesc.Format, metal_format)) ||
-      !ValidateTextureSRVFormat(ResourceFormat, ViewDesc.Format, pTexture, metal_format)) {
+      !ValidateTextureSRVFormat(ResourceFormat, ViewDesc.Format, pTexture, metal_format, ResourceMiscFlags)) {
     WARN("Failed to create SRV: incompatible/unsupported format ", ViewDesc.Format,
          " for resource format ", ResourceFormat);
     return E_INVALIDARG;
@@ -783,14 +808,14 @@ HRESULT InitializeAndNormalizeViewDescriptor(
     D3D11_RENDER_TARGET_VIEW_DESC1 &ViewDesc, MTL_RENDER_PASS_ATTACHMENT_DESC &AttachmentDesc,
     TextureViewDescriptor &Descriptor
 ) {
-  (void)ResourceMiscFlags;
   MTL_DXGI_FORMAT_DESC metal_format;
   if (FAILED(MTLQueryDXGIFormat(pDevice->GetMTLDevice(), ViewDesc.Format, metal_format)) ||
       metal_format.PixelFormat == WMTPixelFormatInvalid) {
     WARN("Failed to create RTV due to unsupported format ", ViewDesc.Format);
     return E_INVALIDARG;
   }
-  if (!AreDXGIResourceAndViewFormatsCompatible(ResourceFormat, ViewDesc.Format) ||
+  if ((!AreDXGIResourceAndViewFormatsCompatible(ResourceFormat, ViewDesc.Format) &&
+       !IsSharedMutableSrgbPair(ResourceFormat, ViewDesc.Format, ResourceMiscFlags)) ||
       (metal_format.Flag & (MTL_DXGI_FORMAT_DEPTH_PLANER | MTL_DXGI_FORMAT_STENCIL_PLANER | MTL_DXGI_FORMAT_BC)) ||
       IsMetalDepthStencilFormat(pTexture->pixelFormat())) {
     WARN("Failed to create RTV: incompatible/non-RT format ", ViewDesc.Format,

@@ -4588,6 +4588,162 @@ test_gs50_stream_output(Ctx &c) {
   }
 }
 
+static void
+test_shared_mutable_srgb_views(Ctx &c) {
+  const char *T = "shared_mutable_srgb_views";
+  const UINT W = 16, H = 16;
+
+  auto run_pair = [&](DXGI_FORMAT base_fmt, DXGI_FORMAT srgb_fmt, bool bgra_order, const char *label) {
+    D3D11_TEXTURE2D_DESC td = {};
+    td.Width = W;
+    td.Height = H;
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = base_fmt;
+    td.SampleDesc = {1, 0};
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    td.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
+
+    Com<ID3D11Texture2D> tex;
+    HRESULT hr = c.device->CreateTexture2D(&td, nullptr, &tex);
+    CHECK(label, SUCCEEDED(hr) && tex, return);
+
+    // 1. Producer sRGB RTV on UNORM shared backbuffer (DXGI flip-model linear->sRGB contract)
+    D3D11_RENDER_TARGET_VIEW_DESC rtvd = {};
+    rtvd.Format = srgb_fmt;
+    rtvd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+    Com<ID3D11RenderTargetView> srgb_rtv;
+    hr = c.device->CreateRenderTargetView(tex, &rtvd, &srgb_rtv);
+    CHECK(label, SUCCEEDED(hr) && srgb_rtv, return);
+
+    // Render a fullscreen quad with linear (0.5, 0.25, 0.0, 1.0) through the sRGB RTV:
+    // hardware sRGB encoding must write ~188, ~137, 0, 255 (NOT 128, 64, 0, 255).
+    Vertex quad[6];
+    memcpy(quad, kQuadFull, sizeof(quad));
+    for (auto &v : quad) {
+      v.color[0] = 0.5f;
+      v.color[1] = 0.25f;
+      v.color[2] = 0.0f;
+      v.color[3] = 1.0f;
+    }
+    Com<ID3D11Buffer> vb;
+    D3D11_BUFFER_DESC vbd = {sizeof(quad), D3D11_USAGE_IMMUTABLE, D3D11_BIND_VERTEX_BUFFER, 0, 0, 0};
+    D3D11_SUBRESOURCE_DATA vinit = {quad, 0, 0};
+    CHECK(label, SUCCEEDED(c.device->CreateBuffer(&vbd, &vinit, &vb)), return);
+    Com<ID3D11VertexShader> vs;
+    Com<ID3D11PixelShader> ps;
+    Com<ID3D11InputLayout> il;
+    CHECK(label, SUCCEEDED(c.device->CreateVertexShader(dxbc_vs_pass, sizeof(dxbc_vs_pass), nullptr, &vs)), return);
+    CHECK(label, SUCCEEDED(c.device->CreatePixelShader(dxbc_ps_color, sizeof(dxbc_ps_color), nullptr, &ps)), return);
+    CHECK(label, SUCCEEDED(c.device->CreateInputLayout(kLayout, 3, dxbc_vs_pass, sizeof(dxbc_vs_pass), &il)), return);
+
+    const float zero[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    c.ctx->ClearRenderTargetView(srgb_rtv, zero);
+    ID3D11RenderTargetView *rtvs[1] = {srgb_rtv};
+    c.ctx->OMSetRenderTargets(1, rtvs, nullptr);
+    D3D11_VIEWPORT vp = {0, 0, (float)W, (float)H, 0.0f, 1.0f};
+    c.ctx->RSSetViewports(1, &vp);
+    c.ctx->IASetInputLayout(il);
+    UINT stride = sizeof(Vertex), off = 0;
+    ID3D11Buffer *vbs[1] = {vb};
+    c.ctx->IASetVertexBuffers(0, 1, vbs, &stride, &off);
+    c.ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    c.ctx->VSSetShader(vs, nullptr, 0);
+    c.ctx->PSSetShader(ps, nullptr, 0);
+    c.ctx->Draw(6, 0);
+    ID3D11RenderTargetView *null_rtv[1] = {nullptr};
+    c.ctx->OMSetRenderTargets(1, null_rtv, nullptr);
+
+    auto img = readback_tex2d(c, tex, 0, 4);
+    CHECK(label, img.size() == W * H * 4, return);
+    uint8_t exp0 = bgra_order ? 0 : 188;
+    uint8_t exp1 = 137;
+    uint8_t exp2 = bgra_order ? 188 : 0;
+    CHECK(label, px_eq(img, W, 8, 8, exp0, exp1, exp2, 255, 2), log_px(img, W, 8, 8, label));
+
+    // 2. Producer sRGB SRV + UNORM RTV on the same shared texture
+    D3D11_SHADER_RESOURCE_VIEW_DESC srvd = {};
+    srvd.Format = srgb_fmt;
+    srvd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    srvd.Texture2D = {0, 1};
+    Com<ID3D11ShaderResourceView> srgb_srv;
+    CHECK(label, SUCCEEDED(c.device->CreateShaderResourceView(tex, &srvd, &srgb_srv)) && srgb_srv);
+
+    rtvd.Format = base_fmt;
+    Com<ID3D11RenderTargetView> unorm_rtv;
+    CHECK(label, SUCCEEDED(c.device->CreateRenderTargetView(tex, &rtvd, &unorm_rtv)) && unorm_rtv);
+    const float half[4] = {0.5f, 0.25f, 0.0f, 1.0f};
+    c.ctx->ClearRenderTargetView(unorm_rtv, half);
+    auto img_unorm = readback_tex2d(c, tex, 0, 4);
+    CHECK(label, img_unorm.size() == W * H * 4, return);
+    uint8_t u0 = bgra_order ? 0 : 128;
+    uint8_t u1 = 64;
+    uint8_t u2 = bgra_order ? 128 : 0;
+    CHECK(label, px_eq(img_unorm, W, 8, 8, u0, u1, u2, 255, 2), log_px(img_unorm, W, 8, 8, label));
+
+    // 3. Consumer OpenSharedResource must also accept sRGB RTV & SRV cleanly under MTL_DEBUG_LAYER=1
+    Com<IDXGIResource> dxgi_res;
+    CHECK(label, SUCCEEDED(tex->QueryInterface(__uuidof(IDXGIResource), (void **)&dxgi_res)) && dxgi_res, return);
+    HANDLE shared_handle = nullptr;
+    CHECK(label, SUCCEEDED(dxgi_res->GetSharedHandle(&shared_handle)) && shared_handle != nullptr, return);
+    Com<ID3D11Texture2D> imported;
+    CHECK(
+        label,
+        SUCCEEDED(c.device->OpenSharedResource(shared_handle, __uuidof(ID3D11Texture2D), (void **)&imported)) &&
+            imported,
+        return
+    );
+    rtvd.Format = srgb_fmt;
+    Com<ID3D11RenderTargetView> imp_srgb_rtv;
+    CHECK(label, SUCCEEDED(c.device->CreateRenderTargetView(imported, &rtvd, &imp_srgb_rtv)) && imp_srgb_rtv);
+    Com<ID3D11ShaderResourceView> imp_srgb_srv;
+    CHECK(label, SUCCEEDED(c.device->CreateShaderResourceView(imported, &srvd, &imp_srgb_srv)) && imp_srgb_srv);
+    c.ctx->ClearRenderTargetView(imp_srgb_rtv, half);
+    auto img_imp = readback_tex2d(c, imported, 0, 4);
+    CHECK(label, img_imp.size() == W * H * 4, return);
+    CHECK(label, px_eq(img_imp, W, 8, 8, exp0, exp1, exp2, 255, 2), log_px(img_imp, W, 8, 8, label));
+
+    // 4. Negative gates: cross-family / non-sRGB casts and sRGB UAV must still fail E_INVALIDARG
+    rtvd.Format = (base_fmt == DXGI_FORMAT_R8G8B8A8_UNORM) ? DXGI_FORMAT_B8G8R8A8_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM;
+    Com<ID3D11RenderTargetView> bad_rtv;
+    CHECK(label, c.device->CreateRenderTargetView(tex, &rtvd, &bad_rtv) == E_INVALIDARG && !bad_rtv);
+    rtvd.Format = DXGI_FORMAT_R8G8B8A8_UINT;
+    CHECK(label, c.device->CreateRenderTargetView(tex, &rtvd, &bad_rtv) == E_INVALIDARG && !bad_rtv);
+    srvd.Format = DXGI_FORMAT_R8G8B8A8_UINT;
+    Com<ID3D11ShaderResourceView> bad_srv;
+    CHECK(label, c.device->CreateShaderResourceView(tex, &srvd, &bad_srv) == E_INVALIDARG && !bad_srv);
+  };
+
+  run_pair(DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, false, "shared_rgba8_unorm_to_srgb");
+  run_pair(DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, true, "shared_bgra8_unorm_to_srgb");
+  run_pair(DXGI_FORMAT_B8G8R8X8_UNORM, DXGI_FORMAT_B8G8R8X8_UNORM_SRGB, true, "shared_bgrx8_unorm_to_srgb");
+
+  // Non-shared UNORM texture must still reject sRGB RTV & SRV strictly per D3D11 spec
+  D3D11_TEXTURE2D_DESC td = {};
+  td.Width = W;
+  td.Height = H;
+  td.MipLevels = 1;
+  td.ArraySize = 1;
+  td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+  td.SampleDesc = {1, 0};
+  td.Usage = D3D11_USAGE_DEFAULT;
+  td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+  Com<ID3D11Texture2D> non_shared;
+  CHECK(T, SUCCEEDED(c.device->CreateTexture2D(&td, nullptr, &non_shared)) && non_shared, return);
+  D3D11_RENDER_TARGET_VIEW_DESC rtvd = {};
+  rtvd.Format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+  rtvd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+  Com<ID3D11RenderTargetView> bad_rtv;
+  CHECK(T, c.device->CreateRenderTargetView(non_shared, &rtvd, &bad_rtv) == E_INVALIDARG && !bad_rtv);
+  D3D11_SHADER_RESOURCE_VIEW_DESC srvd = {};
+  srvd.Format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+  srvd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+  srvd.Texture2D = {0, 1};
+  Com<ID3D11ShaderResourceView> bad_srv;
+  CHECK(T, c.device->CreateShaderResourceView(non_shared, &srvd, &bad_srv) == E_INVALIDARG && !bad_srv);
+}
+
 int
 main(int argc, char **argv) {
   g_out = stdout;
@@ -4659,6 +4815,7 @@ main(int argc, char **argv) {
   test_resource_view_bounds_validation(c);
   test_attachmentless_scissor_clamping(c);
   test_gs50_stream_output(c);
+  test_shared_mutable_srgb_views(c);
 
   emit("[SUMMARY] passed=%d failed=%d", g_passes, g_fails);
   if (g_out != stdout)
