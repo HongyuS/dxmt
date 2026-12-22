@@ -1,4 +1,5 @@
 #include "d3d11_multithread.hpp"
+#include "dxmt_profile.hpp"
 #include "thread.hpp"
 #include "util_bit.hpp"
 #include "util_likely.hpp"
@@ -9,6 +10,8 @@ namespace dxmt {
 void d3d11_device_mutex::lock() {
   if (!protected_)
     return;
+  const bool prof = profileEnabled();
+  const uint64_t t0 = prof ? profileNowNs() : 0;
   uint32_t tid = dxmt::this_thread::get_id();
   uint32_t expected = 0;
   while(!owner_.compare_exchange_weak(expected, tid, std::memory_order_acquire)) {
@@ -26,14 +29,26 @@ void d3d11_device_mutex::lock() {
     }
     expected = 0;
   }
+  if (unlikely(prof) && counter_ == 0) {
+    const uint64_t t1 = profileNowNs();
+    profileRecordLockWait(t1 >= t0 ? t1 - t0 : 0);
+    hold_t0_ = t1;
+  }
   counter_++;
 }
 void d3d11_device_mutex::unlock() noexcept {
   if (!protected_)
     return;
   counter_--;
-  if (likely(counter_ == 0))
+  if (likely(counter_ == 0)) {
+    const uint64_t t0 = hold_t0_;
+    hold_t0_ = 0;
     owner_.store(0, std::memory_order_release);
+    if (profileEnabled() && t0 != 0) {
+      const uint64_t t1 = profileNowNs();
+      profileRecordLockHold(t1 >= t0 ? t1 - t0 : 0);
+    }
+  }
 }
 
 bool d3d11_device_mutex::set_protected(bool Protected) {

@@ -23,6 +23,7 @@
 #include "dxmt_format.hpp"
 #include "dxmt_occlusion_query.hpp"
 #include "dxmt_presenter.hpp"
+#include "dxmt_profile.hpp"
 #include "wsi_platform.hpp"
 #include <atomic>
 #include <cstdint>
@@ -1078,6 +1079,8 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
     }
     switch (current->type) {
     case EncoderType::Render: {
+      if (profileEnabled())
+        g_dxmt_profile.render_passes.fetch_add(1, std::memory_order_relaxed);
       auto data = static_cast<RenderEncoderData *>(current);
       WMTRenderPassInfo render_pass_info;
       WMT::InitializeRenderPassInfo(render_pass_info);
@@ -1274,6 +1277,8 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
       break;
     }
     case EncoderType::Compute: {
+      if (profileEnabled())
+        g_dxmt_profile.compute_passes.fetch_add(1, std::memory_order_relaxed);
       auto data = static_cast<ComputeEncoderData *>(current);
       auto encoder = cmdbuf.computeCommandEncoder(true);
       wmtcmd_compute_nop setup_head = {WMTComputeCommandNop, {}, {}};
@@ -1320,6 +1325,8 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
       break;
     }
     case EncoderType::Blit: {
+      if (profileEnabled())
+        g_dxmt_profile.blit_passes.fetch_add(1, std::memory_order_relaxed);
       auto data = static_cast<BlitEncoderData *>(current);
       auto encoder = cmdbuf.blitCommandEncoder();
       wmtcmd_blit_nop setup_head = {WMTBlitCommandNop, {}, {}};
@@ -1353,6 +1360,8 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
       break;
     }
     case EncoderType::Present: {
+      if (profileEnabled())
+        g_dxmt_profile.present_passes.fetch_add(1, std::memory_order_relaxed);
       auto data = static_cast<PresentData *>(current);
       auto t0 = clock::now();
       auto drawable = data->presenter->encodeCommands(
@@ -1366,6 +1375,11 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
       );
       auto t1 = clock::now();
       currentFrameStatistics().drawable_blocking_interval += (t1 - t0);
+      if (profileEnabled()) {
+        const uint64_t wait_ns = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
+        profileRecordSyncWait(wait_ns);
+      }
       if (data->after > 0)
         cmdbuf.presentDrawableAfterMinimumDuration(drawable, data->after);
       else

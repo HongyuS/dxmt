@@ -20,6 +20,7 @@
 #include "airconv_public.h"
 #include "d3d11_device.hpp"
 #include "d3d11_pipeline.hpp"
+#include "dxmt_profile.hpp"
 #include "log/log.hpp"
 #include <algorithm>
 
@@ -94,7 +95,13 @@ public:
   }
 
   void GetPipeline(MTL_COMPILED_GRAPHICS_PIPELINE *pPipeline) final {
-    ready_.wait(false, std::memory_order_acquire);
+    if (profileEnabled() && !ready_.load(std::memory_order_acquire)) {
+      const uint64_t t0 = profileNowNs();
+      ready_.wait(false, std::memory_order_acquire);
+      profileRecordPsoWait(profileNowNs() - t0);
+    } else {
+      ready_.wait(false, std::memory_order_acquire);
+    }
     *pPipeline = {state_mesh_, mesh_tg_size_};
   }
 
@@ -126,6 +133,8 @@ public:
         return this;
       }
     }
+
+    const uint64_t t0 = profileEnabled() ? profileNowNs() : 0;
 
     WMTMeshRenderPipelineInfo info;
     WMT::InitializeMeshRenderPipelineInfo(info);
@@ -200,6 +209,10 @@ public:
       if (state_mesh_ == nullptr && retried)
         ERR("Mesh PSO retry without integer color writes also failed: ",
             err.description().getUTF8String());
+    }
+    if (profileEnabled()) {
+      profileRecordPsoCompile(profileNowNs() - t0);
+      profileMaybeDump();
     }
     return this;
   }

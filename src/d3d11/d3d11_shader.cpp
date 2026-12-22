@@ -3,6 +3,7 @@
 #include "airconv_public.h"
 #include "config/config.hpp"
 #include "d3d11_input_layout.hpp"
+#include "dxmt_profile.hpp"
 #include "sha1/sha1_util.hpp"
 #include <mutex>
 
@@ -57,9 +58,11 @@ public:
 
   ThreadpoolWork *
   RunThreadpoolWork() {
+    const uint64_t t0 = profileEnabled() ? profileNowNs() : 0;
     auto pool = WMT::MakeAutoreleasePool();
     WMT::Reference<WMT::Error> err;
     WMT::Reference<WMT::DispatchData> lib_data = shader_->find_cached_variant(variant_digest_);
+    bool from_disk_cache = false;
 
     while (lib_data != nullptr) {
       auto library = device_->GetMTLDevice().newLibrary(lib_data, err);
@@ -77,6 +80,7 @@ public:
         lib_data = nullptr;
         break;
       }
+      from_disk_cache = true;
       break;
     }
 
@@ -84,8 +88,11 @@ public:
       SM50_COMPILED_BITCODE bitcode;
       sm50_bitcode_t compile_result = proc(func_name.c_str(), &sm50_common);
 
-      if (!compile_result)
+      if (!compile_result) {
+        if (profileEnabled())
+          profileRecordShaderCompile(profileNowNs() - t0, false);
         return this;
+      }
 
       SM50GetCompiledBitcode(compile_result, &bitcode);
       lib_data = WMT::MakeDispatchData(bitcode.Data, bitcode.Size);
@@ -94,6 +101,8 @@ public:
       if (err) {
         ERR("Failed to create MTLLibrary: ", err.description().getUTF8String());
         shader_->dump();
+        if (profileEnabled())
+          profileRecordShaderCompile(profileNowNs() - t0, false);
         return this;
       }
 
@@ -106,6 +115,11 @@ public:
         ERR("Failed to create MTLFunction: ", func_name);
         shader_->dump();
       }
+    }
+
+    if (profileEnabled()) {
+      profileRecordShaderCompile(profileNowNs() - t0, from_disk_cache);
+      profileMaybeDump();
     }
 
     return this;

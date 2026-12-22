@@ -16,6 +16,7 @@ private:
   bool protected_ = false;
   std::atomic_uint32_t owner_ = 0;
   uint32_t counter_ = 0;
+  uint64_t hold_t0_ = 0;
 };
 
 class D3D11Multithread : public ID3D11Multithread {

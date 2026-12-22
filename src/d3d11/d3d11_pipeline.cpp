@@ -3,6 +3,7 @@
 #include "d3d11_pipeline.hpp"
 #include "d3d11_device.hpp"
 #include "d3d11_shader.hpp"
+#include "dxmt_profile.hpp"
 #include "log/log.hpp"
 #include <atomic>
 
@@ -57,7 +58,13 @@ public:
   }
 
   void GetPipeline(MTL_COMPILED_GRAPHICS_PIPELINE *pPipeline) final {
-    ready_.wait(false, std::memory_order_acquire);
+    if (profileEnabled() && !ready_.load(std::memory_order_acquire)) {
+      const uint64_t t0 = profileNowNs();
+      ready_.wait(false, std::memory_order_acquire);
+      profileRecordPsoWait(profileNowNs() - t0);
+    } else {
+      ready_.wait(false, std::memory_order_acquire);
+    }
     *pPipeline = {state_};
   }
 
@@ -73,6 +80,8 @@ public:
     if (PixelShader && !PixelShader->GetShader(&ps)) {
       return PixelShader;
     }
+
+    const uint64_t t0 = profileEnabled() ? profileNowNs() : 0;
 
     WMTRenderPipelineInfo info;
     WMT::InitializeRenderPipelineInfo(info);
@@ -144,8 +153,15 @@ public:
         if (retried)
           ERR("PSO retry without integer color writes also failed: ",
               err.description().getUTF8String());
+        if (profileEnabled())
+          profileRecordPsoCompile(profileNowNs() - t0);
         return this;
       }
+    }
+
+    if (profileEnabled()) {
+      profileRecordPsoCompile(profileNowNs() - t0);
+      profileMaybeDump();
     }
 
     TRACE("Compiled 1 PSO");
@@ -198,7 +214,13 @@ public:
   }
 
   void GetPipeline(MTL_COMPILED_COMPUTE_PIPELINE *pPipeline) final {
-    ready_.wait(false, std::memory_order_acquire);
+    if (profileEnabled() && !ready_.load(std::memory_order_acquire)) {
+      const uint64_t t0 = profileNowNs();
+      ready_.wait(false, std::memory_order_acquire);
+      profileRecordPsoWait(profileNowNs() - t0);
+    } else {
+      ready_.wait(false, std::memory_order_acquire);
+    }
     *pPipeline = {state_};
   }
 
@@ -212,6 +234,8 @@ public:
       return ComputeShader;
     }
 
+    const uint64_t t0 = profileEnabled() ? profileNowNs() : 0;
+
     WMTComputePipelineInfo info;
     WMT::InitializeComputePipelineInfo(info);
 
@@ -222,6 +246,11 @@ public:
         (1u << SM50_BINDING_INDEX_ARGUMENT_TABLE);
 
     state_ = device_->GetMTLDevice().newComputePipelineState(info, err);
+
+    if (profileEnabled()) {
+      profileRecordPsoCompile(profileNowNs() - t0);
+      profileMaybeDump();
+    }
 
     if (!state_) {
       ERR("Failed to create compute PSO: ", err.description().getUTF8String());

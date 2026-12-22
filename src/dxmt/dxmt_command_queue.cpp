@@ -19,6 +19,7 @@
 
 #include "dxmt_command_queue.hpp"
 #include "Metal.hpp"
+#include "dxmt_profile.hpp"
 #include "dxmt_statistics.hpp"
 #include "util_env.hpp"
 #include "util_win32_compat.h"
@@ -94,6 +95,7 @@ CommandQueue::~CommandQueue() {
     chunk.reset();
   };
   event_listener_thread.join();
+  profileDump("destroy");
   TRACE("Destructed command queue");
 }
 
@@ -116,9 +118,24 @@ CommandQueue::CommitCurrentChunk() {
   chunk_ongoing.fetch_add(1, std::memory_order_relaxed);
   auto t1 = clock::now();
   statistics.commit_interval += (t1 - t0);
+  if (profileEnabled()) {
+    const uint64_t submits =
+        g_dxmt_profile.submits.fetch_add(1, std::memory_order_relaxed) + 1;
+    const uint64_t wait_ns = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
+    g_dxmt_profile.commit_wait_ns.fetch_add(wait_ns, std::memory_order_relaxed);
+    if ((submits & 0x3Fu) == 0)
+      profileMaybeDump();
+  }
 
 #else
   CommitChunkInternal(chunk, ready_for_encode.fetch_add(1, std::memory_order_relaxed));
+  if (profileEnabled()) {
+    const uint64_t submits =
+        g_dxmt_profile.submits.fetch_add(1, std::memory_order_relaxed) + 1;
+    if ((submits & 0x3Fu) == 0)
+      profileMaybeDump();
+  }
 #endif
 
   cpu_command_allocator.free_blocks(cpu_coherent.signaledValue());
@@ -203,7 +220,15 @@ CommandQueue::WaitForFinishThread() {
       break;
     auto &chunk = chunks[internal_seq % kCommandChunkCount];
     if (chunk.attached_cmdbuf.status() <= WMTCommandBufferStatusScheduled) {
-      chunk.attached_cmdbuf.waitUntilCompleted();
+      if (profileEnabled()) {
+        const uint64_t t0 = profileNowNs();
+        chunk.attached_cmdbuf.waitUntilCompleted();
+        const uint64_t t1 = profileNowNs();
+        g_dxmt_profile.gpu_finish_ns.fetch_add(
+            t1 >= t0 ? t1 - t0 : 0, std::memory_order_relaxed);
+      } else {
+        chunk.attached_cmdbuf.waitUntilCompleted();
+      }
     }
     if (chunk.attached_cmdbuf.status() == WMTCommandBufferStatusError) {
       ERR("Device error at frame ", chunk.frame_, ": ", chunk.attached_cmdbuf.error().description().getUTF8String());

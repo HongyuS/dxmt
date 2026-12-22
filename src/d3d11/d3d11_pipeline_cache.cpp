@@ -3,6 +3,7 @@
 #include "d3d11_device.hpp"
 #include "d3d11_shader.hpp"
 #include "d3d11_pipeline.hpp"
+#include "dxmt_profile.hpp"
 #include "dxmt_shader_cache.hpp"
 #include "dxmt_tasks.hpp"
 #include "log/log.hpp"
@@ -116,12 +117,16 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
     virtual CompiledShader *get_shader(ShaderVariant variant) {
       auto c = variants.insert({variant, nullptr});
       if (c.second) {
+        if (profileEnabled())
+          g_dxmt_profile.shader_misses.fetch_add(1, std::memory_order_relaxed);
         c.first->second = std::visit(
             [=, this](auto var) {
               return CreateVariantShader(cache->device, this, var);
             },
             variant);
         cache->scheduler_.submit(c.first->second.get());
+      } else if (profileEnabled()) {
+        g_dxmt_profile.shader_hits.fetch_add(1, std::memory_order_relaxed);
       }
       return c.first->second.get();
     }
@@ -223,12 +228,15 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
                                  uint32_t BytecodeLength) {
     auto sha1 = Sha1HashState::compute(pBytecode, BytecodeLength);
     {
-      std::shared_lock<std::shared_mutex> lock(mutex_shares);
+      ProfileSharedLockGuard<std::shared_mutex> lock(mutex_shares);
       auto result = shaders_.find(sha1);
       if (result != shaders_.end()) {
+        if (profileEnabled())
+          g_dxmt_profile.shader_hits.fetch_add(1, std::memory_order_relaxed);
         return shaders_.at(sha1).get();
       }
     }
+    const uint64_t t0 = profileEnabled() ? profileNowNs() : 0;
     sm50_error_t err;
     sm50_shader_t sm50;
     MTL_SHADER_REFLECTION reflection;
@@ -237,9 +245,15 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
       SM50FreeError(err);
       return nullptr;
     }
+    if (profileEnabled()) {
+      const uint64_t dt = profileNowNs() - t0;
+      g_dxmt_profile.shader_misses.fetch_add(1, std::memory_order_relaxed);
+      g_dxmt_profile.shader_compile_ns.fetch_add(dt, std::memory_order_relaxed);
+      profileUpdateMax(g_dxmt_profile.shader_compile_max_ns, dt);
+    }
     auto shader = std::make_unique<CachedSM50Shader>(this, sm50, sha1, reflection);
     {
-      std::unique_lock<std::shared_mutex> lock(mutex_shares);
+      ProfileLockGuard<std::shared_mutex> lock(mutex_shares);
       auto result = shaders_.find(sha1);
       if (result != shaders_.end()) {
         return shaders_.at(sha1).get();
@@ -325,7 +339,7 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
                          const D3D11_INPUT_ELEMENT_DESC *pInputElementDesc,
                          UINT NumElements,
                          IMTLD3D11InputLayout **ppInputLayout) override {
-    std::lock_guard<dxmt::mutex> lock(mutex_ia_);
+    ProfileLockGuard<dxmt::mutex> lock(mutex_ia_);
     std::vector<MTL_SHADER_INPUT_LAYOUT_ELEMENT_DESC> buffer(NumElements);
     uint32_t num_metal_ia_elements;
     HRESULT hr;
@@ -354,7 +368,7 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
                         UINT NumStrides, const UINT *pStrides,
                         UINT RasterizedStream,
                         IMTLD3D11StreamOutputLayout **ppSOLayout) override {
-    std::lock_guard<dxmt::mutex> lock(mutex_so_);
+    ProfileLockGuard<dxmt::mutex> lock(mutex_so_);
     std::vector<MTL_SHADER_STREAM_OUTPUT_ELEMENT_DESC> buffer(NumEntries * 4);
     std::array<uint32_t, 4> strides = {{}};
     uint32_t num_metal_so_elements;
@@ -393,12 +407,16 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
 
   void GetGraphicsPipeline(MTL_GRAPHICS_PIPELINE_DESC *pDesc,
                            MTLCompiledGraphicsPipeline **ppPipeline) override {
-    std::lock_guard<dxmt::mutex> lock(mutex_);
+    ProfileLockGuard<dxmt::mutex> lock(mutex_);
 
     if (auto iter = pipelines_.find(*pDesc); iter != pipelines_.end()) {
+      if (profileEnabled())
+        g_dxmt_profile.pso_hits.fetch_add(1, std::memory_order_relaxed);
       *ppPipeline = iter->second.get();
       return;
     }
+    if (profileEnabled())
+      g_dxmt_profile.pso_misses.fetch_add(1, std::memory_order_relaxed);
     auto [iter, inserted] = pipelines_.insert({*pDesc, CreateGraphicsPipeline(device, pDesc)});
     if (!inserted) {
       D3D11_ASSERT(0 && "duplicated graphics pipeline");
@@ -411,12 +429,16 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
   void GetGeometryPipeline(
       MTL_GRAPHICS_PIPELINE_DESC *pDesc,
       MTLCompiledGeometryPipeline **ppPipeline) override {
-    std::lock_guard<dxmt::mutex> lock(mutex_gs_);
+    ProfileLockGuard<dxmt::mutex> lock(mutex_gs_);
 
     if (auto iter = pipelines_gs_.find(*pDesc); iter != pipelines_gs_.end()) {
+      if (profileEnabled())
+        g_dxmt_profile.pso_hits.fetch_add(1, std::memory_order_relaxed);
       *ppPipeline = iter->second.get();
       return;
     }
+    if (profileEnabled())
+      g_dxmt_profile.pso_misses.fetch_add(1, std::memory_order_relaxed);
     auto [iter, inserted] = pipelines_gs_.insert({*pDesc, CreateGeometryPipeline(device, pDesc)});
     if (!inserted) {
       D3D11_ASSERT(0 && "duplicated geometry pipeline");
@@ -429,12 +451,16 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
   void GetTessellationPipeline(MTL_GRAPHICS_PIPELINE_DESC * pDesc,
                                    MTLCompiledTessellationMeshPipeline *
                                        *ppPipeline) override {
-    std::lock_guard<dxmt::mutex> lock(mutex_ts_);
+    ProfileLockGuard<dxmt::mutex> lock(mutex_ts_);
 
     if (auto iter = pipelines_ts_.find(*pDesc); iter != pipelines_ts_.end()) {
+      if (profileEnabled())
+        g_dxmt_profile.pso_hits.fetch_add(1, std::memory_order_relaxed);
       *ppPipeline = iter->second.get();
       return;
     }
+    if (profileEnabled())
+      g_dxmt_profile.pso_misses.fetch_add(1, std::memory_order_relaxed);
     auto [iter, inserted] = pipelines_ts_.insert({*pDesc, CreateTessellationMeshPipeline(device, pDesc)});
     if (!inserted) {
       D3D11_ASSERT(0 && "duplicated tessellation pipeline");
@@ -446,12 +472,16 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
 
   void GetComputePipeline(MTL_COMPUTE_PIPELINE_DESC *pDesc,
                                   MTLCompiledComputePipeline **ppPipeline) override {
-   std::lock_guard<dxmt::mutex> lock(mutex_cs_);
+    ProfileLockGuard<dxmt::mutex> lock(mutex_cs_);
 
     if (auto iter = pipelines_cs_.find(pDesc->ComputeShader); iter != pipelines_cs_.end()) {
+      if (profileEnabled())
+        g_dxmt_profile.pso_hits.fetch_add(1, std::memory_order_relaxed);
       *ppPipeline = iter->second.get();
       return;
     }
+    if (profileEnabled())
+      g_dxmt_profile.pso_misses.fetch_add(1, std::memory_order_relaxed);
     auto [iter, inserted] = pipelines_cs_.insert({pDesc->ComputeShader, CreateComputePipeline(device, pDesc->ComputeShader)});
     if (!inserted) {
       D3D11_ASSERT(0 && "duplicated compute pipeline");

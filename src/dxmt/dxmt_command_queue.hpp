@@ -27,6 +27,7 @@
 #include "dxmt_context.hpp"
 #include "dxmt_counter.hpp"
 #include "dxmt_occlusion_query.hpp"
+#include "dxmt_profile.hpp"
 #include "dxmt_resource_initializer.hpp"
 #include "dxmt_ring_bump_allocator.hpp"
 #include "dxmt_statistics.hpp"
@@ -121,6 +122,17 @@ public:
     auto t2 = clock::now();
     statistics.encode_prepare_interval += (t1 - t0);
     statistics.encode_flush_interval += (t2 - t1);
+    if (profileEnabled()) {
+      const uint64_t prep_ns = static_cast<uint64_t>(
+          std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
+      const uint64_t flush_ns = static_cast<uint64_t>(
+          std::chrono::duration_cast<std::chrono::nanoseconds>(t2 - t1).count());
+      const uint64_t total_ns = prep_ns + flush_ns;
+      g_dxmt_profile.encode_prepare_ns.fetch_add(prep_ns, std::memory_order_relaxed);
+      g_dxmt_profile.encode_flush_ns.fetch_add(flush_ns, std::memory_order_relaxed);
+      g_dxmt_profile.encode_ns.fetch_add(total_ns, std::memory_order_relaxed);
+      profileUpdateMax(g_dxmt_profile.encode_max_ns, total_ns);
+    }
   };
 
   uint64_t chunk_id;
@@ -279,6 +291,11 @@ public:
       frame_latency_fence_.wait(frame_count - max_latency_);
       auto t1 = clock::now();
       statistics.at(frame_count).present_latency_interval += (t1 - t0);
+      if (profileEnabled()) {
+        const uint64_t wait_ns = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
+        profileRecordSyncWait(wait_ns);
+      }
     }
     statistics.at(frame_count).latency = max_latency_;
   }
@@ -289,6 +306,13 @@ public:
 
   void
   WaitCPUFence(uint64_t seq) {
+    if (profileEnabled()) {
+      const uint64_t t0 = profileNowNs();
+      cpu_coherent.wait(seq);
+      const uint64_t t1 = profileNowNs();
+      profileRecordSyncWait(t1 >= t0 ? t1 - t0 : 0);
+      return;
+    }
     cpu_coherent.wait(seq);
   };
 

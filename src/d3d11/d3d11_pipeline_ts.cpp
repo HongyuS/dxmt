@@ -22,6 +22,7 @@
 #include "d3d11_device.hpp"
 #include "d3d11_pipeline.hpp"
 #include "d3d11_shader.hpp"
+#include "dxmt_profile.hpp"
 #include "log/log.hpp"
 #include "thread.hpp"
 
@@ -207,7 +208,13 @@ public:
   }
 
   void GetPipeline(MTL_COMPILED_TESSELLATION_MESH_PIPELINE *pPipeline) final {
-    ready_.wait(false, std::memory_order_acquire);
+    if (profileEnabled() && !ready_.load(std::memory_order_acquire)) {
+      const uint64_t t0 = profileNowNs();
+      ready_.wait(false, std::memory_order_acquire);
+      profileRecordPsoWait(profileNowNs() - t0);
+    } else {
+      ready_.wait(false, std::memory_order_acquire);
+    }
     *pPipeline = {state_rasterization_, hull_reflection.NumOutputElement,
                   threads_per_patch_, patch_per_group_, mesh_tg_size_};
   }
@@ -240,6 +247,8 @@ public:
         return this;
       }
     }
+
+    const uint64_t t0 = profileEnabled() ? profileNowNs() : 0;
 
     WMTMeshRenderPipelineInfo info;
     WMT::InitializeMeshRenderPipelineInfo(info);
@@ -299,7 +308,7 @@ public:
     info.max_total_threadgroups_per_mesh_grid = max_mesh_grid_;
 
     {
-      std::lock_guard<dxmt::mutex> lock(ts_global_mutex);
+      ProfileLockGuard<dxmt::mutex> lock(ts_global_mutex);
       state_rasterization_ =
           device_->GetMTLDevice().newRenderPipelineState(info, err);
     }
@@ -314,7 +323,7 @@ public:
       bool retried = false;
       if (DropIntegerColorWrites(info, num_rtvs, ps_uint_output_registers, ps_sint_output_registers, false)) {
         retried = true;
-        std::lock_guard<dxmt::mutex> lock(ts_global_mutex);
+        ProfileLockGuard<dxmt::mutex> lock(ts_global_mutex);
         state_rasterization_ =
             device_->GetMTLDevice().newRenderPipelineState(info, err);
         if (state_rasterization_ != nullptr)
@@ -324,7 +333,7 @@ public:
       if (state_rasterization_ == nullptr &&
           DropIntegerColorWrites(info, num_rtvs, 0, 0, true)) {
         retried = true;
-        std::lock_guard<dxmt::mutex> lock(ts_global_mutex);
+        ProfileLockGuard<dxmt::mutex> lock(ts_global_mutex);
         state_rasterization_ =
             device_->GetMTLDevice().newRenderPipelineState(info, err);
         if (state_rasterization_ != nullptr)
@@ -334,6 +343,11 @@ public:
       if (state_rasterization_ == nullptr && retried)
         ERR("Tessellation PSO retry without integer color writes also "
             "failed: ", err.description().getUTF8String());
+    }
+
+    if (profileEnabled()) {
+      profileRecordPsoCompile(profileNowNs() - t0);
+      profileMaybeDump();
     }
 
     return this;
