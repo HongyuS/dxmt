@@ -5178,6 +5178,251 @@ test_hotpath_binding_and_retention(Ctx &c) {
   c.ctx->ClearState();
 }
 
+/* Regression tests for DXBC FP contraction & compare-only depth sampling:
+ *  - Separate DXBC `mul` + `add`/`sub` must NOT be implicitly contracted into FMA:
+ *    for a 36-tap PCF sum == 36.0f, `1.0f / 36.0f` (0x3ce38e39) rounds up by +0.25 ULP,
+ *    so fused `fma(-36.0f, 0x3ce38e39, 1.0f)` produces `-7.45e-9` -> `log2 = NaN` ->
+ *    `pow(x, 2.2) = NaN` -> `lt(NaN, 1e-4)` is false (skipping discard) -> additive
+ *    blend poisons the RT with NaN (black shadow blobs). Unfused binary32 rounds
+ *    `36.0f * 0x3ce38e39 == 1.0f`, giving `+0.0f` -> `log2 = -Inf` -> `exp2 = 0.0f` ->
+ *    clean discard preserving pre-existing ambient lighting.
+ *  - Compare-only `sample_c_lz` must mark the SRV as `sampled = true` (`depth2d<float,sample>`).
+ *  - With `d3d11.defuseFma=True`, explicit DXBC `mad` must also clear `AllowContract` so the
+ *    split `fmul` + `fadd` is not re-fused back into FMA by the Metal backend. */
+static void
+test_shadow_pcf_fp_contract(Ctx &c) {
+  const char *T = "shadow_pcf_fp_contract";
+  const UINT W = 16, H = 16;
+
+  auto f2u = [](float f) -> uint32_t {
+    uint32_t u = 0;
+    memcpy(&u, &f, 4);
+    return u;
+  };
+
+  auto build_pcf_ps = [&](bool use_mad) -> std::vector<uint8_t> {
+    const uint8_t *base = dxbc_ps_tex;
+    uint32_t nchunks = 0;
+    memcpy(&nchunks, base + 28, 4);
+    std::vector<uint8_t> isgn, osgn;
+    for (uint32_t i = 0; i < nchunks; i++) {
+      uint32_t off = 0, sz = 0;
+      if (32 + (i + 1) * 4 > dxbc_ps_tex_len)
+        break;
+      memcpy(&off, base + 32 + i * 4, 4);
+      if (off + 8 > dxbc_ps_tex_len)
+        continue;
+      memcpy(&sz, base + off + 4, 4);
+      if (off + 8 + sz > dxbc_ps_tex_len)
+        continue;
+      if (memcmp(base + off, "ISGN", 4) == 0)
+        isgn.assign(base + off, base + off + 8 + sz);
+      if (memcmp(base + off, "OSGN", 4) == 0)
+        osgn.assign(base + off, base + off + 8 + sz);
+    }
+    if (isgn.empty() || osgn.empty())
+      return {};
+
+    std::vector<uint32_t> body;
+    auto put = [&](std::initializer_list<uint32_t> tok) { body.insert(body.end(), tok); };
+    put({0x0100086au});                         // dcl_globalFlags refactoringAllowed
+    put({0x0300085au, 0x00106000u, 0u});        // dcl_sampler s0, mode_comparison
+    put({0x04001858u, 0x00107000u, 0u, 0x5555u}); // dcl_resource_texture2d (float,float,float,float) t0
+    put({0x03001062u, 0x00101032u, 1u});        // dcl_input_ps linear v1.xy
+    put({0x03000065u, 0x001020f2u, 0u});        // dcl_output o0.xyzw
+    put({0x02000068u, 2u});                     // dcl_temps 2
+    put({0x05000036u, 0x00100012u, 0u, 0x00004001u, f2u(0.0f)}); // mov r0.x, l(0.0)
+    put({0x05000036u, 0x00100022u, 1u, 0x00004001u, 0u});        // mov r1.y, l(0)
+    put({0x01000030u});                         // loop
+    put({0x07000021u, 0x00100042u, 1u, 0x0010001au, 1u, 0x00004001u, 36u}); // ige r1.z, r1.y, l(36)
+    put({0x03040003u, 0x0010002au, 1u});        // breakc_nz r1.z
+    // sample_c_lz r1.x, v1.xyxx, t0.xxxx, s0, l(0.5)
+    put({0x0b000047u, 0x00100012u, 1u, 0x00101046u, 1u, 0x00107006u, 0u, 0x00106000u, 0u, 0x00004001u, f2u(0.5f)});
+    put({0x07000000u, 0x00100012u, 0u, 0x0010000au, 0u, 0x0010000au, 1u}); // add r0.x, r0.x, r1.x
+    put({0x0700001eu, 0x00100022u, 1u, 0x0010001au, 1u, 0x00004001u, 1u}); // iadd r1.y, r1.y, l(1)
+    put({0x01000016u});                         // endloop
+    if (!use_mad) {
+      // mul r0.x, r0.x, l(0x3ce38e39)  [1.0f / 36.0f]
+      put({0x07000038u, 0x00100012u, 0u, 0x0010000au, 0u, 0x00004001u, 0x3ce38e39u});
+      // add r0.x, l(1.0), -r0.x
+      put({0x08000000u, 0x00100012u, 0u, 0x00004001u, f2u(1.0f), 0x8010000au, 0x00000041u, 0u});
+    } else {
+      // mad r0.x, -r0.x, l(0x3ce38e39), l(1.0)
+      put({0x0a000032u, 0x00100012u, 0u, 0x8010000au, 0x00000041u, 0u, 0x00004001u, 0x3ce38e39u, 0x00004001u,
+           f2u(1.0f)});
+    }
+    put({0x0500002fu, 0x00100012u, 0u, 0x0010000au, 0u}); // log r0.x, r0.x
+    put({0x07000038u, 0x00100012u, 0u, 0x0010000au, 0u, 0x00004001u, f2u(2.2f)}); // mul r0.x, r0.x, l(2.2)
+    put({0x05000019u, 0x00100012u, 0u, 0x0010000au, 0u}); // exp r0.x, r0.x
+    put({0x07000031u, 0x00100022u, 0u, 0x0010000au, 0u, 0x00004001u, f2u(1e-4f)}); // lt r0.y, r0.x, l(1e-4)
+    put({0x0304000du, 0x0010001au, 0u});                  // discard_nz r0.y
+    put({0x05000036u, 0x001020f2u, 0u, 0x00100006u, 0u}); // mov o0.xyzw, r0.xxxx
+    put({0x0100003eu});                                   // ret
+
+    std::vector<uint32_t> shex;
+    shex.push_back(0x00000050u); // ps_5_0
+    shex.push_back((uint32_t)(body.size() + 2));
+    shex.insert(shex.end(), body.begin(), body.end());
+    uint32_t shex_bytes = (uint32_t)(shex.size() * 4);
+
+    std::vector<uint8_t> out;
+    auto push_u32 = [&](uint32_t v) {
+      uint8_t b[4];
+      memcpy(b, &v, 4);
+      out.insert(out.end(), b, b + 4);
+    };
+    out.insert(out.end(), {'D', 'X', 'B', 'C'});
+    out.insert(out.end(), 16, 0);
+    push_u32(1);
+    uint32_t off_isgn = 44;
+    uint32_t off_osgn = off_isgn + (uint32_t)isgn.size();
+    uint32_t off_shex = off_osgn + (uint32_t)osgn.size();
+    push_u32(off_shex + 8 + shex_bytes);
+    push_u32(3);
+    push_u32(off_isgn);
+    push_u32(off_osgn);
+    push_u32(off_shex);
+    out.insert(out.end(), isgn.begin(), isgn.end());
+    out.insert(out.end(), osgn.begin(), osgn.end());
+    out.insert(out.end(), {'S', 'H', 'E', 'X'});
+    push_u32(shex_bytes);
+    const uint8_t *sp = reinterpret_cast<const uint8_t *>(shex.data());
+    out.insert(out.end(), sp, sp + shex_bytes);
+    return out;
+  };
+
+  /* Depth shadow map: left half = 0.75 (cmp LESS(0.5, 0.75) = 1.0 -> full umbra sum=36),
+   * right half = 0.25 (cmp LESS(0.5, 0.25) = 0.0 -> fully lit sum=0). */
+  D3D11_TEXTURE2D_DESC sd{};
+  sd.Width = W;
+  sd.Height = H;
+  sd.MipLevels = 1;
+  sd.ArraySize = 1;
+  sd.Format = DXGI_FORMAT_R32_TYPELESS;
+  sd.SampleDesc = {1, 0};
+  sd.Usage = D3D11_USAGE_DEFAULT;
+  sd.BindFlags = D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE;
+  std::vector<float> depth_init(W * H);
+  for (UINT y = 0; y < H; y++)
+    for (UINT x = 0; x < W; x++)
+      depth_init[y * W + x] = (x < W / 2) ? 0.75f : 0.25f;
+  D3D11_SUBRESOURCE_DATA sinit{depth_init.data(), W * 4, 0};
+  Com<ID3D11Texture2D> shadow_tex;
+  CHECK_HR(T, c.device->CreateTexture2D(&sd, &sinit, &shadow_tex));
+
+  D3D11_SHADER_RESOURCE_VIEW_DESC srvd{};
+  srvd.Format = DXGI_FORMAT_R32_FLOAT;
+  srvd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+  srvd.Texture2D = {0, 1};
+  Com<ID3D11ShaderResourceView> shadow_srv;
+  CHECK_HR(T, c.device->CreateShaderResourceView(shadow_tex, &srvd, &shadow_srv));
+
+  D3D11_SAMPLER_DESC smpd{};
+  smpd.Filter = D3D11_FILTER_COMPARISON_MIN_MAG_MIP_POINT;
+  smpd.AddressU = smpd.AddressV = smpd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+  smpd.ComparisonFunc = D3D11_COMPARISON_LESS;
+  smpd.MaxLOD = D3D11_FLOAT32_MAX;
+  Com<ID3D11SamplerState> cmp_samp;
+  CHECK_HR(T, c.device->CreateSamplerState(&smpd, &cmp_samp));
+
+  D3D11_TEXTURE2D_DESC rtd{};
+  rtd.Width = W;
+  rtd.Height = H;
+  rtd.MipLevels = 1;
+  rtd.ArraySize = 1;
+  rtd.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+  rtd.SampleDesc = {1, 0};
+  rtd.Usage = D3D11_USAGE_DEFAULT;
+  rtd.BindFlags = D3D11_BIND_RENDER_TARGET;
+  Com<ID3D11Texture2D> rt;
+  Com<ID3D11RenderTargetView> rtv;
+  CHECK_HR(T, c.device->CreateTexture2D(&rtd, nullptr, &rt));
+  CHECK_HR(T, c.device->CreateRenderTargetView(rt, nullptr, &rtv));
+
+  D3D11_BLEND_DESC bd{};
+  bd.RenderTarget[0].BlendEnable = TRUE;
+  bd.RenderTarget[0].SrcBlend = D3D11_BLEND_ONE;
+  bd.RenderTarget[0].DestBlend = D3D11_BLEND_ONE;
+  bd.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+  bd.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+  bd.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ZERO;
+  bd.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+  bd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+  Com<ID3D11BlendState> bs_add;
+  CHECK_HR(T, c.device->CreateBlendState(&bd, &bs_add));
+
+  Com<ID3D11VertexShader> vs;
+  Com<ID3D11InputLayout> il;
+  CHECK_HR(T, c.device->CreateVertexShader(dxbc_vs_pass, sizeof(dxbc_vs_pass), nullptr, &vs));
+  CHECK_HR(T, c.device->CreateInputLayout(kLayout, 3, dxbc_vs_pass, sizeof(dxbc_vs_pass), &il));
+
+  D3D11_BUFFER_DESC vbd{};
+  vbd.ByteWidth = sizeof(kQuadFull);
+  vbd.Usage = D3D11_USAGE_DEFAULT;
+  vbd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+  D3D11_SUBRESOURCE_DATA vinit{kQuadFull, 0, 0};
+  Com<ID3D11Buffer> vb;
+  CHECK_HR(T, c.device->CreateBuffer(&vbd, &vinit, &vb));
+
+  auto approx = [](float a, float b) { return !std::isnan(a) && fabsf(a - b) < 1e-3f; };
+
+  auto run_variant = [&](bool use_mad, bool expect_clean_umbra, const char *label) {
+    auto ps_dxbc = build_pcf_ps(use_mad);
+    Com<ID3D11PixelShader> ps;
+    CHECK_HR(label, c.device->CreatePixelShader(ps_dxbc.data(), ps_dxbc.size(), nullptr, &ps));
+
+    const float ambient[4] = {0.25f, 0.50f, 0.75f, 1.0f};
+    const float bf[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    D3D11_VIEWPORT vp = {0, 0, (float)W, (float)H, 0.0f, 1.0f};
+    UINT stride = sizeof(Vertex), off = 0;
+    ID3D11RenderTargetView *rtvp = rtv;
+    ID3D11Buffer *vbp = vb;
+    ID3D11ShaderResourceView *srvp = shadow_srv;
+    ID3D11SamplerState *smpp = cmp_samp;
+
+    c.ctx->ClearRenderTargetView(rtv, ambient);
+    c.ctx->OMSetRenderTargets(1, &rtvp, nullptr);
+    c.ctx->OMSetBlendState(bs_add, bf, 0xffffffffu);
+    c.ctx->RSSetViewports(1, &vp);
+    c.ctx->IASetInputLayout(il);
+    c.ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    c.ctx->IASetVertexBuffers(0, 1, &vbp, &stride, &off);
+    c.ctx->VSSetShader(vs, nullptr, 0);
+    c.ctx->PSSetShader(ps, nullptr, 0);
+    c.ctx->PSSetShaderResources(0, 1, &srvp);
+    c.ctx->PSSetSamplers(0, 1, &smpp);
+    c.ctx->Draw(6, 0);
+    c.ctx->ClearState();
+
+    auto rb = readback_tex2d(c, rt, 0, 16);
+    CHECK(label, rb.size() == W * H * 16, return);
+    const float *px_umbra = reinterpret_cast<const float *>(rb.data()) + (8 * W + 4) * 4;
+    const float *px_lit = reinterpret_cast<const float *>(rb.data()) + (8 * W + 12) * 4;
+
+    bool lit_ok = approx(px_lit[0], 1.25f) && approx(px_lit[1], 1.50f) && approx(px_lit[2], 1.75f);
+    CHECK(label, lit_ok,
+          emit("  [%s] lit=(%g,%g,%g,%g)", label, px_lit[0], px_lit[1], px_lit[2], px_lit[3]));
+    if (expect_clean_umbra) {
+      bool umbra_ok = approx(px_umbra[0], 0.25f) && approx(px_umbra[1], 0.50f) &&
+                      approx(px_umbra[2], 0.75f) && approx(px_umbra[3], 1.0f);
+      CHECK(label, umbra_ok,
+            emit("  [%s] umbra=(%g,%g,%g,%g)", label, px_umbra[0], px_umbra[1], px_umbra[2], px_umbra[3]));
+    }
+  };
+
+  /* Separate DXBC mul + add MUST preserve ambient in 100%-occluded umbra under default config. */
+  run_variant(false, true, "shadow_pcf_mul_add_no_contract");
+
+  /* Explicit DXBC mad: when d3d11.defuseFma=True is active, must also avoid FMA re-contraction. */
+  const char *cfg_env = getenv("DXMT_CONFIG");
+  bool defuse_fma_on = cfg_env && (strstr(cfg_env, "defuseFma=True") != nullptr ||
+                                   strstr(cfg_env, "defuseFma=true") != nullptr ||
+                                   strstr(cfg_env, "defuseFma=1") != nullptr);
+  run_variant(true, defuse_fma_on, "shadow_pcf_mad_defuse_fma");
+
+  c.ctx->ClearState();
+}
+
 int
 main(int argc, char **argv) {
   g_out = stdout;
@@ -5251,6 +5496,7 @@ main(int argc, char **argv) {
   test_gs50_stream_output(c);
   test_shared_mutable_srgb_views(c);
   test_hotpath_binding_and_retention(c);
+  test_shadow_pcf_fp_contract(c);
 
   emit("[SUMMARY] passed=%d failed=%d", g_passes, g_fails);
   if (g_out != stdout)

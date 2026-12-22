@@ -706,6 +706,7 @@ Instruction readInstruction(
                            : std::optional<DstOperand>(),
         .level_zero = level_zero,
     };
+    shader_info.srvMap[inst.src_resource.range_id].sampled = true;
     shader_info.srvMap[inst.src_resource.range_id].compared = true;
     return inst;
   };
@@ -754,6 +755,7 @@ Instruction readInstruction(
       .feedback = sparse ? readDstOperand(Inst.m_Operands[sparse], phase, OperandDataType::Integer)
                          : std::optional<DstOperand>(),
     };
+    shader_info.srvMap[inst.src_resource.range_id].sampled = true;
     shader_info.srvMap[inst.src_resource.range_id].compared = true;
     return inst;
   };
@@ -794,6 +796,7 @@ Instruction readInstruction(
       .feedback = sparse ? readDstOperand(Inst.m_Operands[sparse], phase, OperandDataType::Integer)
                          : std::optional<DstOperand>(),
     };
+    shader_info.srvMap[inst.src_resource.range_id].sampled = true;
     shader_info.srvMap[inst.src_resource.range_id].compared = true;
     return inst;
   };

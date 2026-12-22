@@ -1387,6 +1387,10 @@ AIRBuilder::CreateFMA(Value *X, Value *Y, Value *Z) {
     return nullptr; // TODO
   }
   if (options.defuseFma) {
+    llvm::IRBuilder<>::FastMathFlagGuard Guard(builder);
+    auto FMF = builder.getFastMathFlags();
+    FMF.setAllowContract(false);
+    builder.setFastMathFlags(FMF);
     return builder.CreateFAdd(builder.CreateFMul(X, Y), Z);
   }
   auto &Context = getContext();

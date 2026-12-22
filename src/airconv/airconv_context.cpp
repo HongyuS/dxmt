@@ -80,8 +80,8 @@ namespace {
 /*
  * Restrict pre-raster strict FP (no contract/reassoc/arcp) to the backward
  * slice of SV_Position (and SV_ClipDistance) outputs only, so non-position
- * VS/HS/DS/GS math (normals, lighting, skinning, displacement) retains full
- * FMA contraction and fast AGX reciprocal.  Runs right after SROA and before
+ * VS/HS/DS/GS math (normals, lighting, skinning, displacement) retains fast
+ * reassociation and AGX reciprocal.  Runs right after SROA and before
  * EarlyCSE/Reassociate/LICM/GVN/InstCombine so position-invariance math is
  * never reassociated or contracted differently across depth-prepass vs main.
  */

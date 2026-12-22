@@ -2966,9 +2966,12 @@ Converter::UseFastMath(bool OptOut) {
   TODO(airconv): provides option to allow NaN/INF
   Note: pre-raster SV_Position / SV_ClipDistance backward slice has AllowContract/Reassoc/Reciprocal
   stripped by StrictPositionFPPass right after SROA to preserve depth-prepass invariance while
-  keeping full FMA contraction and fast reciprocal on non-position VS/HS/DS/GS math.
+  keeping fast reassociation and reciprocal on non-position VS/HS/DS/GS math.
+  AllowContract is intentionally NOT set: explicit DXBC `mad` already lowers directly to `air.fma`,
+  while separate DXBC `mul` + `add`/`sub` must preserve intermediate binary32 rounding so expressions
+  like `1.0 - sum * (1.0 / 36.0)` feeding `log2`/`sqrt` cannot underflow negative into NaN and
+  `d3d11.defuseFma` is not silently re-fused by the Metal/AGX backend.
   */
-  FMF.setAllowContract();
   FMF.setAllowReassoc();
   FMF.setAllowReciprocal();
   FMF.setApproxFunc();
