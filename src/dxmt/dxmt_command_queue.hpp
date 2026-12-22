@@ -42,6 +42,9 @@
 
 namespace dxmt {
 
+struct uninitialized_list_t {};
+inline constexpr uninitialized_list_t uninitialized_list{};
+
 template <typename T> class moveonly_list {
 public:
   moveonly_list(T *storage, size_t size) : storage(storage), size_(size) {
@@ -49,6 +52,7 @@ public:
       new (storage + i) T();
     }
   }
+  moveonly_list(T *storage, size_t size, uninitialized_list_t) : storage(storage), size_(size) {}
 
   moveonly_list(const moveonly_list &copy) = delete;
   moveonly_list(moveonly_list &&move) {
@@ -58,7 +62,8 @@ public:
     move.size_ = 0;
   };
 
-  ~moveonly_list() {
+  ~moveonly_list() requires std::is_trivially_destructible_v<T> = default;
+  ~moveonly_list() requires (!std::is_trivially_destructible_v<T>) {
     for (unsigned i = 0; i < size_; i++) {
       storage[i].~T();
     }
@@ -97,7 +102,7 @@ class CommandChunk {
 public:
   CommandChunk(const CommandChunk &) = delete; // delete copy constructor
 
-  void *
+  inline void *
   allocate_cpu_heap(size_t size, size_t alignment);
 
   template <CommandWithContext<ArgumentEncodingContext> F>
@@ -148,6 +153,9 @@ private:
   WMT::Reference<WMT::CommandBuffer> attached_cmdbuf;
   
   CommandList<ArgumentEncodingContext> list_enc;
+  std::vector<Rc<Buffer>> retained_buffers_;
+  std::vector<Rc<Texture>> retained_textures_;
+  std::vector<Rc<Sampler>> retained_samplers_;
   AllocationRefTracking ref_tracker;
 
   friend class CommandQueue;
@@ -161,6 +169,9 @@ public:
     max_encoder_id = 0;
     readback = {};
     list_enc.reset();
+    retained_buffers_.clear();
+    retained_textures_.clear();
+    retained_samplers_.clear();
     ref_tracker.clear();
     attached_cmdbuf = nullptr;
   }
@@ -175,13 +186,23 @@ private:
 
   uint32_t WaitForFinishThread();
 
-  std::atomic_uint64_t ready_for_encode = 1; // we start from 1, so 0 is always coherent
-  std::atomic_uint64_t ready_for_commit = 1;
-  std::atomic_uint64_t chunk_ongoing = 0;
-  std::atomic_uint64_t completed_encoder_id = 0;
-  CpuFence cpu_coherent;
-  CpuFence frame_latency_fence_;
+  alignas(128) std::atomic_uint64_t ready_for_encode = 1; // we start from 1, so 0 is always coherent
+  alignas(128) std::atomic_uint64_t ready_for_commit = 1;
+  alignas(128) std::atomic_uint64_t chunk_ongoing = 0;
+  alignas(128) std::atomic_uint64_t completed_encoder_id = 0;
+  alignas(128) CpuFence cpu_coherent;
+  alignas(128) CpuFence frame_latency_fence_;
   std::atomic_bool stopped;
+
+  alignas(128) CommandChunk *current_chunk_ = nullptr;
+  uint64_t current_chunk_id_ = 1;
+  char *cpu_cmd_base_ = nullptr;
+  size_t cpu_cmd_offset_ = 0;
+  size_t cpu_cmd_limit_ = 0;
+  size_t cpu_cmd_chunk_start_offset_ = 0;
+
+  void *AllocateCommandDataSlow(size_t size, size_t alignment);
+  void refreshCpuCommandCache();
 
   std::array<CommandChunk, kCommandChunkCount> chunks;
   uint64_t encoder_seq = 1;
@@ -226,14 +247,37 @@ public:
 
   CommandChunk *
   CurrentChunk() {
-    auto id = ready_for_encode.load(std::memory_order_relaxed);
-    return &chunks[id % kCommandChunkCount];
+    return current_chunk_;
   };
 
   uint64_t
   CoherentSeqId() {
     return cpu_coherent.signaledValue();
   };
+
+  inline void
+  RetainBuffer(Buffer *buf) {
+    if (unlikely(buf && buf->lastRetainedSeqId() != current_chunk_id_)) {
+      buf->setLastRetainedSeqId(current_chunk_id_);
+      current_chunk_->retained_buffers_.emplace_back(buf);
+    }
+  }
+
+  inline void
+  RetainTexture(Texture *tex) {
+    if (unlikely(tex && tex->lastRetainedSeqId() != current_chunk_id_)) {
+      tex->setLastRetainedSeqId(current_chunk_id_);
+      current_chunk_->retained_textures_.emplace_back(tex);
+    }
+  }
+
+  inline void
+  RetainSampler(Sampler *sampler) {
+    if (unlikely(sampler && sampler->lastRetainedSeqId() != current_chunk_id_)) {
+      sampler->setLastRetainedSeqId(current_chunk_id_);
+      current_chunk_->retained_samplers_.emplace_back(sampler);
+    }
+  }
 
   uint64_t
   CompletedEncoderId() const {
@@ -242,7 +286,7 @@ public:
 
   uint64_t
   CurrentSeqId() {
-    return ready_for_encode.load(std::memory_order_relaxed);
+    return current_chunk_id_;
   };
 
   uint64_t
@@ -340,11 +384,14 @@ public:
     return {ptr_add(block.mapped_address, offset), block.buffer, offset};
   }
 
-  void *
+  inline void *
   AllocateCommandData(size_t size, size_t alignment) {
-    auto [block, offset] =
-        cpu_command_allocator.allocate(ready_for_encode, cpu_coherent.signaledValue(), size, alignment);
-    return ptr_add(block.ptr, offset);
+    size_t aligned = (cpu_cmd_offset_ + alignment - 1u) & ~(alignment - 1u);
+    if (likely(cpu_cmd_base_ != nullptr && aligned <= cpu_cmd_limit_ && size <= cpu_cmd_limit_ - aligned)) {
+      cpu_cmd_offset_ = aligned + size;
+      return cpu_cmd_base_ + aligned;
+    }
+    return AllocateCommandDataSlow(size, alignment);
   }
 
   void Retain(uint64_t seq, Allocation *allocation);
@@ -354,5 +401,10 @@ public:
     return residency_;
   }
 };
+
+inline void *
+CommandChunk::allocate_cpu_heap(size_t size, size_t alignment) {
+  return queue->AllocateCommandData(size, alignment);
+}
 
 } // namespace dxmt

@@ -29,9 +29,38 @@
 
 namespace dxmt {
 
+void
+CommandQueue::refreshCpuCommandCache() {
+  HostBufferBlockAllocator::Block *block = nullptr;
+  size_t allocated_size = 0;
+  size_t total_size = 0;
+  if (cpu_command_allocator.peek_back(block, allocated_size, total_size)) {
+    cpu_cmd_base_ = static_cast<char *>(block->ptr);
+    cpu_cmd_offset_ = allocated_size;
+    cpu_cmd_limit_ = total_size;
+    cpu_cmd_chunk_start_offset_ = allocated_size;
+  } else {
+    cpu_cmd_base_ = nullptr;
+    cpu_cmd_offset_ = 0;
+    cpu_cmd_limit_ = 0;
+    cpu_cmd_chunk_start_offset_ = 0;
+  }
+}
+
 void *
-CommandChunk::allocate_cpu_heap(size_t size, size_t alignment) {
-  return queue->AllocateCommandData(size, alignment);
+CommandQueue::AllocateCommandDataSlow(size_t size, size_t alignment) {
+  if (cpu_cmd_base_ != nullptr) {
+    cpu_command_allocator.sync_back(
+        cpu_cmd_offset_, cpu_cmd_offset_ != cpu_cmd_chunk_start_offset_ ? current_chunk_id_ : 0
+    );
+  }
+  auto [block, offset] =
+      cpu_command_allocator.allocate(current_chunk_id_, cpu_coherent.signaledValue(), size, alignment);
+  refreshCpuCommandCache();
+  // Mark this newly returned block as used in the current chunk so even if it
+  // was allocated with size==0 or filled completely, CommitCurrentChunk knows.
+  cpu_cmd_chunk_start_offset_ = offset;
+  return ptr_add(block.ptr, offset);
 }
 
 CommandQueue::CommandQueue(WMT::Device device) :
@@ -68,6 +97,8 @@ CommandQueue::CommandQueue(WMT::Device device) :
     chunk.queue = this;
     chunk.reset();
   };
+  current_chunk_id_ = 1;
+  current_chunk_ = &chunks[current_chunk_id_ % kCommandChunkCount];
   event = device.newSharedEvent();
 
   std::string env = env::getEnvVar("DXMT_CAPTURE_FRAME");
@@ -101,20 +132,28 @@ CommandQueue::~CommandQueue() {
 
 void
 CommandQueue::CommitCurrentChunk() {
-  auto chunk_id = ready_for_encode.load(std::memory_order_relaxed);
+  auto chunk_id = current_chunk_id_;
   auto &chunk = chunks[chunk_id % kCommandChunkCount];
+  if (cpu_cmd_base_ != nullptr) {
+    cpu_command_allocator.sync_back(
+        cpu_cmd_offset_, cpu_cmd_offset_ != cpu_cmd_chunk_start_offset_ ? chunk_id : 0
+    );
+  }
   chunk.chunk_id = chunk_id;
   chunk.chunk_event_id = GetNextEventSeqId();
   chunk.frame_ = frame_count;
   chunk.resource_initializer_event_id = initializer.flushToWait();
   auto& statistics = CurrentFrameStatistics();
   statistics.command_buffer_count++;
+  current_chunk_id_ = chunk_id + 1;
+  current_chunk_ = &chunks[current_chunk_id_ % kCommandChunkCount];
 #if ASYNC_ENCODING
   ready_for_encode.fetch_add(1, std::memory_order_release);
   ready_for_encode.notify_one();
 
   auto t0 = clock::now();
-  chunk_ongoing.wait(kCommandChunkCount - 1, std::memory_order_acquire);
+  if (unlikely(chunk_ongoing.load(std::memory_order_acquire) == kCommandChunkCount - 1))
+    chunk_ongoing.wait(kCommandChunkCount - 1, std::memory_order_acquire);
   chunk_ongoing.fetch_add(1, std::memory_order_relaxed);
   auto t1 = clock::now();
   statistics.commit_interval += (t1 - t0);
@@ -139,6 +178,7 @@ CommandQueue::CommitCurrentChunk() {
 #endif
 
   cpu_command_allocator.free_blocks(cpu_coherent.signaledValue());
+  refreshCpuCommandCache();
 }
 
 void
@@ -196,7 +236,8 @@ CommandQueue::EncodingThread() {
   SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
   uint64_t internal_seq = 1;
   while (!stopped.load()) {
-    ready_for_encode.wait(internal_seq, std::memory_order_acquire);
+    if (ready_for_encode.load(std::memory_order_acquire) == internal_seq)
+      ready_for_encode.wait(internal_seq, std::memory_order_acquire);
     if (stopped.load())
       break;
     // perform...
@@ -215,7 +256,8 @@ CommandQueue::WaitForFinishThread() {
   SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
   uint64_t internal_seq = 1;
   while (!stopped.load()) {
-    ready_for_commit.wait(internal_seq, std::memory_order_acquire);
+    if (ready_for_commit.load(std::memory_order_acquire) == internal_seq)
+      ready_for_commit.wait(internal_seq, std::memory_order_acquire);
     if (stopped.load())
       break;
     auto &chunk = chunks[internal_seq % kCommandChunkCount];

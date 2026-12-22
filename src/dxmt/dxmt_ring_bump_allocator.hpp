@@ -28,6 +28,29 @@ public:
 
   void free_blocks(uint64_t coherent_id);
 
+  void
+  sync_back(size_t allocated_size, uint64_t seq_id) {
+    std::lock_guard<mutex> lock(mutex_);
+    if (!fifo.empty()) {
+      auto &latest = fifo.back();
+      latest.allocated_size = allocated_size;
+      if (seq_id)
+        latest.last_used_seq_id = seq_id;
+    }
+  }
+
+  bool
+  peek_back(typename Allocator::Block *&block, size_t &allocated_size, size_t &total_size) {
+    std::lock_guard<mutex> lock(mutex_);
+    if (fifo.empty())
+      return false;
+    auto &latest = fifo.back();
+    block = &latest.block;
+    allocated_size = latest.allocated_size;
+    total_size = latest.total_size;
+    return true;
+  }
+
 private:
   struct Allocation {
     size_t allocated_size;
