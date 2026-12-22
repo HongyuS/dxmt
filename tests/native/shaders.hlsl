@@ -92,3 +92,42 @@ RWStructuredBuffer<float4> cs_typed_out : register(u0);
 void cs_typed(uint3 dtid : SV_DispatchThreadID) {
   cs_typed_out[dtid.x] = cs_typed_in[dtid.x];
 }
+
+// gs_so_norast (gs_5_0, OSG5): point-to-point stream-output GS with no
+// SV_Position and packed o0.xyz (POSITION0) + o0.w (TEXCOORD0) + o1 (COLOR0).
+struct GSSONoRastOut {
+  float3 pos : POSITION0;
+  float  u   : TEXCOORD0;
+  float4 col : COLOR0;
+};
+
+[maxvertexcount(2)]
+void gs_so_norast(point VSOut inp[1], inout PointStream<GSSONoRastOut> stream) {
+  GSSONoRastOut a;
+  a.pos = inp[0].pos.xyz;
+  a.u   = inp[0].uv.x;
+  a.col = inp[0].color;
+  stream.Append(a);
+
+  GSSONoRastOut b;
+  b.pos = inp[0].pos.xyz + float3(10.0, 20.0, 30.0);
+  b.u   = inp[0].uv.y;
+  b.col = inp[0].color * 2.0;
+  stream.Append(b);
+}
+
+// gs_so_tri (gs_5_0, OSG5): point-to-fullscreen-quad triangle strip GS with
+// SV_Position + TEXCOORD0 + COLOR0 for both SO-only and RasterizedStream=0.
+[maxvertexcount(4)]
+void gs_so_tri(point VSOut inp[1], inout TriangleStream<VSOut> stream) {
+  const float2 pos[4] = { float2(-1, -1), float2(-1, 1), float2(1, -1), float2(1, 1) };
+  const float2 uv[4]  = { float2(0, 0),   float2(0, 1),  float2(1, 0),  float2(1, 1) };
+  for (int i = 0; i < 4; ++i) {
+    VSOut o;
+    o.pos = float4(pos[i], 0.5, 1.0);
+    o.uv = uv[i];
+    o.color = inp[0].color;
+    stream.Append(o);
+  }
+  stream.RestartStrip();
+}

@@ -658,19 +658,29 @@ read_control_flow(
       break;
     }
     case D3D11_SB_OPCODE_EMIT_STREAM: {
-      assert(Inst.m_Operands[0].m_Value[0] == 0 && "multiple streams not supported");
-      bb_current->instructions.push_back(InstEmit{});
+      uint32_t stream = (Inst.m_Operands[0].m_IndexDimension != D3D10_SB_OPERAND_INDEX_0D)
+                            ? Inst.m_Operands[0].m_Index[0].m_RegIndex
+                            : Inst.m_Operands[0].m_Value[0];
+      if (stream == 0)
+        bb_current->instructions.push_back(InstEmit{});
       break;
     }
     case D3D11_SB_OPCODE_EMITTHENCUT_STREAM: {
-      assert(Inst.m_Operands[0].m_Value[0] == 0 && "multiple streams not supported");
-      bb_current->instructions.push_back(InstEmit{});
-      bb_current->instructions.push_back(InstCut{});
+      uint32_t stream = (Inst.m_Operands[0].m_IndexDimension != D3D10_SB_OPERAND_INDEX_0D)
+                            ? Inst.m_Operands[0].m_Index[0].m_RegIndex
+                            : Inst.m_Operands[0].m_Value[0];
+      if (stream == 0) {
+        bb_current->instructions.push_back(InstEmit{});
+        bb_current->instructions.push_back(InstCut{});
+      }
       break;
     }
     case D3D11_SB_OPCODE_CUT_STREAM: {
-      assert(Inst.m_Operands[0].m_Value[0] == 0 && "multiple streams not supported");
-      bb_current->instructions.push_back(InstCut{});
+      uint32_t stream = (Inst.m_Operands[0].m_IndexDimension != D3D10_SB_OPERAND_INDEX_0D)
+                            ? Inst.m_Operands[0].m_Index[0].m_RegIndex
+                            : Inst.m_Operands[0].m_Value[0];
+      if (stream == 0)
+        bb_current->instructions.push_back(InstCut{});
       break;
     }
     default:

@@ -5520,7 +5520,7 @@ public:
     }
     auto so_layout = com_cast<IMTLD3D11StreamOutputLayout>(state_.ShaderStages[PipelineStage::Geometry].Shader.ptr());
     if (unlikely(so_layout)) {
-      Desc.SOLayout = so_layout.ptr();
+      Desc.SOLayout = so_layout->GetManagedSOLayout();
     } else {
       Desc.SOLayout = nullptr;
     }

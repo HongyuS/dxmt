@@ -318,6 +318,9 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
     if (!managed_shader) {
       return E_FAIL;
     }
+    if (!ppShader) {
+      return S_FALSE;
+    }
     *ppShader =
         ref(new TShaderBase<ID3D11GeometryShader, MTLD3D10GeometryShader>(device, managed_shader));
     return S_OK;
@@ -368,14 +371,21 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
                         UINT NumStrides, const UINT *pStrides,
                         UINT RasterizedStream,
                         IMTLD3D11StreamOutputLayout **ppSOLayout) override {
+    if (NumEntries > D3D11_SO_OUTPUT_COMPONENT_COUNT) {
+      return E_INVALIDARG;
+    }
+    if (NumStrides > D3D11_SO_BUFFER_SLOT_COUNT || (NumStrides > 0 && !pStrides)) {
+      return E_INVALIDARG;
+    }
     ProfileLockGuard<dxmt::mutex> lock(mutex_so_);
-    std::vector<MTL_SHADER_STREAM_OUTPUT_ELEMENT_DESC> buffer(NumEntries * 4);
+    std::vector<MTL_SHADER_STREAM_OUTPUT_ELEMENT_DESC> buffer(static_cast<size_t>(NumEntries) * 4);
     std::array<uint32_t, 4> strides = {{}};
     uint32_t num_metal_so_elements;
-    if (FAILED(ExtractMTLStreamOutputElements(
-            device, pShaderBytecode, NumEntries, pEntries, buffer.data(),
-            &num_metal_so_elements))) {
-      return E_FAIL;
+    HRESULT hr = ExtractMTLStreamOutputElements(
+        device, pShaderBytecode, NumEntries, pEntries, buffer.data(),
+        &num_metal_so_elements);
+    if (FAILED(hr)) {
+      return hr;
     }
     buffer.resize(num_metal_so_elements);
     std::array<uint32_t, 4> computed_strides = {{}};

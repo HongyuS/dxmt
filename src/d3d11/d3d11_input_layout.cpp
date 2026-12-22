@@ -153,6 +153,10 @@ public:
     return desc_.RasterizedStream;
   }
 
+  IMTLD3D11StreamOutputLayout *GetManagedSOLayout() override {
+    return this;
+  }
+
 private:
   MTL_STREAM_OUTPUT_DESC desc_;
   Sha1Digest sha1_;
@@ -181,24 +185,30 @@ HRESULT ExtractMTLStreamOutputElements(
     MTL_SHADER_STREAM_OUTPUT_ELEMENT_DESC *pStreamOut,
     uint32_t *pNumElementsOut) {
   using namespace microsoft;
+  if (NumEntries > 0 && !pEntries) {
+    return E_INVALIDARG;
+  }
   std::array<uint32_t, 4> offsets = {{}};
   uint32_t element_count = 0;
-  CSignatureParser parser;
+  CSignatureParser5 parser;
   HRESULT hr = DXBCGetOutputSignature(pShaderBytecode, &parser);
   if (FAILED(hr)) {
+    ERR("ExtractMTLStreamOutputElements: failed to parse output signature hr=", hr);
     return hr;
   }
-  const D3D11_SIGNATURE_PARAMETER *pParameters;
-  auto numParameters = parser.GetParameters(&pParameters);
   for (unsigned i = 0; i < NumEntries; i++) {
     auto entry = pEntries[i];
-    if (entry.Stream != 0) {
-      ERR("CreateEmulatedVertexStreamOutputShader: stream must be 0");
+    if (entry.Stream >= D3D11_SO_STREAM_COUNT) {
+      ERR("ExtractMTLStreamOutputElements: invalid stream ", entry.Stream);
       return E_INVALIDARG;
     }
-    if (entry.OutputSlot > 3) {
-      ERR("CreateEmulatedVertexStreamOutputShader: invalid output slot ",
-          entry.OutputSlot);
+    if (entry.Stream != 0) {
+      ERR("ExtractMTLStreamOutputElements: stream must be 0, got ", entry.Stream);
+      return E_INVALIDARG;
+    }
+    if (entry.OutputSlot >= D3D11_SO_BUFFER_SLOT_COUNT) {
+      ERR("ExtractMTLStreamOutputElements: invalid output slot ",
+          (uint32_t)entry.OutputSlot);
       return E_INVALIDARG;
     }
     if (entry.ComponentCount == 0) {
@@ -206,16 +216,16 @@ HRESULT ExtractMTLStreamOutputElements(
     }
     if (entry.StartComponent >= 4 || entry.ComponentCount > 4 ||
         (entry.StartComponent + entry.ComponentCount) > 4) {
-      ERR("CreateEmulatedVertexStreamOutputShader: invalid components start=",
+      ERR("ExtractMTLStreamOutputElements: invalid components start=",
           (uint32_t)entry.StartComponent, " count=", (uint32_t)entry.ComponentCount);
       return E_INVALIDARG;
     }
     if (entry.SemanticName == nullptr) {
       // skip hole
-      for (unsigned i = 0; i < entry.ComponentCount; i++) {
+      for (unsigned j = 0; j < entry.ComponentCount; j++) {
         auto offset = offsets[entry.OutputSlot];
         offsets[entry.OutputSlot] += sizeof(float);
-        auto component = entry.StartComponent + i;
+        auto component = entry.StartComponent + j;
         pStreamOut[element_count++] = {.Register = 0xffffffff,
                                        .Component = component,
                                        .OutputSlot = entry.OutputSlot,
@@ -223,6 +233,9 @@ HRESULT ExtractMTLStreamOutputElements(
       }
       continue;
     }
+    const CSignatureParser *streamSig = parser.Signature(entry.Stream);
+    const D3D11_SIGNATURE_PARAMETER *pParameters = nullptr;
+    auto numParameters = streamSig ? streamSig->GetParameters(&pParameters) : 0u;
     auto pDesc = std::find_if(
         pParameters, pParameters + numParameters,
         [&](const D3D11_SIGNATURE_PARAMETER &Ele) {
@@ -230,13 +243,14 @@ HRESULT ExtractMTLStreamOutputElements(
                  strcasecmp(Ele.SemanticName, entry.SemanticName) == 0;
         });
     if (pDesc == pParameters + numParameters) {
-      ERR("CreateEmulatedVertexStreamOutputShader: output parameter not found");
+      ERR("ExtractMTLStreamOutputElements: output parameter ", entry.SemanticName,
+          entry.SemanticIndex, " not found in stream ", entry.Stream);
       return E_INVALIDARG;
     }
     auto reg_id = pDesc->Register;
     unsigned elem_base = pDesc->Mask ? (unsigned)__builtin_ctz(pDesc->Mask) : 0u;
     if (elem_base + entry.StartComponent + entry.ComponentCount > 4) {
-      ERR("CreateEmulatedVertexStreamOutputShader: rebased component out of range base=",
+      ERR("ExtractMTLStreamOutputElements: rebased component out of range base=",
           elem_base, " start=", (uint32_t)entry.StartComponent,
           " count=", (uint32_t)entry.ComponentCount);
       return E_INVALIDARG;

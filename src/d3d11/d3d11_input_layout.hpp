@@ -40,6 +40,7 @@ DEFINE_COM_INTERFACE("fd58f76b-7c22-4605-b43c-28048c8b4a64",
       uint32_t Strides[4]) = 0;
   virtual dxmt::Sha1Digest &Digest() = 0;
   virtual UINT RasterizedStream() = 0;
+  virtual IMTLD3D11StreamOutputLayout *GetManagedSOLayout() = 0;
 };
 
 namespace dxmt {

@@ -151,6 +151,11 @@ convert_dxbc_geometry_shader(
                                )
                              : setup_binding_table2(shader_info, func_signature, module);
 
+  const bool no_rast_so = (gs_so != nullptr && rasterization_disabled);
+  if (no_rast_so) {
+    func_signature.ClearMeshOutputs();
+  }
+
   auto gs_output_topology = pShaderInternal->gs_output_topology;
   int32_t max_vertex_out = pShaderInternal->gs_max_vertex_output;
   air::MeshOutputTopology topology = air::MeshOutputTopology::Point;
@@ -162,7 +167,8 @@ convert_dxbc_geometry_shader(
     topology = air::MeshOutputTopology::Line;
     break;
   case microsoft::D3D10_SB_PRIMITIVE_TOPOLOGY_POINTLIST:
-    func_signature.DefineMeshVertexOutput(air::OutputPointSize{});
+    if (!no_rast_so)
+      func_signature.DefineMeshVertexOutput(air::OutputPointSize{});
     break;
   default:
     return llvm::make_error<UnsupportedFeature>("unsupported geometry shader output topology");
@@ -176,14 +182,12 @@ convert_dxbc_geometry_shader(
 
   uint32_t payload_idx = func_signature.DefineInput(air::InputPayload{.size = warp_cfg.payload_bytes});
   uint32_t mesh_idx = ~0u;
-  if (multi_thread) {
-    if (gs_so && rasterization_disabled) {
-      mesh_idx = func_signature.DefineInput(air::InputMesh{1u, 1u, topology});
-    } else {
-      mesh_idx = func_signature.DefineInput(
-          air::InputMesh{mesh_tg_size * (uint32_t)max_vertex_out, mesh_tg_size * max_p_per_invoc, topology}
-      );
-    }
+  if (no_rast_so) {
+    mesh_idx = func_signature.DefineInput(air::InputMesh{1u, 1u, topology});
+  } else if (multi_thread) {
+    mesh_idx = func_signature.DefineInput(
+        air::InputMesh{mesh_tg_size * (uint32_t)max_vertex_out, mesh_tg_size * max_p_per_invoc, topology}
+    );
   } else {
     // it's intended to declare a bit more max primitive count
     mesh_idx = func_signature.DefineInput(air::InputMesh{(uint32_t)max_vertex_out, (uint32_t)max_vertex_out, topology});
@@ -208,7 +212,7 @@ convert_dxbc_geometry_shader(
     });
   }
 
-  if (pShaderInternal->clip_distance_scalars.size() > 0) {
+  if (!no_rast_so && pShaderInternal->clip_distance_scalars.size() > 0) {
     func_signature.DefineMeshVertexOutput(
         air::OutputClipDistance{.count = pShaderInternal->clip_distance_scalars.size()}
     );

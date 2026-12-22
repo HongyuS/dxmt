@@ -4012,6 +4012,582 @@ test_attachmentless_scissor_clamping(Ctx &c) {
   }
 }
 
+/* Regression tests for SM 5.0 (OSG5) CreateGeometryShaderWithStreamOutput:
+ *  - OSG5 output-signature parsing (fxc /T gs_5_0 emits OSG5 rather than OSGN;
+ *    CSignatureParser previously failed with E_FAIL on every SM 5.0 GS-SO).
+ *  - Attachmentless GS-SO without SV_Position + packed register rebasing (o0.w).
+ *  - SemanticName == nullptr gap entries & sub-component slicing.
+ *  - Multi-slot outputs & omitted pBufferStrides (auto-computed strides).
+ *  - TriangleStream (emit_stream / cut_stream) with NO_RASTERIZED_STREAM and
+ *    RasterizedStream=0 + RTV + PS.
+ *  - GS-SO release/recreate lifecycle (canonical cached SOLayout lifetime).
+ *  - Argument validation & NumEntries == 0 normal GS creation. */
+static void
+test_gs50_stream_output(Ctx &c) {
+  const char *T = "gs50_stream_output";
+
+  Com<ID3D11VertexShader> vs;
+  Com<ID3D11PixelShader> ps;
+  Com<ID3D11InputLayout> il;
+  CHECK_HR(T, c.device->CreateVertexShader(dxbc_vs_pass, sizeof(dxbc_vs_pass), nullptr, &vs));
+  CHECK_HR(T, c.device->CreatePixelShader(dxbc_ps_color, sizeof(dxbc_ps_color), nullptr, &ps));
+  CHECK_HR(T, c.device->CreateInputLayout(kLayout, 3, dxbc_vs_pass, sizeof(dxbc_vs_pass), &il));
+
+  const Vertex pt[1] = {
+      {{1.5f, 2.5f}, {7.0f, 8.0f}, {0.25f, 0.5f, 0.75f, 1.0f}},
+  };
+  D3D11_BUFFER_DESC vbd{};
+  vbd.ByteWidth = sizeof(pt);
+  vbd.Usage = D3D11_USAGE_DEFAULT;
+  vbd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+  D3D11_SUBRESOURCE_DATA vinit{pt, 0, 0};
+  Com<ID3D11Buffer> vb;
+  CHECK_HR(T, c.device->CreateBuffer(&vbd, &vinit, &vb));
+
+  auto approx_f = [](float a, float b) { return fabsf(a - b) < 1e-4f; };
+
+  auto make_so_buf = [&](UINT byte_width, float sentinel) -> Com<ID3D11Buffer> {
+    std::vector<float> init_data(byte_width / sizeof(float), sentinel);
+    D3D11_BUFFER_DESC bd{};
+    bd.ByteWidth = byte_width;
+    bd.Usage = D3D11_USAGE_DEFAULT;
+    bd.BindFlags = D3D11_BIND_STREAM_OUTPUT;
+    D3D11_SUBRESOURCE_DATA sd{init_data.data(), 0, 0};
+    Com<ID3D11Buffer> buf;
+    c.device->CreateBuffer(&bd, &sd, &buf);
+    return buf;
+  };
+
+  /* 1. SM 5.0 OSG5 GS-SO without SV_Position, 3 entries, packed o0.w, stride 32 */
+  {
+    const D3D11_SO_DECLARATION_ENTRY decl[] = {
+        {0, "POSITION", 0, 0, 3, 0},
+        {0, "TEXCOORD", 0, 0, 1, 0}, /* packed in o0.w (Mask=0x8 -> elem_base=3) */
+        {0, "COLOR",    0, 0, 4, 0},
+    };
+    const UINT stride = 32;
+    Com<ID3D11GeometryShader> gs;
+    CHECK_HR(
+        T, c.device->CreateGeometryShaderWithStreamOutput(
+               dxbc_gs_so_norast, sizeof(dxbc_gs_so_norast), decl, 3, &stride, 1, D3D11_SO_NO_RASTERIZED_STREAM,
+               nullptr, &gs
+           )
+    );
+
+    auto so_buf = make_so_buf(2 * 32, -999.0f);
+    CHECK(T, so_buf != nullptr, return);
+
+    UINT vstride = sizeof(Vertex), voff = 0, so_off = 0;
+    ID3D11Buffer *vbs[] = {vb};
+    ID3D11Buffer *sos[] = {so_buf};
+    ID3D11Buffer *null_so[] = {nullptr};
+    c.ctx->ClearState();
+    c.ctx->OMSetRenderTargets(0, nullptr, nullptr);
+    c.ctx->IASetInputLayout(il);
+    c.ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_POINTLIST);
+    c.ctx->IASetVertexBuffers(0, 1, vbs, &vstride, &voff);
+    c.ctx->VSSetShader(vs, nullptr, 0);
+    c.ctx->GSSetShader(gs, nullptr, 0);
+    c.ctx->PSSetShader(nullptr, nullptr, 0);
+    c.ctx->SOSetTargets(1, sos, &so_off);
+    c.ctx->Draw(1, 0);
+    c.ctx->SOSetTargets(1, null_so, &so_off);
+    c.ctx->ClearState();
+
+    auto rb = readback_buffer(c, so_buf);
+    CHECK(T, rb.size() == 2 * 32, return);
+    const float *f = reinterpret_cast<const float *>(rb.data());
+    const float exp[16] = {
+        1.5f,  2.5f,  0.5f,  7.0f, 0.25f, 0.5f, 0.75f, 1.0f,
+        11.5f, 22.5f, 30.5f, 8.0f, 0.50f, 1.0f, 1.50f, 2.0f,
+    };
+    bool ok = true;
+    for (int i = 0; i < 16; ++i)
+      if (!approx_f(f[i], exp[i]))
+        ok = false;
+    CHECK(
+        T, ok,
+        emit(
+            "  [osg5_norast] v0=(%.2f,%.2f,%.2f,%.2f|%.2f,%.2f,%.2f,%.2f) v1=(%.2f,%.2f,%.2f,%.2f|%.2f,%.2f,%.2f,%.2f)",
+            f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9], f[10], f[11], f[12], f[13], f[14], f[15]
+        )
+    );
+  }
+
+  /* 2. SM 5.0 OSG5 GS-SO with SemanticName==nullptr gap + sub-component slicing */
+  {
+    const D3D11_SO_DECLARATION_ENTRY decl[] = {
+        {0, "POSITION", 0, 1, 2, 0}, /* o0.yz -> offset 0..7 */
+        {0, nullptr,    0, 0, 2, 0}, /* 8-byte skip hole -> offset 8..15 untouched */
+        {0, "TEXCOORD", 0, 0, 1, 0}, /* o0.w  -> offset 16..19 */
+        {0, "COLOR",    0, 1, 3, 0}, /* o1.gba -> offset 20..31 */
+    };
+    const UINT stride = 32;
+    Com<ID3D11GeometryShader> gs;
+    CHECK_HR(
+        T, c.device->CreateGeometryShaderWithStreamOutput(
+               dxbc_gs_so_norast, sizeof(dxbc_gs_so_norast), decl, 4, &stride, 1, D3D11_SO_NO_RASTERIZED_STREAM,
+               nullptr, &gs
+           )
+    );
+
+    auto so_buf = make_so_buf(2 * 32, -777.0f);
+    CHECK(T, so_buf != nullptr, return);
+
+    UINT vstride = sizeof(Vertex), voff = 0, so_off = 0;
+    ID3D11Buffer *vbs[] = {vb};
+    ID3D11Buffer *sos[] = {so_buf};
+    ID3D11Buffer *null_so[] = {nullptr};
+    c.ctx->ClearState();
+    c.ctx->OMSetRenderTargets(0, nullptr, nullptr);
+    c.ctx->IASetInputLayout(il);
+    c.ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_POINTLIST);
+    c.ctx->IASetVertexBuffers(0, 1, vbs, &vstride, &voff);
+    c.ctx->VSSetShader(vs, nullptr, 0);
+    c.ctx->GSSetShader(gs, nullptr, 0);
+    c.ctx->PSSetShader(nullptr, nullptr, 0);
+    c.ctx->SOSetTargets(1, sos, &so_off);
+    c.ctx->Draw(1, 0);
+    c.ctx->SOSetTargets(1, null_so, &so_off);
+    c.ctx->ClearState();
+
+    auto rb = readback_buffer(c, so_buf);
+    CHECK(T, rb.size() == 2 * 32, return);
+    const float *f = reinterpret_cast<const float *>(rb.data());
+    const float exp[16] = {
+        2.5f,  0.5f,  -777.0f, -777.0f, 7.0f, 0.5f, 0.75f, 1.0f,
+        22.5f, 30.5f, -777.0f, -777.0f, 8.0f, 1.0f, 1.50f, 2.0f,
+    };
+    bool ok = true;
+    for (int i = 0; i < 16; ++i)
+      if (!approx_f(f[i], exp[i]))
+        ok = false;
+    CHECK(T, ok, emit("  [osg5_gap] v0=(%.2f,%.2f,%.1f,%.1f,%.2f,%.2f)", f[0], f[1], f[2], f[3], f[4], f[5]));
+  }
+
+  /* 3. SM 5.0 OSG5 multi-slot (slots 0 & 1) with omitted pBufferStrides (auto strides) */
+  {
+    const D3D11_SO_DECLARATION_ENTRY decl[] = {
+        {0, "POSITION", 0, 0, 3, 0},
+        {0, "TEXCOORD", 0, 0, 1, 0}, /* slot 0 auto stride = 16 */
+        {0, "COLOR",    0, 0, 4, 1}, /* slot 1 auto stride = 16 */
+    };
+    Com<ID3D11GeometryShader> gs;
+    CHECK_HR(
+        T, c.device->CreateGeometryShaderWithStreamOutput(
+               dxbc_gs_so_norast, sizeof(dxbc_gs_so_norast), decl, 3, nullptr, 0, D3D11_SO_NO_RASTERIZED_STREAM,
+               nullptr, &gs
+           )
+    );
+
+    auto so0 = make_so_buf(2 * 16, -111.0f);
+    auto so1 = make_so_buf(2 * 16, -222.0f);
+    CHECK(T, so0 != nullptr && so1 != nullptr, return);
+
+    UINT vstride = sizeof(Vertex), voff = 0, so_offs[2] = {0, 0};
+    ID3D11Buffer *vbs[] = {vb};
+    ID3D11Buffer *sos[2] = {so0, so1};
+    ID3D11Buffer *null_so[2] = {nullptr, nullptr};
+    c.ctx->ClearState();
+    c.ctx->OMSetRenderTargets(0, nullptr, nullptr);
+    c.ctx->IASetInputLayout(il);
+    c.ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_POINTLIST);
+    c.ctx->IASetVertexBuffers(0, 1, vbs, &vstride, &voff);
+    c.ctx->VSSetShader(vs, nullptr, 0);
+    c.ctx->GSSetShader(gs, nullptr, 0);
+    c.ctx->PSSetShader(nullptr, nullptr, 0);
+    c.ctx->SOSetTargets(2, sos, so_offs);
+    c.ctx->Draw(1, 0);
+    c.ctx->SOSetTargets(2, null_so, so_offs);
+    c.ctx->ClearState();
+
+    auto rb0 = readback_buffer(c, so0);
+    auto rb1 = readback_buffer(c, so1);
+    CHECK(T, rb0.size() == 2 * 16 && rb1.size() == 2 * 16, return);
+    const float *f0 = reinterpret_cast<const float *>(rb0.data());
+    const float *f1 = reinterpret_cast<const float *>(rb1.data());
+    const float exp0[8] = {1.5f, 2.5f, 0.5f, 7.0f, 11.5f, 22.5f, 30.5f, 8.0f};
+    const float exp1[8] = {0.25f, 0.5f, 0.75f, 1.0f, 0.5f, 1.0f, 1.5f, 2.0f};
+    bool ok = true;
+    for (int i = 0; i < 8; ++i)
+      if (!approx_f(f0[i], exp0[i]) || !approx_f(f1[i], exp1[i]))
+        ok = false;
+    CHECK(T, ok);
+  }
+
+  /* 4. SM 5.0 OSG5 TriangleStream (emit_stream + cut_stream) with NO_RASTERIZED_STREAM
+   *    and RasterizedStream=0 + RTV + PS */
+  {
+    const D3D11_SO_DECLARATION_ENTRY decl[] = {
+        {0, "SV_Position", 0, 0, 4, 0},
+        {0, "TEXCOORD",    0, 0, 2, 0},
+        {0, "COLOR",       0, 0, 4, 0},
+    };
+    const UINT stride = 40;
+
+    /* 4a. NO_RASTERIZED_STREAM: 4-vertex strip -> 2 tris = 6 SO vertices */
+    Com<ID3D11GeometryShader> gs_norast;
+    CHECK_HR(
+        T, c.device->CreateGeometryShaderWithStreamOutput(
+               dxbc_gs_so_tri, sizeof(dxbc_gs_so_tri), decl, 3, &stride, 1, D3D11_SO_NO_RASTERIZED_STREAM, nullptr,
+               &gs_norast
+           )
+    );
+    auto so_buf = make_so_buf(6 * stride, -555.0f);
+    CHECK(T, so_buf != nullptr, return);
+
+    UINT vstride = sizeof(Vertex), voff = 0, so_off = 0;
+    ID3D11Buffer *vbs[] = {vb};
+    ID3D11Buffer *sos[] = {so_buf};
+    ID3D11Buffer *null_so[] = {nullptr};
+    c.ctx->ClearState();
+    c.ctx->OMSetRenderTargets(0, nullptr, nullptr);
+    c.ctx->IASetInputLayout(il);
+    c.ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_POINTLIST);
+    c.ctx->IASetVertexBuffers(0, 1, vbs, &vstride, &voff);
+    c.ctx->VSSetShader(vs, nullptr, 0);
+    c.ctx->GSSetShader(gs_norast, nullptr, 0);
+    c.ctx->PSSetShader(nullptr, nullptr, 0);
+    c.ctx->SOSetTargets(1, sos, &so_off);
+    c.ctx->Draw(1, 0);
+    c.ctx->SOSetTargets(1, null_so, &so_off);
+    c.ctx->ClearState();
+
+    auto rb = readback_buffer(c, so_buf);
+    CHECK(T, rb.size() == 6 * stride, return);
+    const float *f = reinterpret_cast<const float *>(rb.data());
+    /* Tri 0: (v0, v1, v2); Tri 1 (odd strip): (v1, v3, v2) */
+    const float exp_xy[6][2] = {{-1.f, -1.f}, {-1.f, 1.f}, {1.f, -1.f}, {-1.f, 1.f}, {1.f, 1.f}, {1.f, -1.f}};
+    bool so_ok = true;
+    for (int v = 0; v < 6; ++v) {
+      const float *vf = f + v * 10;
+      if (!approx_f(vf[0], exp_xy[v][0]) || !approx_f(vf[1], exp_xy[v][1]) || !approx_f(vf[2], 0.5f) ||
+          !approx_f(vf[3], 1.0f) || !approx_f(vf[6], 0.25f) || !approx_f(vf[7], 0.5f) || !approx_f(vf[8], 0.75f) ||
+          !approx_f(vf[9], 1.0f))
+        so_ok = false;
+    }
+    CHECK(T, so_ok);
+
+    /* 4b. RasterizedStream = 0 + RTV + PS: verifies both SO buffer and rendered pixels */
+    const UINT W = 16, H = 16;
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = W;
+    td.Height = H;
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_RENDER_TARGET;
+    Com<ID3D11Texture2D> rt;
+    Com<ID3D11RenderTargetView> rtv;
+    CHECK_HR(T, c.device->CreateTexture2D(&td, nullptr, &rt));
+    CHECK_HR(T, c.device->CreateRenderTargetView(rt, nullptr, &rtv));
+
+    Com<ID3D11GeometryShader> gs_rast;
+    CHECK_HR(
+        T, c.device->CreateGeometryShaderWithStreamOutput(
+               dxbc_gs_so_tri, sizeof(dxbc_gs_so_tri), decl, 3, &stride, 1, 0, nullptr, &gs_rast
+           )
+    );
+    auto so_rast = make_so_buf(6 * stride, -666.0f);
+    CHECK(T, so_rast != nullptr, return);
+
+    const float clear_col[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    ID3D11RenderTargetView *rtvs[] = {rtv};
+    ID3D11Buffer *sos_rast[] = {so_rast};
+    D3D11_VIEWPORT vp = {0.0f, 0.0f, (float)W, (float)H, 0.0f, 1.0f};
+    c.ctx->ClearState();
+    c.ctx->ClearRenderTargetView(rtv, clear_col);
+    c.ctx->OMSetRenderTargets(1, rtvs, nullptr);
+    c.ctx->RSSetViewports(1, &vp);
+    c.ctx->IASetInputLayout(il);
+    c.ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_POINTLIST);
+    c.ctx->IASetVertexBuffers(0, 1, vbs, &vstride, &voff);
+    c.ctx->VSSetShader(vs, nullptr, 0);
+    c.ctx->GSSetShader(gs_rast, nullptr, 0);
+    c.ctx->PSSetShader(ps, nullptr, 0);
+    c.ctx->SOSetTargets(1, sos_rast, &so_off);
+    c.ctx->Draw(1, 0);
+    c.ctx->SOSetTargets(1, null_so, &so_off);
+    c.ctx->ClearState();
+
+    auto rb_rast = readback_buffer(c, so_rast);
+    auto img = readback_tex2d(c, rt, 0, 4);
+    CHECK(T, rb_rast.size() == 6 * stride && img.size() == W * H * 4, return);
+    const float *fr = reinterpret_cast<const float *>(rb_rast.data());
+    bool rast_so_ok = true;
+    for (int v = 0; v < 6; ++v) {
+      const float *vf = fr + v * 10;
+      if (!approx_f(vf[0], exp_xy[v][0]) || !approx_f(vf[1], exp_xy[v][1]) || !approx_f(vf[6], 0.25f) ||
+          !approx_f(vf[7], 0.5f) || !approx_f(vf[8], 0.75f))
+        rast_so_ok = false;
+    }
+    CHECK(T, rast_so_ok);
+    /* Color (0.25, 0.5, 0.75, 1.0) -> (64, 128, 191, 255) across both triangles */
+    CHECK(T, px_eq(img, W, 3, 3, 64, 128, 191, 255, 2) && px_eq(img, W, 12, 12, 64, 128, 191, 255, 2));
+  }
+
+  /* 5. GS-SO release/recreate lifecycle (guards canonical cached SOLayout lifetime
+   *    against dangling pointers & stale PSO cache hits) */
+  {
+    const D3D11_SO_DECLARATION_ENTRY decl_a[] = {{0, "POSITION", 0, 0, 3, 0}, {0, "TEXCOORD", 0, 0, 1, 0}};
+    const D3D11_SO_DECLARATION_ENTRY decl_b[] = {{0, "COLOR", 0, 0, 4, 0}};
+    const UINT stride = 16;
+    auto so_a = make_so_buf(2 * 16, -1.0f);
+    auto so_b = make_so_buf(2 * 16, -2.0f);
+    UINT vstride = sizeof(Vertex), voff = 0, so_off = 0;
+    ID3D11Buffer *vbs[] = {vb};
+    ID3D11Buffer *null_so[] = {nullptr};
+
+    {
+      Com<ID3D11GeometryShader> gs_a;
+      CHECK_HR(
+          T, c.device->CreateGeometryShaderWithStreamOutput(
+                 dxbc_gs_so_norast, sizeof(dxbc_gs_so_norast), decl_a, 2, &stride, 1, D3D11_SO_NO_RASTERIZED_STREAM,
+                 nullptr, &gs_a
+             )
+      );
+      ID3D11Buffer *sos[] = {so_a};
+      c.ctx->ClearState();
+      c.ctx->OMSetRenderTargets(0, nullptr, nullptr);
+      c.ctx->IASetInputLayout(il);
+      c.ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_POINTLIST);
+      c.ctx->IASetVertexBuffers(0, 1, vbs, &vstride, &voff);
+      c.ctx->VSSetShader(vs, nullptr, 0);
+      c.ctx->GSSetShader(gs_a, nullptr, 0);
+      c.ctx->SOSetTargets(1, sos, &so_off);
+      c.ctx->Draw(1, 0);
+      c.ctx->SOSetTargets(1, null_so, &so_off);
+      c.ctx->GSSetShader(nullptr, nullptr, 0);
+      /* Release gs_a immediately before Flush/readback to exercise async shader compile lifetime */
+    }
+    {
+      Com<ID3D11GeometryShader> gs_b;
+      CHECK_HR(
+          T, c.device->CreateGeometryShaderWithStreamOutput(
+                 dxbc_gs_so_norast, sizeof(dxbc_gs_so_norast), decl_b, 1, &stride, 1, D3D11_SO_NO_RASTERIZED_STREAM,
+                 nullptr, &gs_b
+             )
+      );
+      ID3D11Buffer *sos[] = {so_b};
+      c.ctx->GSSetShader(gs_b, nullptr, 0);
+      c.ctx->SOSetTargets(1, sos, &so_off);
+      c.ctx->Draw(1, 0);
+      c.ctx->SOSetTargets(1, null_so, &so_off);
+      c.ctx->ClearState();
+    }
+    auto rba = readback_buffer(c, so_a);
+    auto rbb = readback_buffer(c, so_b);
+    CHECK(T, rba.size() == 32 && rbb.size() == 32, return);
+    const float *fa = reinterpret_cast<const float *>(rba.data());
+    const float *fb = reinterpret_cast<const float *>(rbb.data());
+    CHECK(
+        T,
+        approx_f(fa[0], 1.5f) && approx_f(fa[3], 7.0f) && approx_f(fa[4], 11.5f) && approx_f(fa[7], 8.0f) &&
+            approx_f(fb[0], 0.25f) && approx_f(fb[3], 1.0f) && approx_f(fb[4], 0.5f) && approx_f(fb[7], 2.0f)
+    );
+  }
+
+  /* 6. Multi-warp / multi-threadgroup SM 5.0 OSG5 GS-SO (Draw(100) + DrawIndexed(100)) */
+  {
+    const UINT N = 100;
+    std::vector<Vertex> pts(N);
+    std::vector<uint16_t> idx(N);
+    for (UINT i = 0; i < N; ++i) {
+      pts[i] = {{(float)i, (float)i * 0.5f}, {(float)i + 1.0f, (float)i + 2.0f}, {0.1f * i, 0.2f, 0.3f, 1.0f}};
+      idx[i] = (uint16_t)(N - 1 - i);
+    }
+    D3D11_BUFFER_DESC mvbd{};
+    mvbd.ByteWidth = N * sizeof(Vertex);
+    mvbd.Usage = D3D11_USAGE_DEFAULT;
+    mvbd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+    D3D11_SUBRESOURCE_DATA mvinit{pts.data(), 0, 0};
+    Com<ID3D11Buffer> mvb;
+    CHECK_HR(T, c.device->CreateBuffer(&mvbd, &mvinit, &mvb));
+
+    D3D11_BUFFER_DESC ibd{};
+    ibd.ByteWidth = N * sizeof(uint16_t);
+    ibd.Usage = D3D11_USAGE_DEFAULT;
+    ibd.BindFlags = D3D11_BIND_INDEX_BUFFER;
+    D3D11_SUBRESOURCE_DATA iinit{idx.data(), 0, 0};
+    Com<ID3D11Buffer> ib;
+    CHECK_HR(T, c.device->CreateBuffer(&ibd, &iinit, &ib));
+
+    const D3D11_SO_DECLARATION_ENTRY decl[] = {
+        {0, "POSITION", 0, 0, 3, 0},
+        {0, "TEXCOORD", 0, 0, 1, 0},
+        {0, "COLOR",    0, 0, 4, 0},
+    };
+    const UINT stride = 32;
+    Com<ID3D11GeometryShader> gs;
+    CHECK_HR(
+        T, c.device->CreateGeometryShaderWithStreamOutput(
+               dxbc_gs_so_norast, sizeof(dxbc_gs_so_norast), decl, 3, &stride, 1, D3D11_SO_NO_RASTERIZED_STREAM,
+               nullptr, &gs
+           )
+    );
+
+    auto so_draw = make_so_buf(2 * N * 32, -333.0f);
+    auto so_idx = make_so_buf(2 * N * 32, -444.0f);
+    CHECK(T, so_draw != nullptr && so_idx != nullptr, return);
+
+    UINT vstride = sizeof(Vertex), voff = 0, so_off = 0;
+    ID3D11Buffer *vbs[] = {mvb};
+    ID3D11Buffer *sos_d[] = {so_draw};
+    ID3D11Buffer *sos_i[] = {so_idx};
+    ID3D11Buffer *null_so[] = {nullptr};
+
+    c.ctx->ClearState();
+    c.ctx->OMSetRenderTargets(0, nullptr, nullptr);
+    c.ctx->IASetInputLayout(il);
+    c.ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_POINTLIST);
+    c.ctx->IASetVertexBuffers(0, 1, vbs, &vstride, &voff);
+    c.ctx->VSSetShader(vs, nullptr, 0);
+    c.ctx->GSSetShader(gs, nullptr, 0);
+    c.ctx->SOSetTargets(1, sos_d, &so_off);
+    c.ctx->Draw(N, 0);
+    c.ctx->IASetIndexBuffer(ib, DXGI_FORMAT_R16_UINT, 0);
+    c.ctx->SOSetTargets(1, sos_i, &so_off);
+    c.ctx->DrawIndexed(N, 0, 0);
+    c.ctx->SOSetTargets(1, null_so, &so_off);
+    c.ctx->ClearState();
+
+    auto rbd = readback_buffer(c, so_draw);
+    auto rbi = readback_buffer(c, so_idx);
+    CHECK(T, rbd.size() == 2 * N * 32 && rbi.size() == 2 * N * 32, return);
+    const float *fd = reinterpret_cast<const float *>(rbd.data());
+    const float *fi = reinterpret_cast<const float *>(rbi.data());
+    bool ok_d = true, ok_i = true;
+    for (UINT i = 0; i < N; ++i) {
+      const float *p0 = fd + (i * 2) * 8;
+      const float *p1 = fd + (i * 2 + 1) * 8;
+      if (!approx_f(p0[0], (float)i) || !approx_f(p0[1], (float)i * 0.5f) || !approx_f(p0[3], (float)i + 1.0f) ||
+          !approx_f(p1[0], (float)i + 10.0f) || !approx_f(p1[3], (float)i + 2.0f) || !approx_f(p1[4], 0.2f * i))
+        ok_d = false;
+
+      UINT v = idx[i];
+      const float *q0 = fi + (i * 2) * 8;
+      const float *q1 = fi + (i * 2 + 1) * 8;
+      if (!approx_f(q0[0], (float)v) || !approx_f(q0[1], (float)v * 0.5f) || !approx_f(q0[3], (float)v + 1.0f) ||
+          !approx_f(q1[0], (float)v + 10.0f) || !approx_f(q1[3], (float)v + 2.0f) || !approx_f(q1[4], 0.2f * v))
+        ok_i = false;
+    }
+    CHECK(T, ok_d);
+    CHECK(T, ok_i);
+  }
+
+  /* 7. NumEntries == 0 normal GS creation, nullptr ppGeometryShader -> S_FALSE,
+   *    and invalid argument validation */
+  {
+    Com<ID3D11GeometryShader> gs_plain;
+    CHECK_HR(
+        T, c.device->CreateGeometryShaderWithStreamOutput(
+               dxbc_gs_so_tri, sizeof(dxbc_gs_so_tri), nullptr, 0, nullptr, 0, 0, nullptr, &gs_plain
+           )
+    );
+    CHECK(T, gs_plain != nullptr);
+
+    Com<ID3D11GeometryShader> bad_gs;
+    const D3D11_SO_DECLARATION_ENTRY good_decl[] = {{0, "POSITION", 0, 0, 3, 0}};
+    const D3D11_SO_DECLARATION_ENTRY vs_decl[] = {{0, "SV_Position", 0, 0, 4, 0}};
+    const D3D11_SO_DECLARATION_ENTRY bad_sem[] = {{0, "NONEXISTENT", 0, 0, 4, 0}};
+    const D3D11_SO_DECLARATION_ENTRY bad_stream[] = {{1, "POSITION", 0, 0, 3, 0}};
+    const D3D11_SO_DECLARATION_ENTRY bad_comp[] = {{0, "POSITION", 0, 3, 2, 0}};
+    const UINT stride16 = 16;
+    const UINT strides5[5] = {16, 16, 16, 16, 16};
+
+    CHECK(
+        T, c.device->CreateGeometryShaderWithStreamOutput(
+               dxbc_gs_so_tri, sizeof(dxbc_gs_so_tri), nullptr, 0, nullptr, 0, 0, nullptr, nullptr
+           ) == S_FALSE
+    );
+    CHECK(
+        T, c.device->CreateGeometryShaderWithStreamOutput(
+               dxbc_gs_so_norast, sizeof(dxbc_gs_so_norast), good_decl, 1, &stride16, 1, D3D11_SO_NO_RASTERIZED_STREAM,
+               nullptr, nullptr
+           ) == S_FALSE
+    );
+    CHECK(
+        T, c.device->CreateGeometryShaderWithStreamOutput(
+               dxbc_vs_pass, sizeof(dxbc_vs_pass), vs_decl, 1, &stride16, 1, D3D11_SO_NO_RASTERIZED_STREAM, nullptr,
+               nullptr
+           ) == S_FALSE
+    );
+    CHECK(
+        T, c.device->CreateGeometryShaderWithStreamOutput(
+               dxbc_gs_so_norast, sizeof(dxbc_gs_so_norast), good_decl, D3D11_SO_OUTPUT_COMPONENT_COUNT + 1, &stride16,
+               1, D3D11_SO_NO_RASTERIZED_STREAM, nullptr, &bad_gs
+           ) == E_INVALIDARG
+    );
+    CHECK(
+        T, c.device->CreateGeometryShaderWithStreamOutput(
+               dxbc_gs_so_norast, sizeof(dxbc_gs_so_norast), good_decl, 0x40000001u, &stride16, 1,
+               D3D11_SO_NO_RASTERIZED_STREAM, nullptr, &bad_gs
+           ) == E_INVALIDARG
+    );
+    CHECK(
+        T, c.device->CreateGeometryShaderWithStreamOutput(
+               dxbc_ps_color, sizeof(dxbc_ps_color), good_decl, 1, &stride16, 1, D3D11_SO_NO_RASTERIZED_STREAM,
+               nullptr, nullptr
+           ) == E_INVALIDARG
+    );
+    CHECK(
+        T, c.device->CreateGeometryShaderWithStreamOutput(
+               dxbc_vs_pass, sizeof(dxbc_vs_pass), nullptr, 0, nullptr, 0, D3D11_SO_NO_RASTERIZED_STREAM, nullptr,
+               nullptr
+           ) == E_INVALIDARG
+    );
+
+    CHECK(
+        T, c.device->CreateGeometryShaderWithStreamOutput(
+               nullptr, 0, good_decl, 1, &stride16, 1, D3D11_SO_NO_RASTERIZED_STREAM, nullptr, &bad_gs
+           ) == E_INVALIDARG
+    );
+    CHECK(
+        T, c.device->CreateGeometryShaderWithStreamOutput(
+               dxbc_gs_so_norast, sizeof(dxbc_gs_so_norast), nullptr, 1, &stride16, 1, D3D11_SO_NO_RASTERIZED_STREAM,
+               nullptr, &bad_gs
+           ) == E_INVALIDARG
+    );
+    CHECK(
+        T, c.device->CreateGeometryShaderWithStreamOutput(
+               dxbc_gs_so_norast, sizeof(dxbc_gs_so_norast), good_decl, 1, strides5, 5, D3D11_SO_NO_RASTERIZED_STREAM,
+               nullptr, &bad_gs
+           ) == E_INVALIDARG
+    );
+    CHECK(
+        T, c.device->CreateGeometryShaderWithStreamOutput(
+               dxbc_gs_so_norast, sizeof(dxbc_gs_so_norast), good_decl, 1, nullptr, 1, D3D11_SO_NO_RASTERIZED_STREAM,
+               nullptr, &bad_gs
+           ) == E_INVALIDARG
+    );
+    CHECK(
+        T, c.device->CreateGeometryShaderWithStreamOutput(
+               dxbc_gs_so_norast, sizeof(dxbc_gs_so_norast), good_decl, 1, &stride16, 1, 4, nullptr, &bad_gs
+           ) == E_INVALIDARG
+    );
+    CHECK(
+        T, c.device->CreateGeometryShaderWithStreamOutput(
+               dxbc_gs_so_norast, sizeof(dxbc_gs_so_norast), bad_sem, 1, &stride16, 1, D3D11_SO_NO_RASTERIZED_STREAM,
+               nullptr, &bad_gs
+           ) == E_INVALIDARG
+    );
+    CHECK(
+        T, c.device->CreateGeometryShaderWithStreamOutput(
+               dxbc_gs_so_norast, sizeof(dxbc_gs_so_norast), bad_stream, 1, &stride16, 1, D3D11_SO_NO_RASTERIZED_STREAM,
+               nullptr, &bad_gs
+           ) == E_INVALIDARG
+    );
+    CHECK(
+        T, c.device->CreateGeometryShaderWithStreamOutput(
+               dxbc_gs_so_norast, sizeof(dxbc_gs_so_norast), bad_comp, 1, &stride16, 1, D3D11_SO_NO_RASTERIZED_STREAM,
+               nullptr, &bad_gs
+           ) == E_INVALIDARG
+    );
+  }
+}
+
 int
 main(int argc, char **argv) {
   g_out = stdout;
@@ -4082,6 +4658,7 @@ main(int argc, char **argv) {
   test_clear_buffer_uav_formats(c);
   test_resource_view_bounds_validation(c);
   test_attachmentless_scissor_clamping(c);
+  test_gs50_stream_output(c);
 
   emit("[SUMMARY] passed=%d failed=%d", g_passes, g_fails);
   if (g_out != stdout)

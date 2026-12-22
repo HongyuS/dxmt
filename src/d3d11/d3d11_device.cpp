@@ -97,6 +97,10 @@ public:
   Sha1Digest &Digest() override { return so_layout_->Digest(); }
 
   UINT RasterizedStream() override { return so_layout_->RasterizedStream(); }
+
+  IMTLD3D11StreamOutputLayout *GetManagedSOLayout() override {
+    return so_layout_.ptr();
+  }
 };
 
 class MTLD3D11DeviceImpl final : public MTLD3D11Device, public IMTLD3D11DeviceExt, public IMTLSwapChainFactory {
@@ -350,6 +354,18 @@ public:
     if (pClassLinkage != nullptr)
       WARN("Class linkage not supported");
 
+    if (!pShaderBytecode || BytecodeLength == 0)
+      return E_INVALIDARG;
+    if (NumEntries > D3D11_SO_OUTPUT_COMPONENT_COUNT)
+      return E_INVALIDARG;
+    if (NumEntries > 0 && !pSODeclaration)
+      return E_INVALIDARG;
+    if (NumStrides > D3D11_SO_BUFFER_SLOT_COUNT || (NumStrides > 0 && !pBufferStrides))
+      return E_INVALIDARG;
+    if (RasterizedStream != D3D11_SO_NO_RASTERIZED_STREAM &&
+        RasterizedStream >= D3D11_SO_STREAM_COUNT)
+      return E_INVALIDARG;
+
     uint32_t shaderType = GetDXBCShaderType(pShaderBytecode, BytecodeLength);
     uint32_t maxSlot = 0;
     if (pSODeclaration) {
@@ -367,13 +383,26 @@ public:
           " maxSlot=", maxSlot, " rast=", RasterizedStream));
     }
 
+    if (NumEntries == 0 && shaderType == 2u) {
+      if (!ppGeometryShader) {
+        Com<ID3D11GeometryShader> tmp_gs;
+        HRESULT hr = pipeline_cache_->AddGeometryShader(pShaderBytecode, BytecodeLength, &tmp_gs);
+        return SUCCEEDED(hr) ? S_FALSE : hr;
+      }
+      return pipeline_cache_->AddGeometryShader(pShaderBytecode, BytecodeLength,
+                                                ppGeometryShader);
+    }
+
     if (NumEntries > 0 && shaderType == 1u) {
       Com<IMTLD3D11StreamOutputLayout> so_layout;
       HRESULT hr = pipeline_cache_->AddStreamOutputLayout(
           pShaderBytecode, NumEntries, pSODeclaration, NumStrides,
           pBufferStrides, D3D11_SO_NO_RASTERIZED_STREAM, &so_layout);
-      if (SUCCEEDED(hr))
+      if (SUCCEEDED(hr)) {
+        if (!ppGeometryShader)
+          return S_FALSE;
         return so_layout->QueryInterface(IID_PPV_ARGS(ppGeometryShader));
+      }
       ERR("CreateGeometryShaderWithStreamOutput: VS stream output layout failed hr=", hr);
       return hr;
     }
@@ -405,11 +434,10 @@ public:
     }
     static std::atomic<uint32_t> s_so_unsupported_log{0};
     if (s_so_unsupported_log.fetch_add(1, std::memory_order_relaxed) < 16) {
-      ERR("CreateGeometryShaderWithStreamOutput: not supported, expect problem (type=",
+      ERR("CreateGeometryShaderWithStreamOutput: invalid shader type or SO declaration (type=",
           shaderType, " entries=", NumEntries, ")");
     }
-    return pipeline_cache_->AddGeometryShader(pShaderBytecode, BytecodeLength,
-                                              ppGeometryShader);
+    return E_INVALIDARG;
   }
 
   HRESULT STDMETHODCALLTYPE
