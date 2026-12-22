@@ -22,6 +22,7 @@
 #include "d3d11_pipeline.hpp"
 #include "dxmt_profile.hpp"
 #include "log/log.hpp"
+#include "util_likely.hpp"
 #include <algorithm>
 
 namespace dxmt {
@@ -95,12 +96,14 @@ public:
   }
 
   void GetPipeline(MTL_COMPILED_GRAPHICS_PIPELINE *pPipeline) final {
-    if (profileEnabled() && !ready_.load(std::memory_order_acquire)) {
-      const uint64_t t0 = profileNowNs();
-      ready_.wait(false, std::memory_order_acquire);
-      profileRecordPsoWait(profileNowNs() - t0);
-    } else {
-      ready_.wait(false, std::memory_order_acquire);
+    if (unlikely(!ready_.load(std::memory_order_acquire))) {
+      if (profileEnabled()) {
+        const uint64_t t0 = profileNowNs();
+        ready_.wait(false, std::memory_order_acquire);
+        profileRecordPsoWait(profileNowNs() - t0);
+      } else {
+        ready_.wait(false, std::memory_order_acquire);
+      }
     }
     *pPipeline = {state_mesh_, mesh_tg_size_};
   }

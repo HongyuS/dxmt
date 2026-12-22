@@ -43,25 +43,25 @@ public:
   virtual ~ComObject() {}
 
   ULONG STDMETHODCALLTYPE AddRef() {
-    uint32_t refCount = m_refCount++;
+    uint32_t refCount = m_refCount.fetch_add(1u, std::memory_order_relaxed);
     if (unlikely(!refCount))
       AddRefPrivate();
     return refCount + 1;
   }
 
   ULONG STDMETHODCALLTYPE Release() {
-    uint32_t refCount = --m_refCount;
+    uint32_t refCount = m_refCount.fetch_sub(1u, std::memory_order_acq_rel) - 1u;
     if (unlikely(!refCount))
       ReleasePrivate();
     return refCount;
   }
 
-  void AddRefPrivate() { ++m_refPrivate; }
+  void AddRefPrivate() { m_refPrivate.fetch_add(1u, std::memory_order_relaxed); }
 
   void ReleasePrivate() {
-    uint32_t refPrivate = --m_refPrivate;
-    if (unlikely(!refPrivate)) {
-      m_refPrivate += 0x80000000;
+    if (unlikely(m_refPrivate.fetch_sub(1u, std::memory_order_release) == 1u)) {
+      std::atomic_thread_fence(std::memory_order_acquire);
+      m_refPrivate.store(0x80000000u, std::memory_order_relaxed);
       delete this;
     }
   }
@@ -79,25 +79,25 @@ public:
   virtual ~ComObjectWithInitialRef() {}
 
   ULONG STDMETHODCALLTYPE AddRef() {
-    uint32_t refCount = m_refCount++;
+    uint32_t refCount = m_refCount.fetch_add(1u, std::memory_order_relaxed);
     if (unlikely(!refCount))
       AddRefPrivate();
     return refCount + 1;
   }
 
   ULONG STDMETHODCALLTYPE Release() {
-    uint32_t refCount = --m_refCount;
+    uint32_t refCount = m_refCount.fetch_sub(1u, std::memory_order_acq_rel) - 1u;
     if (unlikely(!refCount))
       ReleasePrivate();
     return refCount;
   }
 
-  void AddRefPrivate() { ++m_refPrivate; }
+  void AddRefPrivate() { m_refPrivate.fetch_add(1u, std::memory_order_relaxed); }
 
   void ReleasePrivate() {
-    uint32_t refPrivate = --m_refPrivate;
-    if (unlikely(!refPrivate)) {
-      m_refPrivate += 0x80000000;
+    if (unlikely(m_refPrivate.fetch_sub(1u, std::memory_order_release) == 1u)) {
+      std::atomic_thread_fence(std::memory_order_acquire);
+      m_refPrivate.store(0x80000000u, std::memory_order_relaxed);
       delete this;
     }
   }

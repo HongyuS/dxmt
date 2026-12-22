@@ -65,7 +65,7 @@ BufferAllocation::BufferAllocation(WMT::Device device, const WMTBufferInfo &info
       info_.length = pool_size;
     }
   }
-  fenceTrackers.resize(suballocation_count_);
+  fenceTrackers.resize(flags_.test(BufferAllocationFlag::ShaderWritable) ? suballocation_count_ : 1);
   if (flags_.test(BufferAllocationFlag::CpuPlaced)) {
     placed_buffer = wsi::aligned_malloc(info_.length, DXMT_PAGE_SIZE);
     info_.memory.set(placed_buffer);
@@ -86,7 +86,7 @@ BufferAllocation::BufferAllocation(
   if (flags_.test(BufferAllocationFlag::SuballocateFromOnePage)) {
     assert(0 && "heap-backed buffer doesn't support suballocation");
   }
-  fenceTrackers.resize(suballocation_count_);
+  fenceTrackers.resize(flags_.test(BufferAllocationFlag::ShaderWritable) ? suballocation_count_ : 1);
   if (flags_.test(BufferAllocationFlag::CpuPlaced)) {
     assert(0 && "heap doesn't support placed buffer");
   }
@@ -329,14 +329,8 @@ Buffer::rename(Rc<BufferAllocation> &&newAllocation) {
 }
 
 void
-Buffer::incRef() {
-  refcount_.fetch_add(1u, std::memory_order_acquire);
-};
-
-void
-Buffer::decRef() {
-  if (refcount_.fetch_sub(1u, std::memory_order_release) == 1u)
-    delete this;
+Buffer::destroySlow() {
+  delete this;
 };
 
 } // namespace dxmt

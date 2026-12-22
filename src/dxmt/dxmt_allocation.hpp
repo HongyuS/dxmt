@@ -20,6 +20,7 @@
 
 #include "dxmt_residency.hpp"
 #include "rc/util_rc_ptr.hpp"
+#include "util_likely.hpp"
 #include <atomic>
 #include <cstdint>
 
@@ -27,8 +28,17 @@ namespace dxmt {
 
 class Allocation {
 public:
-  void incRef();
-  void decRef();
+  void
+  incRef() noexcept {
+    refcount_.fetch_add(1u, std::memory_order_relaxed);
+  }
+  void
+  decRef() {
+    if (unlikely(refcount_.fetch_sub(1u, std::memory_order_release) == 1u)) {
+      std::atomic_thread_fence(std::memory_order_acquire);
+      this->free();
+    }
+  }
 
   bool
   checkRetained(uint64_t seq_id) {

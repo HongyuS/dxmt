@@ -25,6 +25,7 @@
 #include "dxmt_profile.hpp"
 #include "log/log.hpp"
 #include "thread.hpp"
+#include "util_likely.hpp"
 
 namespace dxmt {
 
@@ -208,12 +209,14 @@ public:
   }
 
   void GetPipeline(MTL_COMPILED_TESSELLATION_MESH_PIPELINE *pPipeline) final {
-    if (profileEnabled() && !ready_.load(std::memory_order_acquire)) {
-      const uint64_t t0 = profileNowNs();
-      ready_.wait(false, std::memory_order_acquire);
-      profileRecordPsoWait(profileNowNs() - t0);
-    } else {
-      ready_.wait(false, std::memory_order_acquire);
+    if (unlikely(!ready_.load(std::memory_order_acquire))) {
+      if (profileEnabled()) {
+        const uint64_t t0 = profileNowNs();
+        ready_.wait(false, std::memory_order_acquire);
+        profileRecordPsoWait(profileNowNs() - t0);
+      } else {
+        ready_.wait(false, std::memory_order_acquire);
+      }
     }
     *pPipeline = {state_rasterization_, hull_reflection.NumOutputElement,
                   threads_per_patch_, patch_per_group_, mesh_tg_size_};

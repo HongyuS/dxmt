@@ -208,9 +208,10 @@ public:
 
   bool
   add(EncoderId id) {
+    assert(id != 0);
     if (count_ > 0) {
       assert(storage_[cursor_] <= id);
-      if (storage_[cursor_] == id)
+      if (last_access_ == id)
         return false;
       cursor_ = (cursor_ + 1) % Sz;
       if (count_ == Sz) {
@@ -224,12 +225,13 @@ public:
       count_ = 1;
     }
     storage_[cursor_] = id;
+    last_access_ = id;
     return true;
   };
 
   bool
-  isLastAccess(EncoderId id) const {
-    return count_ > 0 && storage_[cursor_] == id;
+  isLastAccess(EncoderId id) const noexcept {
+    return last_access_ == id;
   }
 
   void
@@ -237,6 +239,7 @@ public:
     cursor_ = 0;
     count_ = 0;
     overflow_id_ = 0;
+    last_access_ = 0;
   };
 
   EncoderId
@@ -267,6 +270,7 @@ private:
   uint32_t cursor_ = 0;
   uint32_t count_ = 0;
   EncoderId overflow_id_ = 0;
+  EncoderId last_access_ = 0;
 };
 
 constexpr auto kBarrierTypeRW = 1 << 0;
@@ -301,7 +305,7 @@ public:
       EncoderId id, FenceSet &wait_fences, EncoderBarrierState &barrier_state,
       EncoderId synced_id, bool &needs_barrier
   ) {
-    if (likely(exclusive_ < id && shared_.isLastAccess(id)))
+    if (likely(exclusive_ < id && (shared_.isLastAccess(id) || (isSharedPreRaster && shared_.isLastAccess(id + 1)))))
       return;
     accessSharedPreRasterSlow(id, wait_fences, barrier_state, synced_id, needs_barrier);
   }

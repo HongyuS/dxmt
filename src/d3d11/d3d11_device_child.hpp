@@ -100,7 +100,7 @@ public:
   virtual ~ManagedDeviceChild() {};
 
   ULONG STDMETHODCALLTYPE AddRef() {
-    uint32_t refCount = this->m_refCount++;
+    uint32_t refCount = this->m_refCount.fetch_add(1u, std::memory_order_relaxed);
     if (unlikely(!refCount)) {
       this->m_parent->AddRef();
       this->AddRefPrivate();
@@ -110,7 +110,7 @@ public:
 
   ULONG STDMETHODCALLTYPE Release() {
     D3D11_ASSERT(m_refCount > 0u && "try to release a 0 reference object");
-    uint32_t refCount = --this->m_refCount;
+    uint32_t refCount = this->m_refCount.fetch_sub(1u, std::memory_order_acq_rel) - 1u;
     if (unlikely(!refCount)) {
       this->ReleasePrivate();
       this->m_parent->Release();
@@ -120,12 +120,12 @@ public:
 
   virtual void Recycle() {}
 
-  void AddRefPrivate() { ++m_refPrivate; }
+  void AddRefPrivate() { m_refPrivate.fetch_add(1u, std::memory_order_relaxed); }
 
   void ReleasePrivate() {
     D3D11_ASSERT(m_refPrivate > 0u && "try to release a 0 reference object");
-    uint32_t refPrivate = --m_refPrivate;
-    if (unlikely(!refPrivate)) {
+    if (unlikely(m_refPrivate.fetch_sub(1u, std::memory_order_release) == 1u)) {
+      std::atomic_thread_fence(std::memory_order_acquire);
       this->Recycle();
     }
   }

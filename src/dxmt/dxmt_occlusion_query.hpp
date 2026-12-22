@@ -59,6 +59,11 @@ public:
     }
   }
 
+  bool
+  isIdle() const noexcept {
+    return previous_offset == ~0uLL;
+  }
+
   uint64_t
   reset() {
     assert(!within_encoder && "encoder still active");
@@ -88,12 +93,14 @@ class VisibilityResultQuery {
 public:
   void
   incRef() {
-    refcount_.fetch_add(1u, std::memory_order_acquire);
+    refcount_.fetch_add(1u, std::memory_order_relaxed);
   }
   void
   decRef() {
-    if (refcount_.fetch_sub(1u, std::memory_order_release) == 1u)
+    if (refcount_.fetch_sub(1u, std::memory_order_release) == 1u) {
+      std::atomic_thread_fence(std::memory_order_acquire);
       delete this;
+    }
   }
 
   void
@@ -312,12 +319,14 @@ class TimestampQuery {
 public:
   void
   incRef() {
-    refcount_.fetch_add(1u, std::memory_order_acquire);
+    refcount_.fetch_add(1u, std::memory_order_relaxed);
   }
   void
   decRef() {
-    if (refcount_.fetch_sub(1u, std::memory_order_release) == 1u)
+    if (refcount_.fetch_sub(1u, std::memory_order_release) == 1u) {
+      std::atomic_thread_fence(std::memory_order_acquire);
       delete this;
+    }
   }
 
   bool

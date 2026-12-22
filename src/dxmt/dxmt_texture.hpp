@@ -194,14 +194,14 @@ class Texture {
 
 public:
   void
-  incRef() {
+  incRef() noexcept {
     refcount_.fetch_add(1u, std::memory_order_relaxed);
   }
   void
   decRef() {
     if (unlikely(refcount_.fetch_sub(1u, std::memory_order_release) == 1u)) {
       std::atomic_thread_fence(std::memory_order_acquire);
-      delete this;
+      destroySlow();
     }
   }
 
@@ -339,7 +339,17 @@ public:
 
   Texture(unsigned bytes_per_image, unsigned bytes_per_row, const WMTTextureInfo &info, WMT::Device device);
 
+  uint64_t
+  lastRetainedSeqId() const noexcept {
+    return last_retained_seq_id_;
+  }
+  void
+  setLastRetainedSeqId(uint64_t seq) noexcept {
+    last_retained_seq_id_ = seq;
+  }
+
 private:
+  void destroySlow();
   void prepareAllocationViews(TextureAllocation* allocation);
 
   WMTTextureInfo info_;
@@ -349,6 +359,7 @@ private:
   Rc<TextureAllocation> current_;
   uint32_t version_ = 0;
   std::atomic<uint32_t> refcount_ = {0u};
+  uint64_t last_retained_seq_id_ = 0;
 
   small_vector<TextureViewDescriptor, 4> viewDescriptors_;
   dxmt::shared_mutex mutex_;

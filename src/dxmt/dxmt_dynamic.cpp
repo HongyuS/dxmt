@@ -8,14 +8,8 @@ DynamicBuffer::DynamicBuffer(Buffer *buffer, Flags<BufferAllocationFlag> flags) 
     name_(buffer->current()) {}
 
 void
-DynamicBuffer::incRef() {
-  refcount_.fetch_add(1u, std::memory_order_acquire);
-};
-
-void
-DynamicBuffer::decRef() {
-  if (refcount_.fetch_sub(1u, std::memory_order_release) == 1u)
-    delete this;
+DynamicBuffer::destroySlow() {
+  delete this;
 };
 
 Rc<BufferAllocation>
@@ -26,14 +20,16 @@ DynamicBuffer::allocate(uint64_t coherent_seq_id) {
     if (fifo.empty()) {
       break;
     }
-    auto entry = fifo.front();
+    auto &entry = fifo.front();
     if (entry.will_free_at > coherent_seq_id) {
       break;
     }
-    fifo.pop();
-    if (external_mode_ && entry.allocation->externalCookie() == BufferAllocation::kNoExternalCookie)
+    if (external_mode_ && entry.allocation->externalCookie() == BufferAllocation::kNoExternalCookie) {
+      fifo.pop();
       continue;
+    }
     ret = std::move(entry.allocation);
+    fifo.pop();
     break;
   }
   if (!ret.ptr() && !fresh_external_.empty()) {
@@ -62,6 +58,7 @@ DynamicBuffer::updateImmediateName(uint64_t current_seq_id, Rc<BufferAllocation>
   name_ = std::move(allocation);
   name_suballocation_ = suballocation;
   owned_by_command_list_ = owned_by_command_list;
+  last_retained_seq_id_ = 0;
 }
 
 void
@@ -77,28 +74,14 @@ DynamicBuffer::recycle(uint64_t current_seq_id, Rc<BufferAllocation> &&allocatio
   fifo.push(QueueEntry{.allocation = std::move(allocation), .will_free_at = current_seq_id});
 }
 
-uint32_t
-DynamicBuffer::nextSuballocation() {
-  if (name_->hasSuballocatoin(name_suballocation_ + 1)) {
-    return ++name_suballocation_;
-  }
-  return 0;
-}
-
 DynamicLinearTexture::DynamicLinearTexture(Texture *texture, Flags<TextureAllocationFlag> flags) :
     texture(texture),
     flags_(flags),
     name_(texture->current()) {}
 
 void
-DynamicLinearTexture::incRef() {
-  refcount_.fetch_add(1u, std::memory_order_acquire);
-};
-
-void
-DynamicLinearTexture::decRef() {
-  if (refcount_.fetch_sub(1u, std::memory_order_release) == 1u)
-    delete this;
+DynamicLinearTexture::destroySlow() {
+  delete this;
 };
 
 Rc<TextureAllocation>
@@ -109,7 +92,7 @@ DynamicLinearTexture::allocate(uint64_t coherent_seq_id) {
     if (fifo.empty()) {
       break;
     }
-    auto entry = fifo.front();
+    auto &entry = fifo.front();
     if (entry.will_free_at > coherent_seq_id) {
       break;
     }

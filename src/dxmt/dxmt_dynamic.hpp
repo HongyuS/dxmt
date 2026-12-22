@@ -7,8 +7,17 @@ namespace dxmt {
 
 class DynamicBuffer {
 public:
-  void incRef();
-  void decRef();
+  void
+  incRef() noexcept {
+    refcount_.fetch_add(1u, std::memory_order_relaxed);
+  }
+  void
+  decRef() {
+    if (unlikely(refcount_.fetch_sub(1u, std::memory_order_release) == 1u)) {
+      std::atomic_thread_fence(std::memory_order_acquire);
+      destroySlow();
+    }
+  }
 
   Rc<BufferAllocation> allocate(uint64_t coherent_seq_id);
   /* Queue an external allocation for allocate() to hand out before it
@@ -22,11 +31,32 @@ public:
   }
   void updateImmediateName(uint64_t current_seq_id, Rc<BufferAllocation> &&allocation, uint32_t suballocation, bool owned_by_command_list);
   void recycle(uint64_t current_seq_id, Rc<BufferAllocation> &&allocation);
-  uint32_t nextSuballocation();
+  uint32_t
+  nextSuballocation() noexcept {
+    if (name_->hasSuballocatoin(name_suballocation_ + 1)) {
+      return ++name_suballocation_;
+    }
+    return 0;
+  }
 
   Rc<BufferAllocation>
   immediateName() {
     return name_;
+  }
+
+  BufferAllocation *
+  immediateNamePtr() const noexcept {
+    return name_.ptr();
+  }
+
+  uint64_t
+  lastRetainedSeqId() const noexcept {
+    return last_retained_seq_id_;
+  }
+
+  void
+  setLastRetainedSeqId(uint64_t seq_id) noexcept {
+    last_retained_seq_id_ = seq_id;
   }
 
   uint32_t
@@ -52,6 +82,7 @@ public:
   Buffer *buffer;
 
 private:
+  void destroySlow();
   Flags<BufferAllocationFlag> flags_;
   std::atomic<uint32_t> refcount_ = {0u};
   std::queue<QueueEntry> fifo;
@@ -61,12 +92,22 @@ private:
   Rc<BufferAllocation> name_;
   uint32_t name_suballocation_ = 0;
   bool owned_by_command_list_ = false;
+  uint64_t last_retained_seq_id_ = 0;
 };
 
 class DynamicLinearTexture {
 public:
-  void incRef();
-  void decRef();
+  void
+  incRef() noexcept {
+    refcount_.fetch_add(1u, std::memory_order_relaxed);
+  }
+  void
+  decRef() {
+    if (unlikely(refcount_.fetch_sub(1u, std::memory_order_release) == 1u)) {
+      std::atomic_thread_fence(std::memory_order_acquire);
+      destroySlow();
+    }
+  }
 
   Rc<TextureAllocation> allocate(uint64_t coherent_seq_id);
   void updateImmediateName(uint64_t current_seq_id, Rc<TextureAllocation> &&allocation, bool owned_by_command_list);
@@ -94,6 +135,7 @@ public:
   Texture *texture;
 
 private:
+  void destroySlow();
   Flags<TextureAllocationFlag> flags_;
   std::atomic<uint32_t> refcount_ = {0u};
   std::queue<QueueEntry> fifo;

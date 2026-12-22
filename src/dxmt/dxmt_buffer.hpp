@@ -25,6 +25,7 @@
 #include "rc/util_rc_ptr.hpp"
 #include "thread.hpp"
 #include "util_flags.hpp"
+#include "util_likely.hpp"
 #include "util_svector.hpp"
 #include <memory>
 
@@ -208,8 +209,17 @@ private:
 
 class Buffer {
 public:
-  void incRef();
-  void decRef();
+  void
+  incRef() noexcept {
+    refcount_.fetch_add(1u, std::memory_order_relaxed);
+  }
+  void
+  decRef() {
+    if (unlikely(refcount_.fetch_sub(1u, std::memory_order_release) == 1u)) {
+      std::atomic_thread_fence(std::memory_order_acquire);
+      destroySlow();
+    }
+  }
 
   BufferViewKey createView(BufferViewDescriptor const &);
 
@@ -252,7 +262,17 @@ public:
 
   BufferViewKey checkViewUseFormat(BufferViewKey key, WMTPixelFormat format);
 
+  uint64_t
+  lastRetainedSeqId() const noexcept {
+    return last_retained_seq_id_;
+  }
+  void
+  setLastRetainedSeqId(uint64_t seq) noexcept {
+    last_retained_seq_id_ = seq;
+  }
+
 private:
+  void destroySlow();
   void prepareAllocationViews(BufferAllocation *allocation);
 
   uint64_t length_;
@@ -260,6 +280,7 @@ private:
   Rc<BufferAllocation> current_;
   uint32_t version_ = 0;
   std::atomic<uint32_t> refcount_ = {0u};
+  uint64_t last_retained_seq_id_ = 0;
 
   small_vector<BufferViewDescriptor, 1> viewDescriptors_;
   mutable dxmt::mutex mutex_;

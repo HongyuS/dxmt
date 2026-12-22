@@ -327,6 +327,11 @@ TextureViewKey Texture::checkViewUseFormat(TextureViewKey key, WMTPixelFormat fo
   return key;
 }
 
+void
+Texture::destroySlow() {
+  delete this;
+}
+
 Rc<TextureAllocation>
 Texture::rename(Rc<TextureAllocation> &&newAllocation) {
   Rc<TextureAllocation> old = std::move(current_);

@@ -5,6 +5,7 @@
 #include "d3d11_shader.hpp"
 #include "dxmt_profile.hpp"
 #include "log/log.hpp"
+#include "util_likely.hpp"
 #include <atomic>
 
 namespace dxmt {
@@ -58,12 +59,14 @@ public:
   }
 
   void GetPipeline(MTL_COMPILED_GRAPHICS_PIPELINE *pPipeline) final {
-    if (profileEnabled() && !ready_.load(std::memory_order_acquire)) {
-      const uint64_t t0 = profileNowNs();
-      ready_.wait(false, std::memory_order_acquire);
-      profileRecordPsoWait(profileNowNs() - t0);
-    } else {
-      ready_.wait(false, std::memory_order_acquire);
+    if (unlikely(!ready_.load(std::memory_order_acquire))) {
+      if (profileEnabled()) {
+        const uint64_t t0 = profileNowNs();
+        ready_.wait(false, std::memory_order_acquire);
+        profileRecordPsoWait(profileNowNs() - t0);
+      } else {
+        ready_.wait(false, std::memory_order_acquire);
+      }
     }
     *pPipeline = {state_};
   }
@@ -214,12 +217,14 @@ public:
   }
 
   void GetPipeline(MTL_COMPILED_COMPUTE_PIPELINE *pPipeline) final {
-    if (profileEnabled() && !ready_.load(std::memory_order_acquire)) {
-      const uint64_t t0 = profileNowNs();
-      ready_.wait(false, std::memory_order_acquire);
-      profileRecordPsoWait(profileNowNs() - t0);
-    } else {
-      ready_.wait(false, std::memory_order_acquire);
+    if (unlikely(!ready_.load(std::memory_order_acquire))) {
+      if (profileEnabled()) {
+        const uint64_t t0 = profileNowNs();
+        ready_.wait(false, std::memory_order_acquire);
+        profileRecordPsoWait(profileNowNs() - t0);
+      } else {
+        ready_.wait(false, std::memory_order_acquire);
+      }
     }
     *pPipeline = {state_};
   }
