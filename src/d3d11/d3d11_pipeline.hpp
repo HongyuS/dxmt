@@ -79,7 +79,22 @@ template <> struct hash<MTL_GRAPHICS_PIPELINE_DESC> {
 template <> struct equal_to<MTL_GRAPHICS_PIPELINE_DESC> {
   bool operator()(const MTL_GRAPHICS_PIPELINE_DESC &x,
                   const MTL_GRAPHICS_PIPELINE_DESC &y) const {
-    if (x.NumColorAttachments != y.NumColorAttachments)
+    if (x.VertexShader != y.VertexShader ||
+        x.PixelShader != y.PixelShader ||
+        x.InputLayout != y.InputLayout ||
+        x.NumColorAttachments != y.NumColorAttachments ||
+        x.DepthStencilFormat != y.DepthStencilFormat ||
+        x.TopologyClass != y.TopologyClass ||
+        x.RasterizationEnabled != y.RasterizationEnabled ||
+        x.SampleCount != y.SampleCount ||
+        x.SampleMask != y.SampleMask ||
+        x.HullShader != y.HullShader ||
+        x.DomainShader != y.DomainShader ||
+        x.GeometryShader != y.GeometryShader ||
+        x.SOLayout != y.SOLayout ||
+        x.GSStripTopology != y.GSStripTopology ||
+        x.IndexBufferFormat != y.IndexBufferFormat ||
+        x.GSPassthrough != y.GSPassthrough)
       return false;
     for (unsigned i = 0; i < x.NumColorAttachments; i++) {
       if (x.ColorAttachmentFormats[i] != y.ColorAttachmentFormats[i])
@@ -125,20 +140,7 @@ template <> struct equal_to<MTL_GRAPHICS_PIPELINE_DESC> {
         }
       }
     }
-    return (x.VertexShader == y.VertexShader) &&
-           (x.PixelShader == y.PixelShader) && (x.HullShader == y.HullShader) &&
-           (x.DomainShader == y.DomainShader) && 
-           (x.GeometryShader == y.GeometryShader) &&
-           (x.InputLayout == y.InputLayout) &&
-           (x.SOLayout == y.SOLayout) &&
-           (x.DepthStencilFormat == y.DepthStencilFormat) &&
-           (x.TopologyClass == y.TopologyClass) &&
-           (x.RasterizationEnabled == y.RasterizationEnabled) &&
-           (x.GSStripTopology == y.GSStripTopology) &&
-           (x.SampleCount == y.SampleCount) &&
-           (x.IndexBufferFormat == y.IndexBufferFormat) &&
-           (x.SampleMask == y.SampleMask) &&
-           (x.GSPassthrough == y.GSPassthrough);
+    return true;
   }
 };
 } // namespace std

@@ -22,7 +22,7 @@ HRESULT ExtractMTLInputLayoutElements(
 
   CSignatureParser parser;
   HRESULT hr =
-      DXBCGetInputSignature(pShaderBytecodeWithInputSignature, &parser);
+      DXBCGetInputSignature(pShaderBytecodeWithInputSignature, &parser, true);
   if (FAILED(hr)) {
     return hr;
   }

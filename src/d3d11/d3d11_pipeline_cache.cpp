@@ -8,6 +8,7 @@
 #include "dxmt_tasks.hpp"
 #include "log/log.hpp"
 #include "sha1/sha1_util.hpp"
+#include "util_svector.hpp"
 #include "../d3d10/d3d10_shader.hpp"
 #include "../d3d10/d3d10_input_layout.hpp"
 #include <algorithm>
@@ -199,7 +200,7 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
   MTLD3D11Device *device;
   StateObjectCache<D3D11_BLEND_DESC1, IMTLD3D11BlendState> blend_states;
 
-  std::unordered_map<MTL_INPUT_LAYOUT_DESC, std::unique_ptr<CachedInputLayout>> input_layouts;
+  std::unordered_map<uint64_t, small_vector<std::unique_ptr<CachedInputLayout>, 1>> input_layouts;
   dxmt::mutex mutex_ia_;
 
   StateObjectCache<MTL_STREAM_OUTPUT_DESC, IMTLD3D11StreamOutputLayout>
@@ -233,7 +234,7 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
       if (result != shaders_.end()) {
         if (profileEnabled())
           g_dxmt_profile.shader_hits.fetch_add(1, std::memory_order_relaxed);
-        return shaders_.at(sha1).get();
+        return result->second.get();
       }
     }
     const uint64_t t0 = profileEnabled() ? profileNowNs() : 0;
@@ -256,7 +257,7 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
       ProfileLockGuard<std::shared_mutex> lock(mutex_shares);
       auto result = shaders_.find(sha1);
       if (result != shaders_.end()) {
-        return shaders_.at(sha1).get();
+        return result->second.get();
       }
 #ifdef DXMT_DEBUG
       shader->bytecode = malloc(BytecodeLength);
@@ -342,26 +343,53 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
                          const D3D11_INPUT_ELEMENT_DESC *pInputElementDesc,
                          UINT NumElements,
                          IMTLD3D11InputLayout **ppInputLayout) override {
-    ProfileLockGuard<dxmt::mutex> lock(mutex_ia_);
-    std::vector<MTL_SHADER_INPUT_LAYOUT_ELEMENT_DESC> buffer(NumElements);
-    uint32_t num_metal_ia_elements;
+    static_assert(std::is_trivially_copyable_v<MTL_SHADER_INPUT_LAYOUT_ELEMENT_DESC> &&
+                      sizeof(MTL_SHADER_INPUT_LAYOUT_ELEMENT_DESC) == 20,
+                  "unexpected layout or padding");
+    MTL_SHADER_INPUT_LAYOUT_ELEMENT_DESC stack_buf[32]{};
+    std::vector<MTL_SHADER_INPUT_LAYOUT_ELEMENT_DESC> heap_buf;
+    MTL_SHADER_INPUT_LAYOUT_ELEMENT_DESC *buf = stack_buf;
+    if (unlikely(NumElements > 32)) {
+      heap_buf.resize(NumElements);
+      buf = heap_buf.data();
+    }
+    uint32_t num_metal_ia_elements = 0;
     HRESULT hr;
     if (FAILED(hr = ExtractMTLInputLayoutElements(
             device, pShaderBytecodeWithInputSignature, pInputElementDesc,
-            NumElements, buffer.data(), &num_metal_ia_elements))) {
+            NumElements, buf, &num_metal_ia_elements))) {
       return hr;
     }
-    buffer.resize(num_metal_ia_elements);
-    if (!input_layouts.contains(buffer)) {
-      uint32_t input_slot_mask = 0;
-      for (auto &element : buffer) {
-        input_slot_mask |= (1 << element.Slot);
+
+    const size_t byte_len = num_metal_ia_elements * sizeof(MTL_SHADER_INPUT_LAYOUT_ELEMENT_DESC);
+    uint64_t key_hash = std::hash<std::string_view>{}(
+        std::string_view(reinterpret_cast<const char *>(buf), byte_len));
+
+    CachedInputLayout *cached = nullptr;
+    {
+      ProfileLockGuard<dxmt::mutex> lock(mutex_ia_);
+      auto it = input_layouts.find(key_hash);
+      if (likely(it != input_layouts.end())) {
+        for (auto &item : it->second) {
+          if (item->attributes_.size() == num_metal_ia_elements &&
+              (byte_len == 0 || std::memcmp(item->attributes_.data(), buf, byte_len) == 0)) {
+            cached = item.get();
+            break;
+          }
+        }
       }
-      input_layouts.emplace(buffer, std::make_unique<CachedInputLayout>(
-                                        std::move(buffer), input_slot_mask));
+      if (unlikely(!cached)) {
+        std::vector<MTL_SHADER_INPUT_LAYOUT_ELEMENT_DESC> vec(buf, buf + num_metal_ia_elements);
+        uint32_t input_slot_mask = 0;
+        for (auto &element : vec) {
+          input_slot_mask |= (1u << element.Slot);
+        }
+        auto &bucket = (it != input_layouts.end()) ? it->second : input_layouts[key_hash];
+        bucket.push_back(std::make_unique<CachedInputLayout>(std::move(vec), input_slot_mask));
+        cached = bucket.back().get();
+      }
     }
-    *ppInputLayout =
-        ref(new MTLD3D11InputLayout(device, input_layouts.at(buffer).get()));
+    *ppInputLayout = ref(new MTLD3D11InputLayout(device, cached));
     return hr;
   }
 
