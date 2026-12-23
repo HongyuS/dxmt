@@ -67,6 +67,20 @@ public:
   }
 
   void
+  CopyBufferUint(
+      WMT::Buffer dst, uint64_t dst_byte_offset, WMT::Buffer src, uint64_t src_byte_offset, uint32_t elements_uint
+  ) {
+    if (!copy_buffer_uint_pipeline || !elements_uint)
+      return;
+    uint64_t tg_width = elements_uint <= 32 ? 32 : (elements_uint <= 64 ? 64 : 256);
+    setComputePipelineState(copy_buffer_uint_pipeline, {tg_width, 1, 1});
+    setComputeBuffer(dst, dst_byte_offset, kCustomBufferArgumentIndex0);
+    setComputeBuffer(src, src_byte_offset, kCustomBufferArgumentIndex1);
+    setComputeBytes(&elements_uint, sizeof(elements_uint), kCustomBufferArgumentIndex2);
+    dispatchThreads({elements_uint, 1, 1});
+  }
+
+  void
   ClearTextureBufferUint(WMT::Texture texture, uint32_t offset, uint32_t size, const std::array<uint32_t, 4> &value) {
     setComputePipelineState(clear_texture_buffer_uint_pipeline, {32, 1, 1});
     setComputeTexture(texture, 0);
@@ -193,6 +207,7 @@ private:
   WMT::Reference<WMT::ComputePipelineState> clear_texture_3d_uint_pipeline;
   WMT::Reference<WMT::ComputePipelineState> clear_texture_buffer_uint_pipeline;
   WMT::Reference<WMT::ComputePipelineState> clear_buffer_uint_pipeline;
+  WMT::Reference<WMT::ComputePipelineState> copy_buffer_uint_pipeline;
   WMT::Reference<WMT::ComputePipelineState> clear_texture_1d_float_pipeline;
   WMT::Reference<WMT::ComputePipelineState> clear_texture_1d_array_float_pipeline;
   WMT::Reference<WMT::ComputePipelineState> clear_texture_2d_float_pipeline;

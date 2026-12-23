@@ -35,6 +35,10 @@ EmulatedCommandContext::EmulatedCommandContext(WMT::Device device, InternalComma
   CREATE_PIPELINE(clear_texture_3d_uint);
   CREATE_PIPELINE(clear_texture_buffer_uint);
   CREATE_PIPELINE(clear_buffer_uint);
+  CREATE_PIPELINE(copy_buffer_uint);
+  if (!copy_buffer_uint_pipeline) {
+    ERR("Failed to create copy_buffer_uint compute pipeline");
+  }
   CREATE_PIPELINE(clear_texture_1d_float);
   CREATE_PIPELINE(clear_texture_1d_array_float);
   CREATE_PIPELINE(clear_texture_2d_float);

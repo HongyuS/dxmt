@@ -947,6 +947,20 @@ public:
     intrapass_barrier_control_bits_ = control_bits;
   }
 
+  uint64_t
+  intrapassBarrierControl() const noexcept {
+    return intrapass_barrier_control_bits_;
+  }
+
+  void
+  emitComputeMemoryBarrier() {
+    assert(encoder_current && encoder_current->type == EncoderType::Compute);
+    auto &cmd = encodeComputeCommand<wmtcmd_compute_memory_barrier>();
+    cmd.type = WMTComputeCommandMemoryBarrier;
+    cmd.scope = WMTBarrierScopeBuffers | WMTBarrierScopeTextures;
+    encoder_current->barrier_state.barrierSet = 0;
+  }
+
   ArgumentEncodingContext(CommandQueue &queue, WMT::Device device, InternalCommandLibrary &lib);
   ~ArgumentEncodingContext();
 

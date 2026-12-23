@@ -1199,6 +1199,9 @@ public:
       override {
     std::lock_guard<mutex_t> lock(mutex);
 
+    if (!pDstBuffer || !pSrcView)
+      return;
+
     if (auto uav = static_cast<D3D11UnorderedAccessView *>(pSrcView)) {
       if (!uav->hasCounter())
         return;
@@ -1218,19 +1221,48 @@ public:
           cmd.dst_offset = DstAlignedByteOffset + dst_offset;
         });
       } else if (auto dst_bind = GetResourceCommon(pDstBuffer)) {
-        SwitchToBlitEncoder(CommandBufferState::BlitEncoderActive);
-        EmitOP([=, dst = dst_bind->buffer(), counter = uav->counter(),
-                uav_buffer = uav->buffer()](ArgumentEncodingContext &enc) {
-          auto [dst_buffer, dst_offset] = enc.access(dst, DstAlignedByteOffset, 4, ResourceAccess::Write);
-          auto [counter_buffer, counter_offset] = enc.access(counter, uav_buffer);
-          auto &cmd = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer>();
-          cmd.type = WMTBlitCommandCopyFromBufferToBuffer;
-          cmd.copy_length = 4;
-          cmd.src = counter_buffer->buffer();
-          cmd.src_offset = counter_offset;
-          cmd.dst = dst_buffer->buffer();
-          cmd.dst_offset = DstAlignedByteOffset + dst_offset;
-        });
+        D3D11_BUFFER_DESC dst_desc;
+        pDstBuffer->GetDesc(&dst_desc);
+        if ((cmdbuf_state == CommandBufferState::ComputeEncoderActive ||
+             cmdbuf_state == CommandBufferState::ComputePipelineReady) &&
+            !uav_overlap_active_ &&
+            dst_desc.Usage != D3D11_USAGE_IMMUTABLE &&
+            (DstAlignedByteOffset & 3u) == 0 &&
+            (uint64_t)DstAlignedByteOffset + 4u <= dst_desc.ByteWidth) {
+          DirtyComputeBufferBindings(dst_bind->buffer().ptr(), dst_desc.BindFlags);
+          DirtyComputeBufferBindings(uav->buffer_, D3D11_BIND_UNORDERED_ACCESS);
+          EmitOP([DstAlignedByteOffset, dst = dst_bind->buffer(), counter = uav->counter(),
+                  uav_buffer = uav->buffer()](ArgumentEncodingContext &enc) {
+            auto [dst_buffer, dst_offset] = enc.access(dst, DstAlignedByteOffset, 4, ResourceAccess::Write);
+            auto [counter_buffer, counter_offset] = enc.access(counter, uav_buffer);
+            const bool overlap_override = unlikely(enc.intrapassBarrierControl() != 0);
+            if (overlap_override)
+              enc.emitComputeMemoryBarrier();
+            else
+              enc.resolveComputePassBarrier();
+            enc.emulated_cmd.CopyBufferUint(
+                dst_buffer->buffer(), DstAlignedByteOffset + dst_offset,
+                counter_buffer->buffer(), counter_offset, 1
+            );
+            if (overlap_override)
+              enc.emitComputeMemoryBarrier();
+          });
+          InvalidateComputePipeline();
+        } else {
+          SwitchToBlitEncoder(CommandBufferState::BlitEncoderActive);
+          EmitOP([=, dst = dst_bind->buffer(), counter = uav->counter(),
+                  uav_buffer = uav->buffer()](ArgumentEncodingContext &enc) {
+            auto [dst_buffer, dst_offset] = enc.access(dst, DstAlignedByteOffset, 4, ResourceAccess::Write);
+            auto [counter_buffer, counter_offset] = enc.access(counter, uav_buffer);
+            auto &cmd = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer>();
+            cmd.type = WMTBlitCommandCopyFromBufferToBuffer;
+            cmd.copy_length = 4;
+            cmd.src = counter_buffer->buffer();
+            cmd.src_offset = counter_offset;
+            cmd.dst = dst_buffer->buffer();
+            cmd.dst_offset = DstAlignedByteOffset + dst_offset;
+          });
+        }
       }
     }
   }
@@ -3613,6 +3645,70 @@ public:
     }
   }
 
+  static constexpr uint32_t kMaxComputeCopyBufferSize = 65536u;
+
+  void
+  DirtyComputeBufferBindings(Buffer *buf, UINT bind_flag) {
+    auto &cs_stage = state_.ShaderStages[PipelineStage::Compute];
+    if (bind_flag & D3D11_BIND_CONSTANT_BUFFER) {
+      uint64_t mask = cs_stage.ConstantBuffers.bound_mask_qword(0);
+      while (mask) {
+        unsigned slot = bit::tzcnt(mask);
+        mask &= mask - 1;
+        if (cs_stage.ConstantBuffers.at(slot).BufferPtr == buf)
+          cs_stage.ConstantBuffers.set_dirty(slot);
+      }
+    }
+    if (bind_flag & D3D11_BIND_SHADER_RESOURCE) {
+      for (size_t q = 0; q < 2; q++) {
+        uint64_t mask = cs_stage.SRVs.bound_mask_qword(q);
+        while (mask) {
+          unsigned slot = static_cast<unsigned>(q * 64 + bit::tzcnt(mask));
+          mask &= mask - 1;
+          if (auto *srv = cs_stage.SRVs.at(slot).SRV.ptr(); srv && srv->buffer_ == buf)
+            cs_stage.SRVs.set_dirty(slot);
+        }
+      }
+    }
+    if (bind_flag & D3D11_BIND_UNORDERED_ACCESS) {
+      uint64_t mask = state_.ComputeStageUAV.UAVs.bound_mask_qword(0);
+      while (mask) {
+        unsigned slot = bit::tzcnt(mask);
+        mask &= mask - 1;
+        if (auto *uav = state_.ComputeStageUAV.UAVs.at(slot).View.ptr(); uav && uav->buffer_ == buf)
+          state_.ComputeStageUAV.UAVs.set_dirty(slot);
+      }
+    }
+  }
+
+  bool
+  CanCopyBufferInComputeEncoder(
+      const D3D11_BUFFER_DESC &dst_desc, const D3D11_BUFFER_DESC &src_desc,
+      const Buffer *dst_buf, const Buffer *src_buf,
+      uint32_t dst_x, uint32_t src_x, uint32_t size
+  ) const {
+    if (cmdbuf_state != CommandBufferState::ComputeEncoderActive &&
+        cmdbuf_state != CommandBufferState::ComputePipelineReady)
+      return false;
+    if (uav_overlap_active_)
+      return false;
+    if (dst_desc.Usage == D3D11_USAGE_IMMUTABLE)
+      return false;
+    if (size == 0 || size > kMaxComputeCopyBufferSize)
+      return false;
+    if (((src_x | dst_x | size) & 3u) != 0)
+      return false;
+    if ((uint64_t)src_x + size > src_desc.ByteWidth ||
+        (uint64_t)dst_x + size > dst_desc.ByteWidth)
+      return false;
+    if (src_buf == dst_buf) {
+      if ((uint64_t)src_x < (uint64_t)dst_x + size &&
+          (uint64_t)dst_x < (uint64_t)src_x + size)
+        return false;
+    }
+    return true;
+  }
+
   uint64_t *allocated_encoder_argbuf_size_ = nullptr;
 
   uint64_t PreAllocateArgumentBuffer(size_t size, size_t alignment) {
@@ -4471,19 +4567,55 @@ public:
         });
       } else if (auto src = GetResourceCommon(pSrcResource)) {
         // on-device copy
-        SwitchToBlitEncoder(CommandBufferState::BlitEncoderActive);
-        EmitOP([dst_ = dst->buffer(), src_ = src->buffer(), DstX,
-                               SrcBox](ArgumentEncodingContext& enc) {
-          auto [src, src_offset] = enc.access(src_, SrcBox.left, SrcBox.right - SrcBox.left, ResourceAccess::Read);
-          auto [dst, dst_offset] = enc.access(dst_, DstX, SrcBox.right - SrcBox.left, ResourceAccess::Write);
-          auto &cmd = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer>();
-          cmd.type = WMTBlitCommandCopyFromBufferToBuffer;
-          cmd.copy_length = SrcBox.right - SrcBox.left;
-          cmd.src = src->buffer();;
-          cmd.src_offset = SrcBox.left + src_offset;
-          cmd.dst = dst->buffer();;
-          cmd.dst_offset = DstX + dst_offset;
-        });
+        const uint32_t size = SrcBox.right - SrcBox.left;
+        if (CanCopyBufferInComputeEncoder(
+                dst_desc, src_desc, dst->buffer().ptr(), src->buffer().ptr(), DstX, SrcBox.left, size
+            )) {
+          const bool same_buffer = (dst->buffer().ptr() == src->buffer().ptr());
+          DirtyComputeBufferBindings(dst->buffer().ptr(), dst_desc.BindFlags);
+          EmitOP([dst_ = dst->buffer(), src_ = src->buffer(), DstX, SrcX = SrcBox.left, size,
+                  same_buffer](ArgumentEncodingContext &enc) {
+            BufferAllocation *src_alloc;
+            BufferAllocation *dst_alloc;
+            uint64_t src_offset;
+            uint64_t dst_offset;
+            if (same_buffer) {
+              std::tie(dst_alloc, dst_offset) = enc.access(dst_, 0, 0, ResourceAccess::ReadWrite);
+              src_alloc = dst_alloc;
+              src_offset = dst_offset;
+            } else {
+              std::tie(src_alloc, src_offset) = enc.access(src_, SrcX, size, ResourceAccess::Read);
+              std::tie(dst_alloc, dst_offset) = enc.access(dst_, DstX, size, ResourceAccess::Write);
+            }
+            const bool overlap_override = unlikely(enc.intrapassBarrierControl() != 0);
+            if (overlap_override)
+              enc.emitComputeMemoryBarrier();
+            else
+              enc.resolveComputePassBarrier();
+            enc.emulated_cmd.CopyBufferUint(
+                dst_alloc->buffer(), DstX + dst_offset,
+                src_alloc->buffer(), SrcX + src_offset,
+                size >> 2
+            );
+            if (overlap_override)
+              enc.emitComputeMemoryBarrier();
+          });
+          InvalidateComputePipeline();
+        } else {
+          SwitchToBlitEncoder(CommandBufferState::BlitEncoderActive);
+          EmitOP([dst_ = dst->buffer(), src_ = src->buffer(), DstX,
+                                 SrcBox](ArgumentEncodingContext& enc) {
+            auto [src, src_offset] = enc.access(src_, SrcBox.left, SrcBox.right - SrcBox.left, ResourceAccess::Read);
+            auto [dst, dst_offset] = enc.access(dst_, DstX, SrcBox.right - SrcBox.left, ResourceAccess::Write);
+            auto &cmd = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer>();
+            cmd.type = WMTBlitCommandCopyFromBufferToBuffer;
+            cmd.copy_length = SrcBox.right - SrcBox.left;
+            cmd.src = src->buffer();;
+            cmd.src_offset = SrcBox.left + src_offset;
+            cmd.dst = dst->buffer();;
+            cmd.dst_offset = DstX + dst_offset;
+          });
+        }
       } else {
         UNREACHABLE
       }
@@ -6506,6 +6638,7 @@ protected:
   CommandBufferState cmdbuf_state = CommandBufferState::Idle;
   CommandBufferState previous_render_pipeline_state = CommandBufferState::Idle;
   SM50_INDEX_BUFFER_FORMAT active_pipeline_index_format_ = SM50_INDEX_BUFFER_FORMAT_NONE;
+  bool uav_overlap_active_ = false;
   ContextInternalState &ctx_state;
   ContextInternalState::device_mutex_t &mutex;
 
@@ -6752,6 +6885,7 @@ public:
 
   void STDMETHODCALLTYPE BeginUAVOverlap() final {
     std::lock_guard<typename ContextInternalState::device_mutex_t> lock(ctx_->mutex);
+    ctx_->uav_overlap_active_ = true;
     ctx_->EmitOP([](ArgumentEncodingContext &enc) {
       enc.setIntrapassBarrierControl(kIntrapassControlBitIgnoreUAVWaW);
     });
@@ -6759,6 +6893,7 @@ public:
 
   void STDMETHODCALLTYPE EndUAVOverlap() final {
     std::lock_guard<typename ContextInternalState::device_mutex_t> lock(ctx_->mutex);
+    ctx_->uav_overlap_active_ = false;
     ctx_->EmitOP([](ArgumentEncodingContext &enc) {
       enc.setIntrapassBarrierControl(0);
     });

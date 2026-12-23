@@ -115,6 +115,17 @@ struct DXMTClearTextureBufferUInt {
   }
 }
 
+[[kernel]] void copy_buffer_uint(
+    device uint* dst [[buffer(kCustomBufferArgumentIndex0)]],
+    device const uint* src [[buffer(kCustomBufferArgumentIndex1)]],
+    constant uint& count [[buffer(kCustomBufferArgumentIndex2)]],
+    uint pos [[thread_position_in_grid]]
+) {
+  if (pos < count) {
+    dst[pos] = src[pos];
+  }
+}
+
 [[kernel]] void clear_texture_1d_float(
     texture1d<float, access::read_write> tex [[texture(0)]],
     constant float4& value [[buffer(1)]],

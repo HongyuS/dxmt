@@ -5471,6 +5471,500 @@ test_shadow_pcf_fp_contract(Ctx &c) {
   c.ctx->ClearState();
 }
 
+/* Comprehensive hazard & edge-case tests for bounded in-compute-encoder
+ * buffer copies (CopyBuffer / CopyStructureCount) under MTLDispatchTypeConcurrent. */
+static void
+test_compute_buffer_copy_hazards(Ctx &c) {
+  const char *T = "compute_buffer_copy_hazards";
+
+  Com<ID3D11ComputeShader> cs;
+  CHECK_HR(T, c.device->CreateComputeShader(dxbc_cs_main, sizeof(dxbc_cs_main), nullptr, &cs));
+
+  auto make_u32_buf = [&](UINT count, UINT bind_flags, UINT misc_flags, UINT stride,
+                          const uint32_t *init_data, Com<ID3D11Buffer> &out) -> bool {
+    D3D11_BUFFER_DESC bd = {};
+    bd.ByteWidth = count * 4;
+    bd.Usage = D3D11_USAGE_DEFAULT;
+    bd.BindFlags = bind_flags;
+    bd.MiscFlags = misc_flags;
+    bd.StructureByteStride = stride;
+    D3D11_SUBRESOURCE_DATA sd = {init_data, 0, 0};
+    return SUCCEEDED(c.device->CreateBuffer(&bd, init_data ? &sd : nullptr, &out));
+  };
+
+  auto make_raw_counter = [&](Com<ID3D11Buffer> &buf, Com<ID3D11UnorderedAccessView> &uav) -> bool {
+    uint32_t zero = 0;
+    if (!make_u32_buf(1, D3D11_BIND_UNORDERED_ACCESS, D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS, 0, &zero, buf))
+      return false;
+    D3D11_UNORDERED_ACCESS_VIEW_DESC ud = {};
+    ud.Format = DXGI_FORMAT_R32_TYPELESS;
+    ud.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+    ud.Buffer.NumElements = 1;
+    ud.Buffer.Flags = D3D11_BUFFER_UAV_FLAG_RAW;
+    return SUCCEEDED(c.device->CreateUnorderedAccessView(buf, &ud, &uav));
+  };
+
+  // 1. Multi-round Compute -> Copy -> Compute RAW & WAR chain with non-dirty bound SRV/UAV
+  {
+    const char *L = "compute_copy_raw_war_non_dirty";
+    const UINT N = 256;
+    const UINT ROUNDS = 16;
+    std::vector<uint32_t> init(N);
+    for (UINT i = 0; i < N; i++)
+      init[i] = i + 7u;
+
+    Com<ID3D11Buffer> buf_in, buf_out, counter_buf;
+    CHECK(L, make_u32_buf(N, D3D11_BIND_SHADER_RESOURCE, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, 4, init.data(), buf_in), return);
+    CHECK(L, make_u32_buf(N, D3D11_BIND_UNORDERED_ACCESS, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, 4, nullptr, buf_out), return);
+    Com<ID3D11ShaderResourceView> srv_in;
+    Com<ID3D11UnorderedAccessView> uav_out, uav_counter;
+    CHECK_HR(L, c.device->CreateShaderResourceView(buf_in, nullptr, &srv_in));
+    CHECK_HR(L, c.device->CreateUnorderedAccessView(buf_out, nullptr, &uav_out));
+    CHECK(L, make_raw_counter(counter_buf, uav_counter), return);
+
+    c.ctx->CSSetShader(cs, nullptr, 0);
+    ID3D11ShaderResourceView *srvs[1] = {srv_in};
+    ID3D11UnorderedAccessView *uavs[2] = {uav_out, uav_counter};
+    c.ctx->CSSetShaderResources(0, 1, srvs);
+    c.ctx->CSSetUnorderedAccessViews(0, 2, uavs, nullptr);
+
+    D3D11_BOX box = {0, 0, 0, N * 4, 1, 1};
+    for (UINT r = 0; r < ROUNDS; r++) {
+      c.ctx->Dispatch(N / 64, 1, 1);
+      // Do NOT re-bind t0/u0/CS: exercises DirtyComputeBufferBindings + PSO recovery!
+      c.ctx->CopySubresourceRegion(buf_in, 0, 0, 0, 0, buf_out, 0, &box);
+    }
+    c.ctx->ClearState();
+
+    auto rb = readback_buffer(c, buf_in);
+    CHECK(L, rb.size() == N * 4, return);
+    const uint32_t *got = (const uint32_t *)rb.data();
+    bool ok = true;
+    for (UINT i = 0; i < N && ok; i++) {
+      uint32_t want = i + 7u;
+      for (UINT r = 0; r < ROUNDS; r++)
+        want = want * 3u + i;
+      if (got[i] != want) {
+        emit("[INFO]   elem %u got=%u want=%u", i, got[i], want);
+        ok = false;
+      }
+    }
+    CHECK(L, ok);
+
+    auto rc = readback_buffer(c, counter_buf);
+    CHECK(L, rc.size() == 4, return);
+    uint32_t got_sum = *(const uint32_t *)rc.data();
+    uint32_t want_sum = ROUNDS * (N * (N - 1) / 2);
+    CHECK(L, got_sum == want_sum, emit("[INFO]   counter=%u want=%u", got_sum, want_sum));
+  }
+
+  // 2. Compute -> Copy -> DispatchIndirect (same ComputeEncoder, WAW + RAW on indirect args)
+  {
+    const char *L = "compute_copy_dispatch_indirect";
+    const UINT N = 64;
+    // cs_main computes cs_out[i] = cs_in[i]*3 + i:
+    //   i=1: 0*3+1 = 1, i=2: 0*3+2 = 2, i=3: 0*3+3 = 3 -> DispatchIndirect(1, 2, 3) = 6 TGs
+    std::vector<uint32_t> init_a(N, 0u);
+    // Second indirect args source: {2, 1, 1} = 2 TGs
+    uint32_t args_b_data[4] = {2u, 1u, 1u, 0u};
+    uint32_t zero_args[8] = {};
+
+    Com<ID3D11Buffer> buf_in, buf_out, buf_args, buf_args_b, counter_a, counter_b;
+    CHECK(L, make_u32_buf(N, D3D11_BIND_SHADER_RESOURCE, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, 4, init_a.data(), buf_in), return);
+    CHECK(L, make_u32_buf(N, D3D11_BIND_UNORDERED_ACCESS, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, 4, nullptr, buf_out), return);
+    CHECK(L, make_u32_buf(8, D3D11_BIND_UNORDERED_ACCESS, D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS, 0, zero_args, buf_args), return);
+    CHECK(L, make_u32_buf(4, D3D11_BIND_SHADER_RESOURCE, 0, 0, args_b_data, buf_args_b), return);
+
+    Com<ID3D11ShaderResourceView> srv_in;
+    Com<ID3D11UnorderedAccessView> uav_out, uav_ca, uav_cb;
+    CHECK_HR(L, c.device->CreateShaderResourceView(buf_in, nullptr, &srv_in));
+    CHECK_HR(L, c.device->CreateUnorderedAccessView(buf_out, nullptr, &uav_out));
+    CHECK(L, make_raw_counter(counter_a, uav_ca), return);
+    CHECK(L, make_raw_counter(counter_b, uav_cb), return);
+
+    c.ctx->CSSetShader(cs, nullptr, 0);
+    ID3D11ShaderResourceView *srvs[1] = {srv_in};
+    ID3D11UnorderedAccessView *uavs1[2] = {uav_out, uav_ca};
+    c.ctx->CSSetShaderResources(0, 1, srvs);
+    c.ctx->CSSetUnorderedAccessViews(0, 2, uavs1, nullptr);
+    c.ctx->Dispatch(1, 1, 1);
+
+    // Copy 12 bytes from buf_out[1..3] ({1,2,3}) to buf_args at byte offset 16
+    D3D11_BOX box1 = {4, 0, 0, 16, 1, 1};
+    c.ctx->CopySubresourceRegion(buf_args, 0, 16, 0, 0, buf_out, 0, &box1);
+
+    ID3D11UnorderedAccessView *uavs2[2] = {uav_out, uav_cb};
+    c.ctx->CSSetUnorderedAccessViews(0, 2, uavs2, nullptr);
+    c.ctx->DispatchIndirect(buf_args, 16); // 1*2*3 = 6 TGs -> 6 * 2016 = 12096
+
+    // Overwrite same indirect args at offset 16 with {2,1,1} (WAW + RAW in same encoder!)
+    D3D11_BOX box2 = {0, 0, 0, 12, 1, 1};
+    c.ctx->CopySubresourceRegion(buf_args, 0, 16, 0, 0, buf_args_b, 0, &box2);
+    c.ctx->DispatchIndirect(buf_args, 16); // 2*1*1 = 2 TGs -> +4032 (note dtid.x = 0..127 -> sum(0..127) = 8128!)
+    c.ctx->ClearState();
+
+    auto rcb = readback_buffer(c, counter_b);
+    CHECK(L, rcb.size() == 4, return);
+    // TG(1,2,3): 6 TGs of dtid.x in [0..63] -> 6 * (64*63/2) = 12096
+    // TG(2,1,1): 2 TGs of dtid.x in [0..127] -> 128*127/2 = 8128
+    const uint32_t want = 12096u + 8128u;
+    const uint32_t got = *(const uint32_t *)rcb.data();
+    CHECK(L, got == want, emit("[INFO]   indirect counter=%u want=%u", got, want));
+  }
+
+  // 3. Compute -> Copy -> DrawInstancedIndirect & DrawIndexedInstancedIndirect (cross-encoder fence)
+  {
+    const char *L = "compute_copy_draw_indirect";
+    const UINT W = 16, H = 16;
+    const UINT N = 64;
+    // cs_out[0] = 1*3+0 = 3 (vertex/index count), cs_out[1] = 0*3+1 = 1 (instance count)
+    std::vector<uint32_t> init_in(N, 0u);
+    init_in[0] = 1u;
+    uint32_t draw_args_init[5] = {0u, 0u, 0u, 0u, 0u};
+
+    Com<ID3D11Buffer> buf_in, buf_out, counter_buf, draw_args_buf;
+    CHECK(L, make_u32_buf(N, D3D11_BIND_SHADER_RESOURCE, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, 4, init_in.data(), buf_in), return);
+    CHECK(L, make_u32_buf(N, D3D11_BIND_UNORDERED_ACCESS, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, 4, nullptr, buf_out), return);
+    CHECK(L, make_u32_buf(5, 0, D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS, 0, draw_args_init, draw_args_buf), return);
+
+    Com<ID3D11ShaderResourceView> srv_in;
+    Com<ID3D11UnorderedAccessView> uav_out, uav_counter;
+    CHECK_HR(L, c.device->CreateShaderResourceView(buf_in, nullptr, &srv_in));
+    CHECK_HR(L, c.device->CreateUnorderedAccessView(buf_out, nullptr, &uav_out));
+    CHECK(L, make_raw_counter(counter_buf, uav_counter), return);
+
+    // Fullscreen green triangle
+    struct Vtx { float x, y, u, v, r, g, b, a; };
+    const Vtx verts[3] = {
+        {-1.0f, -1.0f, 0, 0, 0.0f, 1.0f, 0.0f, 1.0f},
+        {-1.0f,  3.0f, 0, 0, 0.0f, 1.0f, 0.0f, 1.0f},
+        { 3.0f, -1.0f, 0, 0, 0.0f, 1.0f, 0.0f, 1.0f},
+    };
+    const uint32_t indices[3] = {0, 1, 2};
+    D3D11_BUFFER_DESC vbd = {sizeof(verts), D3D11_USAGE_IMMUTABLE, D3D11_BIND_VERTEX_BUFFER, 0, 0, 0};
+    D3D11_SUBRESOURCE_DATA vsd = {verts, 0, 0};
+    Com<ID3D11Buffer> vb;
+    CHECK_HR(L, c.device->CreateBuffer(&vbd, &vsd, &vb));
+    D3D11_BUFFER_DESC ibd = {sizeof(indices), D3D11_USAGE_IMMUTABLE, D3D11_BIND_INDEX_BUFFER, 0, 0, 0};
+    D3D11_SUBRESOURCE_DATA isd = {indices, 0, 0};
+    Com<ID3D11Buffer> ib;
+    CHECK_HR(L, c.device->CreateBuffer(&ibd, &isd, &ib));
+
+    Com<ID3D11VertexShader> vs;
+    Com<ID3D11PixelShader> ps;
+    CHECK_HR(L, c.device->CreateVertexShader(dxbc_vs_pass, sizeof(dxbc_vs_pass), nullptr, &vs));
+    CHECK_HR(L, c.device->CreatePixelShader(dxbc_ps_color, sizeof(dxbc_ps_color), nullptr, &ps));
+    D3D11_INPUT_ELEMENT_DESC ied[3] = {
+        {"POSITION", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},
+        {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 8, D3D11_INPUT_PER_VERTEX_DATA, 0},
+        {"COLOR", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 16, D3D11_INPUT_PER_VERTEX_DATA, 0},
+    };
+    Com<ID3D11InputLayout> il;
+    CHECK_HR(L, c.device->CreateInputLayout(ied, 3, dxbc_vs_pass, sizeof(dxbc_vs_pass), &il));
+
+    D3D11_TEXTURE2D_DESC td = {};
+    td.Width = W;
+    td.Height = H;
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_RENDER_TARGET;
+    Com<ID3D11Texture2D> rt1, rt2;
+    Com<ID3D11RenderTargetView> rtv1, rtv2;
+    CHECK_HR(L, c.device->CreateTexture2D(&td, nullptr, &rt1));
+    CHECK_HR(L, c.device->CreateTexture2D(&td, nullptr, &rt2));
+    CHECK_HR(L, c.device->CreateRenderTargetView(rt1, nullptr, &rtv1));
+    CHECK_HR(L, c.device->CreateRenderTargetView(rt2, nullptr, &rtv2));
+    const float black[4] = {0, 0, 0, 0};
+    c.ctx->ClearRenderTargetView(rtv1, black);
+    c.ctx->ClearRenderTargetView(rtv2, black);
+
+    // Compute produces {3, 1}, in-compute copy populates draw_args_buf[0..7]
+    c.ctx->CSSetShader(cs, nullptr, 0);
+    ID3D11ShaderResourceView *srvs[1] = {srv_in};
+    ID3D11UnorderedAccessView *uavs[2] = {uav_out, uav_counter};
+    c.ctx->CSSetShaderResources(0, 1, srvs);
+    c.ctx->CSSetUnorderedAccessViews(0, 2, uavs, nullptr);
+    c.ctx->Dispatch(1, 1, 1);
+    D3D11_BOX box = {0, 0, 0, 8, 1, 1};
+    c.ctx->CopySubresourceRegion(draw_args_buf, 0, 0, 0, 0, buf_out, 0, &box);
+
+    // Switch straight to RenderEncoder and issue DrawInstancedIndirect + DrawIndexedInstancedIndirect
+    D3D11_VIEWPORT vp = {0, 0, (float)W, (float)H, 0.0f, 1.0f};
+    UINT stride = sizeof(Vtx), off = 0;
+    ID3D11Buffer *vbp = vb;
+    c.ctx->RSSetViewports(1, &vp);
+    c.ctx->IASetInputLayout(il);
+    c.ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    c.ctx->IASetVertexBuffers(0, 1, &vbp, &stride, &off);
+    c.ctx->IASetIndexBuffer(ib, DXGI_FORMAT_R32_UINT, 0);
+    c.ctx->VSSetShader(vs, nullptr, 0);
+    c.ctx->PSSetShader(ps, nullptr, 0);
+
+    ID3D11RenderTargetView *rtvp = rtv1;
+    c.ctx->OMSetRenderTargets(1, &rtvp, nullptr);
+    c.ctx->DrawInstancedIndirect(draw_args_buf, 0);
+
+    rtvp = rtv2;
+    c.ctx->OMSetRenderTargets(1, &rtvp, nullptr);
+    c.ctx->DrawIndexedInstancedIndirect(draw_args_buf, 0);
+    c.ctx->ClearState();
+
+    auto p1 = readback_tex2d(c, rt1, 0, 4);
+    auto p2 = readback_tex2d(c, rt2, 0, 4);
+    CHECK(L, p1.size() == W * H * 4 && p2.size() == W * H * 4, return);
+    const size_t mid = (8 * W + 8) * 4;
+    CHECK(L, p1[mid] == 0 && p1[mid + 1] == 255 && p1[mid + 2] == 0 && p1[mid + 3] == 255);
+    CHECK(L, p2[mid] == 0 && p2[mid + 1] == 255 && p2[mid + 2] == 0 && p2[mid + 3] == 255);
+  }
+
+  // 4. CopyStructureCount inside ComputeEncoder -> DispatchIndirect + non-dirty SRV read
+  {
+    const char *L = "compute_copy_structure_count";
+    const UINT N = 64;
+    std::vector<uint32_t> zeros(N, 0u);
+    uint32_t args_init[4] = {0u, 1u, 1u, 0u};
+
+    Com<ID3D11Buffer> buf_in, buf_out, counted_buf, args_buf, counter_buf;
+    CHECK(L, make_u32_buf(N, D3D11_BIND_SHADER_RESOURCE, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, 4, zeros.data(), buf_in), return);
+    CHECK(L, make_u32_buf(N, D3D11_BIND_UNORDERED_ACCESS, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, 4, nullptr, buf_out), return);
+    CHECK(L, make_u32_buf(N, D3D11_BIND_UNORDERED_ACCESS, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, 4, nullptr, counted_buf), return);
+    CHECK(L, make_u32_buf(4, D3D11_BIND_UNORDERED_ACCESS, D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS, 0, args_init, args_buf), return);
+
+    Com<ID3D11ShaderResourceView> srv_in;
+    Com<ID3D11UnorderedAccessView> uav_out, uav_counted, uav_counter;
+    CHECK_HR(L, c.device->CreateShaderResourceView(buf_in, nullptr, &srv_in));
+    CHECK_HR(L, c.device->CreateUnorderedAccessView(buf_out, nullptr, &uav_out));
+    D3D11_UNORDERED_ACCESS_VIEW_DESC cud = {};
+    cud.Format = DXGI_FORMAT_UNKNOWN;
+    cud.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+    cud.Buffer.NumElements = N;
+    cud.Buffer.Flags = D3D11_BUFFER_UAV_FLAG_COUNTER;
+    CHECK_HR(L, c.device->CreateUnorderedAccessView(counted_buf, &cud, &uav_counted));
+    CHECK(L, make_raw_counter(counter_buf, uav_counter), return);
+
+    // Initialize structure counter to 4
+    ID3D11UnorderedAccessView *uavs_init[3] = {uav_out, uav_counter, uav_counted};
+    UINT init_counts[3] = {~0u, ~0u, 4u};
+    c.ctx->CSSetShader(cs, nullptr, 0);
+    ID3D11ShaderResourceView *srvs[1] = {srv_in};
+    c.ctx->CSSetShaderResources(0, 1, srvs);
+    c.ctx->CSSetUnorderedAccessViews(0, 3, uavs_init, init_counts);
+    c.ctx->Dispatch(1, 1, 1); // opens ComputeEncoder, counter_buf += 2016
+
+    // Copy structure count (4) into args_buf[0] AND into already-bound non-dirty SRV buf_in[0]
+    c.ctx->CopyStructureCount(args_buf, 0, uav_counted);
+    c.ctx->CopyStructureCount(buf_in, 0, uav_counted);
+
+    // DispatchIndirect(4, 1, 1) -> 256 threads: dtid.x in [0..255], buf_out[0] = 4*3+0 = 12
+    c.ctx->DispatchIndirect(args_buf, 0);
+    c.ctx->ClearState();
+
+    auto r_out = readback_buffer(c, buf_out);
+    auto r_cnt = readback_buffer(c, counter_buf);
+    CHECK(L, r_out.size() == N * 4 && r_cnt.size() == 4, return);
+    uint32_t out0 = *(const uint32_t *)r_out.data();
+    uint32_t sum = *(const uint32_t *)r_cnt.data();
+    // Dispatch(1,1,1): 2016; DispatchIndirect(4,1,1): 256*255/2 = 32640
+    CHECK(L, out0 == 12u, emit("[INFO]   out0=%u want=12", out0));
+    CHECK(L, sum == 2016u + 32640u, emit("[INFO]   sum=%u want=%u", sum, 2016u + 32640u));
+  }
+
+  // 5. Disjoint self-copy (in-compute), overlapping self-copy (Blit fallback),
+  //    unaligned offsets/sizes (Blit fallback), large > 64 KiB (Blit fallback), staging fallback
+  {
+    const char *L = "compute_copy_edge_fallbacks";
+    const UINT N = 64;
+    std::vector<uint32_t> init_in(N, 1u);
+    Com<ID3D11Buffer> buf_in, buf_out, counter_buf;
+    CHECK(L, make_u32_buf(N, D3D11_BIND_SHADER_RESOURCE, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, 4, init_in.data(), buf_in), return);
+    CHECK(L, make_u32_buf(N, D3D11_BIND_UNORDERED_ACCESS, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, 4, nullptr, buf_out), return);
+    Com<ID3D11ShaderResourceView> srv_in;
+    Com<ID3D11UnorderedAccessView> uav_out, uav_counter;
+    CHECK_HR(L, c.device->CreateShaderResourceView(buf_in, nullptr, &srv_in));
+    CHECK_HR(L, c.device->CreateUnorderedAccessView(buf_out, nullptr, &uav_out));
+    CHECK(L, make_raw_counter(counter_buf, uav_counter), return);
+
+    auto prime_compute = [&]() {
+      c.ctx->CSSetShader(cs, nullptr, 0);
+      ID3D11ShaderResourceView *srvs[1] = {srv_in};
+      ID3D11UnorderedAccessView *uavs[2] = {uav_out, uav_counter};
+      c.ctx->CSSetShaderResources(0, 1, srvs);
+      c.ctx->CSSetUnorderedAccessViews(0, 2, uavs, nullptr);
+      c.ctx->Dispatch(1, 1, 1);
+    };
+
+    // 5a. Disjoint self-copy inside ComputeEncoder: [0..64) -> [128..192)
+    {
+      std::vector<uint32_t> data(64);
+      for (UINT i = 0; i < 64; i++) data[i] = 0xA0000000u + i;
+      Com<ID3D11Buffer> self_buf;
+      CHECK(L, make_u32_buf(64, D3D11_BIND_SHADER_RESOURCE, 0, 0, data.data(), self_buf), return);
+      prime_compute();
+      D3D11_BOX box = {0, 0, 0, 64, 1, 1};
+      c.ctx->CopySubresourceRegion(self_buf, 0, 128, 0, 0, self_buf, 0, &box);
+      c.ctx->ClearState();
+      auto rb = readback_buffer(c, self_buf);
+      CHECK(L, rb.size() == 256, return);
+      const uint32_t *w = (const uint32_t *)rb.data();
+      bool ok = true;
+      for (UINT i = 0; i < 16 && ok; i++)
+        ok = (w[i] == 0xA0000000u + i) && (w[32 + i] == 0xA0000000u + i);
+      for (UINT i = 16; i < 32 && ok; i++)
+        ok = (w[i] == 0xA0000000u + i);
+      CHECK(L, ok);
+    }
+
+    // 5b. Overlapping self-copy while in ComputeEncoder -> Blit fallback, 0 Metal validation errors
+    {
+      std::vector<uint32_t> data(64);
+      for (UINT i = 0; i < 64; i++) data[i] = 0xB0000000u + i;
+      Com<ID3D11Buffer> ov_buf;
+      CHECK(L, make_u32_buf(64, D3D11_BIND_SHADER_RESOURCE, 0, 0, data.data(), ov_buf), return);
+      prime_compute();
+      D3D11_BOX box = {0, 0, 0, 64, 1, 1};
+      c.ctx->CopySubresourceRegion(ov_buf, 0, 16, 0, 0, ov_buf, 0, &box);
+      c.ctx->ClearState();
+      auto rb = readback_buffer(c, ov_buf);
+      CHECK(L, rb.size() == 256, return);
+      const uint32_t *w = (const uint32_t *)rb.data();
+      bool boundaries_ok = true;
+      for (UINT i = 0; i < 4 && boundaries_ok; i++)
+        boundaries_ok = (w[i] == 0xB0000000u + i);
+      for (UINT i = 20; i < 64 && boundaries_ok; i++)
+        boundaries_ok = (w[i] == 0xB0000000u + i);
+      CHECK(L, boundaries_ok);
+    }
+
+    // 5c. Unaligned offsets & odd byte length while in ComputeEncoder -> Blit fallback
+    {
+      std::vector<uint8_t> src_bytes(64), dst_bytes(64, 0xCC);
+      for (UINT i = 0; i < 64; i++) src_bytes[i] = (uint8_t)(0x10 + i);
+      D3D11_BUFFER_DESC bd = {64, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0, 0};
+      D3D11_SUBRESOURCE_DATA sd1 = {src_bytes.data(), 0, 0}, sd2 = {dst_bytes.data(), 0, 0};
+      Com<ID3D11Buffer> bsrc, bdst;
+      CHECK_HR(L, c.device->CreateBuffer(&bd, &sd1, &bsrc));
+      CHECK_HR(L, c.device->CreateBuffer(&bd, &sd2, &bdst));
+      prime_compute();
+      D3D11_BOX box = {3, 0, 0, 20, 1, 1}; // 17 bytes from offset 3 -> offset 5
+      c.ctx->CopySubresourceRegion(bdst, 0, 5, 0, 0, bsrc, 0, &box);
+      c.ctx->ClearState();
+      auto rb = readback_buffer(c, bdst);
+      CHECK(L, rb.size() == 64, return);
+      bool ok = true;
+      for (UINT i = 0; i < 64 && ok; i++) {
+        uint8_t want = (i >= 5 && i < 22) ? src_bytes[3 + (i - 5)] : 0xCC;
+        ok = (rb[i] == want);
+      }
+      CHECK(L, ok);
+    }
+
+    // 5d. Large buffer (> 64 KiB = 128 KiB) while in ComputeEncoder -> Blit fallback
+    {
+      const UINT BIG_N = 32768; // 128 KiB
+      std::vector<uint32_t> big_src(BIG_N);
+      for (UINT i = 0; i < BIG_N; i++) big_src[i] = (i * 2654435761u) ^ 0x5A5A5A5Au;
+      Com<ID3D11Buffer> bsrc, bdst;
+      CHECK(L, make_u32_buf(BIG_N, D3D11_BIND_SHADER_RESOURCE, 0, 0, big_src.data(), bsrc), return);
+      CHECK(L, make_u32_buf(BIG_N, D3D11_BIND_SHADER_RESOURCE, 0, 0, nullptr, bdst), return);
+      prime_compute();
+      c.ctx->CopyResource(bdst, bsrc);
+      c.ctx->ClearState();
+      auto rb = readback_buffer(c, bdst);
+      CHECK(L, rb.size() == BIG_N * 4, return);
+      CHECK(L, memcmp(rb.data(), big_src.data(), BIG_N * 4) == 0);
+    }
+
+    // 5e. Staging upload & readback while in ComputeEncoder -> Blit fallback
+    {
+      std::vector<uint32_t> pat(32);
+      for (UINT i = 0; i < 32; i++) pat[i] = 0xD0000000u + i;
+      D3D11_BUFFER_DESC sbd = {128, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ | D3D11_CPU_ACCESS_WRITE, 0, 0};
+      D3D11_SUBRESOURCE_DATA ssd = {pat.data(), 0, 0};
+      Com<ID3D11Buffer> stg_src, stg_dst, dev_buf;
+      CHECK_HR(L, c.device->CreateBuffer(&sbd, &ssd, &stg_src));
+      CHECK_HR(L, c.device->CreateBuffer(&sbd, nullptr, &stg_dst));
+      CHECK(L, make_u32_buf(32, D3D11_BIND_SHADER_RESOURCE, 0, 0, nullptr, dev_buf), return);
+      prime_compute();
+      c.ctx->CopyResource(dev_buf, stg_src);
+      prime_compute();
+      c.ctx->CopyResource(stg_dst, dev_buf);
+      c.ctx->ClearState();
+      D3D11_MAPPED_SUBRESOURCE map = {};
+      CHECK_HR(L, c.ctx->Map(stg_dst, 0, D3D11_MAP_READ, 0, &map));
+      bool ok = memcmp(map.pData, pat.data(), 128) == 0;
+      c.ctx->Unmap(stg_dst, 0);
+      CHECK(L, ok);
+    }
+  }
+
+  // 6. DeferredContext + ImmediateContext::BeginUAVOverlap() + ExecuteCommandList()
+  {
+    const char *L = "compute_copy_deferred_uav_overlap";
+    const UINT N = 256;
+    const UINT ROUNDS = 8;
+    std::vector<uint32_t> init(N);
+    for (UINT i = 0; i < N; i++) init[i] = i + 3u;
+
+    Com<ID3D11Buffer> buf_in, buf_out, counter_buf;
+    CHECK(L, make_u32_buf(N, D3D11_BIND_SHADER_RESOURCE, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, 4, init.data(), buf_in), return);
+    CHECK(L, make_u32_buf(N, D3D11_BIND_UNORDERED_ACCESS, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, 4, nullptr, buf_out), return);
+    Com<ID3D11ShaderResourceView> srv_in;
+    Com<ID3D11UnorderedAccessView> uav_out, uav_counter;
+    CHECK_HR(L, c.device->CreateShaderResourceView(buf_in, nullptr, &srv_in));
+    CHECK_HR(L, c.device->CreateUnorderedAccessView(buf_out, nullptr, &uav_out));
+    CHECK(L, make_raw_counter(counter_buf, uav_counter), return);
+
+    Com<ID3D11DeviceContext> def_ctx;
+    CHECK_HR(L, c.device->CreateDeferredContext(0, &def_ctx));
+    def_ctx->CSSetShader(cs, nullptr, 0);
+    ID3D11ShaderResourceView *srvs[1] = {srv_in};
+    ID3D11UnorderedAccessView *uavs[2] = {uav_out, uav_counter};
+    def_ctx->CSSetShaderResources(0, 1, srvs);
+    def_ctx->CSSetUnorderedAccessViews(0, 2, uavs, nullptr);
+    D3D11_BOX box = {0, 0, 0, N * 4, 1, 1};
+    for (UINT r = 0; r < ROUNDS; r++) {
+      def_ctx->Dispatch(N / 64, 1, 1);
+      def_ctx->CopySubresourceRegion(buf_in, 0, 0, 0, 0, buf_out, 0, &box);
+    }
+    Com<ID3D11CommandList> cmdlist;
+    CHECK_HR(L, def_ctx->FinishCommandList(FALSE, &cmdlist));
+
+    // Query IMTLD3D11ContextExt ({43ace3ce-1956-448b-a4eb-aee68bdeb283})
+    static constexpr GUID kIID_IMTLD3D11ContextExt = {
+        0x43ace3ce, 0x1956, 0x448b, {0xa4, 0xeb, 0xae, 0xe6, 0x8b, 0xde, 0xb2, 0x83}
+    };
+    struct IMTLD3D11ContextExtLocal : public IUnknown {
+      virtual void STDMETHODCALLTYPE TemporalUpscale(const void *) = 0;
+      virtual void STDMETHODCALLTYPE BeginUAVOverlap() = 0;
+      virtual void STDMETHODCALLTYPE EndUAVOverlap() = 0;
+    };
+    Com<IMTLD3D11ContextExtLocal> ctx_ext;
+    CHECK_HR(L, c.ctx->QueryInterface(kIID_IMTLD3D11ContextExt, (void **)&ctx_ext));
+    ctx_ext->BeginUAVOverlap();
+    c.ctx->ExecuteCommandList(cmdlist, FALSE);
+    ctx_ext->EndUAVOverlap();
+    c.ctx->ClearState();
+
+    auto rb = readback_buffer(c, buf_in);
+    CHECK(L, rb.size() == N * 4, return);
+    const uint32_t *got = (const uint32_t *)rb.data();
+    bool ok = true;
+    for (UINT i = 0; i < N && ok; i++) {
+      uint32_t want = i + 3u;
+      for (UINT r = 0; r < ROUNDS; r++)
+        want = want * 3u + i;
+      if (got[i] != want) {
+        emit("[INFO]   deferred elem %u got=%u want=%u", i, got[i], want);
+        ok = false;
+      }
+    }
+    CHECK(L, ok);
+  }
+}
+
 int
 main(int argc, char **argv) {
   g_out = stdout;
@@ -5545,6 +6039,7 @@ main(int argc, char **argv) {
   test_shared_mutable_srgb_views(c);
   test_hotpath_binding_and_retention(c);
   test_shadow_pcf_fp_contract(c);
+  test_compute_buffer_copy_hazards(c);
 
   emit("[SUMMARY] passed=%d failed=%d", g_passes, g_fails);
   if (g_out != stdout)
