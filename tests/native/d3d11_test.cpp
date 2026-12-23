@@ -3461,6 +3461,33 @@ test_resource_view_bounds_validation(Ctx &c) {
     ud.Format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
     expect_invalid_uav("typeless_uav_srgb_disallowed", rgba_tl, &ud);
 
+    // D3D11.1+ 32-bit typeless -> R32_UINT UAV format casting (e.g. R16G16_TYPELESS / R8G8B8A8_TYPELESS)
+    {
+      ud.Format = DXGI_FORMAT_R32_UINT;
+      Com<ID3D11UnorderedAccessView> rgba_tl_r32u_uav;
+      CHECK_HR(L, c.device->CreateUnorderedAccessView(rgba_tl, &ud, &rgba_tl_r32u_uav));
+      const UINT clear_u[4] = {0x12345678u, 0, 0, 0};
+      c.ctx->ClearUnorderedAccessViewUint(rgba_tl_r32u_uav, clear_u);
+
+      D3D11_TEXTURE2D_DESC rg16_td = td;
+      rg16_td.Format = DXGI_FORMAT_R16G16_TYPELESS;
+      Com<ID3D11Texture2D> rg16_tl;
+      CHECK_HR(L, c.device->CreateTexture2D(&rg16_td, nullptr, &rg16_tl));
+      ud.Format = DXGI_FORMAT_R32G32_UINT;
+      expect_invalid_uav("rg16_typeless_uav_cross_bitwidth_r32g32", rg16_tl, &ud);
+      ud.Format = DXGI_FORMAT_R32_UINT;
+      Com<ID3D11UnorderedAccessView> rg16_r32u_uav;
+      CHECK_HR(L, c.device->CreateUnorderedAccessView(rg16_tl, &ud, &rg16_r32u_uav));
+      c.ctx->ClearUnorderedAccessViewUint(rg16_r32u_uav, clear_u);
+      D3D11_SHADER_RESOURCE_VIEW_DESC rg16_sd{};
+      rg16_sd.Format = DXGI_FORMAT_R16G16_UINT;
+      rg16_sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+      rg16_sd.Texture2D = {0, 1};
+      Com<ID3D11ShaderResourceView> rg16_srv;
+      CHECK_HR(L, c.device->CreateShaderResourceView(rg16_tl, &rg16_sd, &rg16_srv));
+      materialize_srv(rg16_srv);
+    }
+
     // Materialize a valid RTV on rgba_tl to prove no poisoned Metal views exist
     rd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
     Com<ID3D11RenderTargetView> rgba_tl_rtv;

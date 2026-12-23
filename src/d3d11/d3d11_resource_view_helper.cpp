@@ -286,6 +286,34 @@ AreDXGIResourceAndViewFormatsCompatible(DXGI_FORMAT resourceFormat, DXGI_FORMAT 
   return viewFormat == resourceFormat;
 }
 
+/* D3D11.1+ / D3D11.3 UAV Format Casting: a 32-bit R32_{UINT,SINT,FLOAT} UAV
+ * may alias any single-plane 32-bit color *_TYPELESS texture resource
+ * (used by deferred lighting/tiling compute shaders to pack/unpack 32-bit
+ * texels on R16G16_TYPELESS / R8G8B8A8_TYPELESS / R10G10B10A2_TYPELESS).
+ * Backing textures created with BIND_UNORDERED_ACCESS already carry
+ * WMTTextureUsagePixelFormatView. */
+bool
+Is32BitTypelessR32UavCastCompatible(DXGI_FORMAT resourceFormat, DXGI_FORMAT viewFormat) {
+  switch (viewFormat) {
+  case DXGI_FORMAT_R32_UINT:
+  case DXGI_FORMAT_R32_SINT:
+  case DXGI_FORMAT_R32_FLOAT:
+    break;
+  default:
+    return false;
+  }
+  switch (resourceFormat) {
+  case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+  case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+  case DXGI_FORMAT_B8G8R8X8_TYPELESS:
+  case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+  case DXGI_FORMAT_R16G16_TYPELESS:
+    return true;
+  default:
+    return false;
+  }
+}
+
 bool
 IsSharedMutableSrgbPair(DXGI_FORMAT resourceFormat, DXGI_FORMAT viewFormat, uint32_t resourceMiscFlags) {
   constexpr uint32_t kSharedMiscMask =
@@ -646,7 +674,8 @@ InitializeAndNormalizeViewDescriptor(
     WARN("Failed to create UAV due to unsupported format ", ViewDesc.Format);
     return E_INVALIDARG;
   }
-  if (!AreDXGIResourceAndViewFormatsCompatible(ResourceFormat, ViewDesc.Format) ||
+  if ((!AreDXGIResourceAndViewFormatsCompatible(ResourceFormat, ViewDesc.Format) &&
+       !Is32BitTypelessR32UavCastCompatible(ResourceFormat, ViewDesc.Format)) ||
       (metal_format.Flag & (MTL_DXGI_FORMAT_DEPTH_PLANER | MTL_DXGI_FORMAT_STENCIL_PLANER |
                             MTL_DXGI_FORMAT_BC | MTL_DXGI_FORMAT_EMULATED_RGB32)) ||
       Is_sRGBVariant(metal_format.PixelFormat) ||
