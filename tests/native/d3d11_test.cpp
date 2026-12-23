@@ -1042,7 +1042,14 @@ test_compute(Ctx &c) {
   c.ctx->CSSetShaderResources(0, 1, &srv);
   ID3D11UnorderedAccessView *uavs[2] = {uav, counter_uav};
   c.ctx->CSSetUnorderedAccessViews(0, 2, uavs, nullptr);
+  // Zero-dimension Dispatch is a valid D3D11 no-op and must not reach Metal
+  // dispatchThreadgroups: (which asserts non-zero grid under MTL_DEBUG_LAYER=1).
+  c.ctx->Dispatch(0, 1, 1);
+  c.ctx->Dispatch(1, 0, 1);
+  c.ctx->Dispatch(1, 1, 0);
+  c.ctx->Dispatch(0, 0, 0);
   c.ctx->Dispatch(N / 64, 1, 1);
+  c.ctx->Dispatch(0, 1, 1);
   c.ctx->ClearState();
 
   auto rb = readback_buffer(c, outbuf);
@@ -5440,11 +5447,25 @@ test_shadow_pcf_fp_contract(Ctx &c) {
   /* Separate DXBC mul + add MUST preserve ambient in 100%-occluded umbra under default config. */
   run_variant(false, true, "shadow_pcf_mul_add_no_contract");
 
-  /* Explicit DXBC mad: when d3d11.defuseFma=True is active, must also avoid FMA re-contraction. */
+  /* Explicit DXBC mad: when d3d11.defuseFma=True is active (via DXMT_CONFIG or
+   * the built-in SotTR.exe profile via DXMT_APP_NAME / MESA_DRICONF_EXECUTABLE_OVERRIDE),
+   * must also avoid FMA re-contraction. */
   const char *cfg_env = getenv("DXMT_CONFIG");
-  bool defuse_fma_on = cfg_env && (strstr(cfg_env, "defuseFma=True") != nullptr ||
-                                   strstr(cfg_env, "defuseFma=true") != nullptr ||
-                                   strstr(cfg_env, "defuseFma=1") != nullptr);
+  const char *app_env = getenv("DXMT_APP_NAME");
+  if (!app_env || !app_env[0])
+    app_env = getenv("MESA_DRICONF_EXECUTABLE_OVERRIDE");
+  bool app_sottr = false;
+  if (app_env && app_env[0]) {
+    const char *base = app_env;
+    for (const char *p = app_env; *p; ++p)
+      if (*p == '/' || *p == '\\')
+        base = p + 1;
+    app_sottr = (strcasecmp(base, "sottr.exe") == 0);
+  }
+  bool defuse_fma_on = app_sottr ||
+                       (cfg_env && (strstr(cfg_env, "defuseFma=True") != nullptr ||
+                                    strstr(cfg_env, "defuseFma=true") != nullptr ||
+                                    strstr(cfg_env, "defuseFma=1") != nullptr));
   run_variant(true, defuse_fma_on, "shadow_pcf_mad_defuse_fma");
 
   c.ctx->ClearState();

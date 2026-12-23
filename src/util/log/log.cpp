@@ -102,6 +102,13 @@ std::string Logger::getFileName(const std::string &base) {
   if (path.empty() && m_wineLogOutput)
     return std::string();
 
+#ifndef _WIN32
+  // On native Unix/macOS builds, logs already go to stderr; only create
+  // per-process log files when DXMT_LOG_PATH is explicitly configured.
+  if (path.empty())
+    return std::string();
+#endif
+
   if (!path.empty() && *path.rbegin() != '/')
     path += '/';
 

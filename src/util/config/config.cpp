@@ -67,10 +67,22 @@ namespace dxmt {
   }};
 
   const Config* findProfile(const ProfileList& profiles, const std::string& appName) {
+    if (appName.empty())
+      return nullptr;
+
+    // Built-in profiles use Windows-style leading backslash patterns (e.g.
+    // "\\SotTR\.exe$"). Normalize bare executable names (e.g. from host
+    // runtime executable overrides) and POSIX paths so every built-in profile
+    // matches identically on native macOS and Windows.
+    std::string normalized = appName;
+    std::replace(normalized.begin(), normalized.end(), '/', '\\');
+    if (normalized.front() != '\\')
+      normalized.insert(normalized.begin(), '\\');
+
     auto appConfig = std::find_if(profiles.begin(), profiles.end(),
-      [&appName] (const std::pair<const char*, Config>& pair) {
+      [&normalized] (const std::pair<const char*, Config>& pair) {
         std::regex expr(pair.first, std::regex::extended | std::regex::icase);
-        return std::regex_search(appName, expr);
+        return std::regex_search(normalized, expr);
       });
 
     return appConfig != profiles.end()

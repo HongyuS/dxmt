@@ -11,12 +11,18 @@
 #include "util_string.hpp"
 #include <array>
 #include <cstdlib>
+#include <cstring>
 #include <numeric>
 #include <filesystem>
 
 #ifdef __linux__
 #include <unistd.h>
 #include <limits.h>
+#endif
+
+#ifdef __APPLE__
+#include <limits.h>
+#include <mach-o/dyld.h>
 #endif
 
 #include "util_env.hpp"
@@ -58,7 +64,7 @@ size_t matchFileExtension(const std::string &name, const char *ext) {
 
 std::string getExeName() {
   std::string fullPath = getExePath();
-  auto n = fullPath.find_last_of(env::PlatformDirSlash);
+  auto n = fullPath.find_last_of("\\/");
 
   return (n != std::string::npos) ? fullPath.substr(n + 1) : fullPath;
 }
@@ -84,14 +90,32 @@ std::string getExePath() {
   exePath.resize(len);
 
   return str::fromws(exePath.data());
-#elif defined(__linux__)
+#else
+  if (std::string overrideName = getEnvVar("DXMT_APP_NAME"); !overrideName.empty())
+    return overrideName;
+  if (std::string overrideName = getEnvVar("MESA_DRICONF_EXECUTABLE_OVERRIDE"); !overrideName.empty())
+    return overrideName;
+#if defined(__linux__)
   std::array<char, PATH_MAX> exePath = {};
 
   size_t count = readlink("/proc/self/exe", exePath.data(), exePath.size());
 
   return std::string(exePath.begin(), exePath.begin() + count);
+#elif defined(__APPLE__)
+  uint32_t size = PATH_MAX;
+  std::string exePath(size, '\0');
+  if (_NSGetExecutablePath(exePath.data(), &size) != 0) {
+    if (size == 0)
+      return std::string("");
+    exePath.resize(size);
+    if (_NSGetExecutablePath(exePath.data(), &size) != 0)
+      return std::string("");
+  }
+  exePath.resize(std::strlen(exePath.c_str()));
+  return exePath;
 #else
   return std::string(""); //TODO
+#endif
 #endif
 }
 

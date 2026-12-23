@@ -2062,6 +2062,8 @@ public:
   void
   STDMETHODCALLTYPE
   Dispatch(UINT ThreadGroupCountX, UINT ThreadGroupCountY, UINT ThreadGroupCountZ) override {
+    if (unlikely(!ThreadGroupCountX || !ThreadGroupCountY || !ThreadGroupCountZ))
+      return;
     std::lock_guard<mutex_t> lock(mutex);
 
     if (!PreDispatch())
